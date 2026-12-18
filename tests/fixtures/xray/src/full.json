@@ -1,7 +1,7 @@
 {
   "remarks": "Full",
   "xraywrt": {
-    "mode": "direct-first"
+    "mode": "core"
   },
   "log": {
     "loglevel": "debug",

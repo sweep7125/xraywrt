@@ -1,8 +1,16 @@
 #!/bin/ash
 
+# xray_api <command> <timeout> [args]: one call of the core's API CLI.
+xray_api() {
+	local cmd="$1" timeout="$2"
+
+	shift 2
+	XRAY_LOCATION_ASSET="$XRAY_SHARE_DIR" "$XRAY_BIN" api "$cmd" --server="unix:$XRAY_API_SOCKET" --timeout="$timeout" "$@"
+}
+
 # bi needs an explicit tag and -json; multiple tags produce separate JSON objects.
 xray_api_bi_raw() {
-	"$XRAY_BIN" api bi --server="unix:$XRAY_API_SOCKET" --timeout="$XRAY_API_TIMEOUT" -json -- "$1"
+	xray_api bi "$XRAY_API_TIMEOUT" -json -- "$1"
 }
 
 xray_api_bi() {
@@ -16,9 +24,9 @@ xray_api_bi() {
 
 xray_api_bo() {
 	if [ -n "$2" ]; then
-		"$XRAY_BIN" api bo --server="unix:$XRAY_API_SOCKET" --timeout="$XRAY_API_TIMEOUT" -b "$1" -- "$2"
+		xray_api bo "$XRAY_API_TIMEOUT" -b "$1" -- "$2"
 	else
-		"$XRAY_BIN" api bo --server="unix:$XRAY_API_SOCKET" --timeout="$XRAY_API_TIMEOUT" -b "$1" -r
+		xray_api bo "$XRAY_API_TIMEOUT" -b "$1" -r
 	fi
 }
 
@@ -31,40 +39,43 @@ xray_api_apply() {
 	rm -f "$added" "$removed"
 	xraywrt-json outbound-delta "$old" "$candidate" "$added" "$removed" || rc=1
 	if [ "$rc" -eq 0 ] && [ -f "$removed" ]; then
-		XRAY_LOCATION_ASSET="$XRAY_SHARE_DIR" "$XRAY_BIN" api rmo --server="unix:$XRAY_API_SOCKET" --timeout="$XRAY_API_APPLY_TIMEOUT" "$removed" >/dev/null || rc=1
+		xray_api rmo "$XRAY_API_APPLY_TIMEOUT" "$removed" >/dev/null || rc=1
 	fi
 	if [ "$rc" -eq 0 ] && [ -f "$added" ]; then
-		XRAY_LOCATION_ASSET="$XRAY_SHARE_DIR" "$XRAY_BIN" api ado --server="unix:$XRAY_API_SOCKET" --timeout="$XRAY_API_APPLY_TIMEOUT" "$added" >/dev/null || rc=1
+		xray_api ado "$XRAY_API_APPLY_TIMEOUT" "$added" >/dev/null || rc=1
 	fi
 	rm -f "$added" "$removed"
 	[ "$rc" -eq 0 ] || return 1
 	# No -append: the CLI defaults to shouldAppend=false (rules + balancers).
-	XRAY_LOCATION_ASSET="$XRAY_SHARE_DIR" "$XRAY_BIN" api adrules --server="unix:$XRAY_API_SOCKET" --timeout="$XRAY_API_APPLY_TIMEOUT" "$candidate" >/dev/null
+	xray_api adrules "$XRAY_API_APPLY_TIMEOUT" "$candidate" >/dev/null
 }
 
 # Spec 16: one bi per balancer; a failing one is marked, the rest stay
 # listed, and after XRAY_API_LIST_TIMEOUT seconds the rest are skipped.
+balancer_responses() {
+	local tag="" info="" deadline=""
+
+	deadline=$(($(date +%s) + XRAY_API_LIST_TIMEOUT))
+	while IFS= read -r tag; do
+		[ -n "$tag" ] || continue
+		if [ "$(date +%s)" -ge "$deadline" ]; then
+			printf '%s\0timeout\0' "$tag"
+		else
+			info="$(xray_api_bi_raw "$tag")" || info=""
+			# A reply may span lines, but shell strings cannot contain NUL.
+			printf '%s\0json%s\0' "$tag" "$info"
+		fi
+	done <<EOF_TAGS
+$1
+EOF_TAGS
+}
+
 balancers_json() {
-	local tags="" tag="" info="" rows="" entries="" deadline="" reason="" ifs="$IFS"
+	local tags="" entries="" ifs="$IFS"
 
 	service_running || { printf '%s\n' '{"running":false,"balancers":[],"stale":[]}'; return 0; }
 	tags="$(xraywrt-json balancers tags "$RUNTIME_CONFIG")" || return 1
 	entries="$(settings_balancer_overrides)" || return 1
-	deadline=$(($(date +%s) + XRAY_API_LIST_TIMEOUT))
-	while IFS= read -r tag; do
-		[ -n "$tag" ] || continue
-		reason=""
-		if [ "$(date +%s)" -ge "$deadline" ]; then
-			reason=timeout
-		elif ! { info="$(xray_api_bi "$tag")" && info="$(printf '%s\n' "$info" | xraywrt-json balancers info "$RUNTIME_CONFIG" "$tag")"; }; then
-			reason=api
-		fi
-		[ -z "$reason" ] || info="$(xraywrt-json balancers error "$RUNTIME_CONFIG" "$tag" "$reason")" || return 1
-		rows="$rows$info
-"
-	done <<EOF_TAGS
-$tags
-EOF_TAGS
 	# One saved override per line; names may contain spaces.
 	set -f
 	IFS='
@@ -73,7 +84,10 @@ EOF_TAGS
 	set -- $entries
 	IFS="$ifs"
 	set +f
-	printf '%s' "$rows" | xraywrt-json balancers list "$RUNTIME_CONFIG" "$@"
+	{
+		balancer_responses "$tags"
+		if config_hidden; then printf hidden; else printf visible; fi
+	} | xraywrt-json balancers list "$RUNTIME_CONFIG" "$@"
 }
 
 # Replace the saved override of <tag> with <target> ("" = none).

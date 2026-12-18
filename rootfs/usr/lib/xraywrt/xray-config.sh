@@ -12,66 +12,73 @@ xray_params_json() {
 	remote="$(lists_rules_remote_json)" || return 1
 	# shellcheck disable=SC2086 # UCI list: one value per word
 	xraywrt-json build object \
-		--arg mode "${UCI_MODE:-proxy-first}" \
-		--argjson mode_override "$([ "${MODE_OVERRIDE:-0}" = 1 ] && echo true || echo false)" \
-		--argjson dns_forward_override "$([ "${DNS_FORWARD_OVERRIDE:-0}" = 1 ] && echo true || echo false)" \
-		--argjson block_https_svcb_override "$([ "${BLOCK_HTTPS_SVCB_OVERRIDE:-0}" = 1 ] && echo true || echo false)" \
-		--argjson block_https_svcb "${BLOCK_HTTPS_SVCB:-0}" \
+		--arg mode "${UCI_MODE:-core}" \
+		--argjson mode_override "$(json_bool test "${MODE_OVERRIDE:-0}" = 1)" \
 		--arg profile "${PROFILE_NAME:-}" \
-		--argjson from_subscription "$([ -n "${SUBSCRIPTION_URL:-}${SUBSCRIPTION_INSTALLING:-}" ] && echo true || echo false)" \
+		--argjson from_subscription "$(json_bool test -n "${SUBSCRIPTION_URL:-}${SUBSCRIPTION_INSTALLING:-}")" \
 		--argjson geodata_asset "${GEODATA_ASSETS_JSON:-[]}" \
-		--arg geodata_cron "${GEODATA_CRON:-0 5 * * *}" \
+		--arg geodata_interval "${GEODATA_INTERVAL:-provider}" --argjson cron_minute "${CRON_MINUTE:-17}" \
 		--arg log_level "${UCI_CORE_LOG_LEVEL:-warning}" \
-		--argjson log_level_override "$([ "${LOG_LEVEL_OVERRIDE:-0}" = 1 ] && echo true || echo false)" \
-		--argjson mark "$XRAY_ROUTING_MARK" \
-		--argjson ipv6 "$(route_ipv6_enabled && echo true || echo false)" \
+		--argjson log_level_override "$(json_bool test "${LOG_LEVEL_OVERRIDE:-0}" = 1)" \
+		--argjson mark "$((XRAY_ROUTING_MARK))" \
+		--argjson ipv6 "$(json_bool route_ipv6_enabled)" \
 		--arg api_listen "$XRAY_API_SOCKET,0600" \
 		--argjson ports "{\"tproxy\":$XRAY_TPROXY_PORT,\"direct\":$XRAY_DIRECT_TPROXY_PORT,\"dns\":$XRAY_DNS_PORT}" \
 		--arg fakeip_range "$FAKEIP_RANGE" \
-		--argjson local_nets "$(printf '%s\n' $LOCAL_NETS_V4 $LOCAL_NETS_V6 | xraywrt-json lines)" \
+		--arg fakeip_range6 "$FAKEIP_RANGE6" \
 		--argjson wan_dns "$(dns_wan_servers | xraywrt-json lines)" \
-		--argjson dns_forward_other_types "${DNS_FORWARD_OTHER_TYPES:-1}" \
 		--arg rules_file "$rules" \
 		--argjson rules_remote "$remote"
 }
 
-# xray_config_generate <src> <dst> [key]
-# With "key", print a fingerprint of every generator input instead: params,
-# source, domain lists and the generator itself.
-# Returns 2 when the config itself is rejected ("config: ..."), 1 otherwise.
-xray_config_generate() {
-	local src="$1" dst="$2" mode="${3:-}" tmp="" params="" lib="" line="" key="" source_hash="" lib_hash="" rules_hash="" remote_hashes=""
+# Fingerprint of every generator input: params, source, domain lists and the
+# generator itself. xray_config_key <src> [params]
+xray_config_key() {
+	local src="$1" params="${2:-}" lib="" key="" source_hash="" lib_hash="" rules_hash="" remote_hashes=""
 
 	[ -r "$src" ] || {
 		err_code config_missing "Xray config not found: %s" "$src"
 		return 1
 	}
 	lib="$(xraywrt_lib_dir)"
-	params="${4:-}"
 	[ -n "$params" ] || params="$(xray_params_json)" || return 1
-	if [ "$mode" = key ]; then
-		source_hash="$(sha256sum <"$src")" || return 1
-		lib_hash="$(sha256sum <"$lib/xray-config.uc")" || return 1
-		if [ -f "$RULES_FILE" ]; then
-			rules_hash="$(sha256sum <"$RULES_FILE")" || return 1
-		fi
-		remote_hashes="$(lists_rules_remote_hashes)" || return 1
-		key="$(printf '%s\n' "$params" "$source_hash" "$lib_hash" "$rules_hash" "$remote_hashes" | sha256sum)" || return 1
-		printf '%s\n' "${key%% *}"
-		return 0
+	source_hash="$(sha256sum <"$src")" || return 1
+	lib_hash="$(sha256sum <"$lib/xray-config.uc")" || return 1
+	if [ -f "$RULES_FILE" ]; then
+		rules_hash="$(sha256sum <"$RULES_FILE")" || return 1
 	fi
-	ensure_dir "$(dirname "$dst")" || return 1
+	remote_hashes="$(lists_rules_remote_hashes)" || return 1
+	key="$(printf '%s\n' "$params" "$source_hash" "$lib_hash" "$rules_hash" "$remote_hashes" | sha256sum)" || return 1
+	printf '%s\n' "${key%% *}"
+}
+
+# xray_config_generate <src> <dst> [params] [start|live]
+# Returns 2 when the config itself is rejected ("config: ..."), 1 otherwise.
+xray_config_generate() {
+	local src="$1" dst="$2" tmp="" params="${3:-}" line="" hash=""
+
+	[ -r "$src" ] || {
+		err_code config_missing "Xray config not found: %s" "$src"
+		return 1
+	}
+	[ -n "$params" ] || params="$(xray_params_json)" || return 1
+	case "$dst" in */*) ensure_dir "${dst%/*}" || return 1 ;; esac
 	tmp="$dst.tmp.$$"
 	printf '%s\n' "$params" >"$tmp.params" || return 1
-	# The generator parses up to 8 MiB: let the kernel kill it before the router.
-	if ! (
-		{ printf '1000\n' >/proc/self/oom_score_adj; } 2>/dev/null || :
-		exec xraywrt-json gen "$src" "$tmp" "$tmp.params" 2>"$tmp.err"
-	); then
+	# Pin one inode for both reads: an install or rollback can rename the source.
+	if ! {
+		hash="$(sha256sum <&3)" && (
+			# The generator parses up to 8 MiB: let the kernel kill it before the router.
+			{ printf '1000\n' >/proc/self/oom_score_adj; } 2>/dev/null || :
+			exec xraywrt-json gen /proc/self/fd/3 "$tmp" "$tmp.params"
+		)
+	} 2>"$tmp.err" 3<"$src"; then
 		line="$(sed -n 's/^xraywrt-json: //p' "$tmp.err" | tail -n 1)"
 		rm -f "$tmp" "$tmp.profile" "$tmp.params" "$tmp.err"
+		# The generator only knows the pinned descriptor path.
+		case "$line" in *' /proc/self/fd/3') line="${line% /proc/self/fd/3} $src" ;; esac
 		case "$line" in
-		'config: no DNS server:'*)
+		'config: no WAN DNS server '*)
 			err "$line"
 			# Empty WAN DNS at boot: not the config's fault, the WAN ifup retries.
 			[ -n "$(dns_wan_servers)" ] || return 1
@@ -90,16 +97,17 @@ xray_config_generate() {
 	sed -n 's/^ignored //p' "$tmp.profile" | while IFS= read -r line; do
 		warn_code setting_ignored "xraywrt: ignored invalid or unknown setting '%s'" "$line"
 	done
-	lists_profile_filter "$tmp.profile" || {
+	if ! lists_profile_filter "$tmp.profile" || ! printf 'source %s\n' "${hash%% *}" >>"$tmp.profile"; then
 		rm -f "$tmp" "$tmp.profile"
 		err "Failed to generate runtime config"
 		return 1
-	}
+	fi
+	# Guard the generated profile before either file replaces a live one.
+	if [ -n "${4:-}" ] && ! PROFILE_FILE="$tmp.profile" dns_guard "$4"; then
+		rm -f "$tmp" "$tmp.profile"
+		return 1
+	fi
 	chmod 600 "$tmp" && mv -f "$tmp.profile" "$dst.profile" && mv -f "$tmp" "$dst"
-}
-
-xray_config_key() {
-	xray_config_generate "$1" "" key "${2:-}"
 }
 
 # Populate the caller's local snapshot; generation retries capture if it fails.
@@ -128,19 +136,32 @@ runtime_config_key_store() {
 	return 0
 }
 
-# Provider profile of the installed config. Rebuilt when missing or older
-# than the config (e.g. after a reboot with the service disabled).
+# Optional source digest lets the fresh path check all records in one pass.
+profile_schema_valid() {
+	awk -v hash="${1:-}" '
+		$0 == "profile-schema 1" { schema = 1 }
+		/^fake-enabled [01]$/ { fake = 1 }
+		$0 == "source " hash { matched = 1 }
+		END { exit !(schema && fake && (hash == "" || matched)) }
+	' "$PROFILE_FILE"
+}
+
+profile_fresh() {
+	local hash=""
+
+	[ -r "$XRAY_CONFIG" ] && [ -f "$PROFILE_FILE" ] || return 1
+	hash="$(sha256sum <"$XRAY_CONFIG")" || return 1
+	profile_schema_valid "${hash%% *}"
+}
+
+# A racing rebuild may publish after rollback; the next reader detects it.
 profile_ensure() {
 	local scratch="$PKG_TMP_DIR/profile.$$.json" XRAYWRT_QUIET=1
 
-	if [ -f "$PROFILE_FILE" ]; then
-		if grep -qx 'profile-schema 1' "$PROFILE_FILE" && grep -qx 'fake-enabled [01]' "$PROFILE_FILE"; then
-			[ -r "$XRAY_CONFIG" ] || return 1
-			! [ "$XRAY_CONFIG" -nt "$PROFILE_FILE" ] && return 0
-		else
-			# A failed rebuild must not leave legacy records trusted by readers.
-			rm -f "$PROFILE_FILE" || return 1
-		fi
+	profile_fresh && return 0
+	if [ -f "$PROFILE_FILE" ] && ! profile_schema_valid; then
+		# A failed rebuild must not leave legacy records trusted by readers.
+		rm -f "$PROFILE_FILE" || return 1
 	fi
 	[ -r "$XRAY_CONFIG" ] || return 1
 	ensure_dir "$PKG_TMP_DIR" || return 1
@@ -153,9 +174,45 @@ profile_ensure() {
 	return 1
 }
 
+# The source digest tracks freshness, not a change in schedule or policy.
+config_profile_content() {
+	sed '/^source /d' "$1"
+}
+
 profile_get() {
 	[ -r "$PROFILE_FILE" ] || return 0
 	sed -n "/^$1 /{s/^$1 //p;q;}" "$PROFILE_FILE"
+}
+
+# Provider only: never consult provider_override. A profile built without the
+# subscription notes `has hide-config`; check the source then, and on cold boot.
+config_hidden() {
+	local id="" name="" hidden
+
+	[ "$(profile_get 'set hide_config')" != 1 ] || return 0
+	id="$(uci_get subscription)"
+	# Same gate as from_subscription: hide-config of a hand-entered config has no effect.
+	# Another lock holder may be installing a first subscription, saved to UCI only afterwards.
+	[ -n "$(subscription_option "$id" url)${SUBSCRIPTION_INSTALLING:-}" ] || lock_busy || return 1
+	if [ ! -e "$XRAY_CONFIG" ]; then
+		[ -e "$RUNTIME_CONFIG" ]
+		return
+	fi
+	if [ "${1:-}" = source ]; then
+		hidden="$(xraywrt-json config-hidden "$XRAY_CONFIG" 2>/dev/null)" || return 0
+		[ "$hidden" != false ]
+		return
+	fi
+	if [ "${1:-}" != runtime ] && profile_fresh && ! profile_has hide-config; then
+		return 1
+	fi
+	if subscription_id_valid "$id"; then
+		name="$(subscription_option "$id" profile)"
+	else
+		name="$(uci_get profile)"
+	fi
+	hidden="$(xraywrt-json config-hidden "$XRAY_CONFIG" "$name" 2>/dev/null)" || return 0
+	[ "$hidden" != false ]
 }
 
 profile_has() {
@@ -175,8 +232,13 @@ xray_config_test_key() {
 	hash="$(sha256sum "$1" 2>/dev/null)" || return 1
 	version="$(core_version "${2:-$XRAY_BIN}" 2>/dev/null)" || return 1
 	[ -n "$version" ] || return 1
-	# shellcheck disable=SC2012 # names come from the provider's geodata keys
-	share="$(ls -ln "$XRAY_SHARE_DIR" 2>/dev/null | sha256sum)"
+	local file=""
+	set --
+	for file in "$XRAY_SHARE_DIR"/*.dat; do
+		[ ! -f "$file" ] || set -- "$@" "$file"
+	done
+	if [ "$#" -gt 0 ]; then share="$(sha256sum "$@")" || return 1; fi
+	share="$(printf '%s' "$share" | sha256sum)" || return 1
 	printf '%s %s %s\n' "${hash%% *}" "$version" "${share%% *}"
 }
 
@@ -200,6 +262,7 @@ xray_config_test() {
 	local config="$1" bin="${2:-$XRAY_BIN}" key="${3:-}" assets="$XRAY_SHARE_DIR" file="" warning="" rc=0
 
 	CONFIG_TEST_OUTPUT=""
+	CONFIG_REJECTED=0
 	GEODATA_TRANSIENT=0
 	[ -x "$bin" ] || {
 		CONFIG_TEST_OUTPUT="$(code_message core_missing "core missing, run core-update")"
@@ -209,6 +272,15 @@ xray_config_test() {
 	# Missing files are staged in RAM; the core must read the candidate set.
 	geodata_ensure "$config.profile" || {
 		CONFIG_TEST_OUTPUT="$GEODATA_ERROR"
+		case "$GEODATA_ERROR" in
+		*'[E:geodata_missing|'*)
+			# No asset provides the file: every retry fails the same way, like Xray's own verdict.
+			CONFIG_REJECTED=1
+			err "$GEODATA_ERROR"
+			;;
+		# The start error; procd or init's "Start failed" logs it once per attempt.
+		?*) printf 'Error: %s\n' "$GEODATA_ERROR" >&2 ;;
+		esac
 		geodata_settle err
 		return 1
 	}
@@ -237,6 +309,7 @@ xray_config_test() {
 		CONFIG_TEST_OUTPUT="$(code_message config_test_oom "Not enough memory to check the configuration")"
 		err "$CONFIG_TEST_OUTPUT"
 	else
+		CONFIG_REJECTED=1
 		err_code config_rejected "Xray rejected the configuration"
 	fi
 	geodata_settle err
@@ -247,6 +320,8 @@ xray_config_test() {
 # never has to run the core. ok|err (err keeps Xray's last 20 lines).
 config_check_record() {
 	ensure_dir "$PKG_STATE_DIR" || return 1
+	# runtime_config_build remembers a new rejection after this.
+	rm -f "$CONFIG_REJECTED_FILE"
 	if [ "$1" = ok ]; then
 		rm -f "$CONFIG_ERR_FILE" "$CONFIG_INVALID_FILE"
 		touch "$CONFIG_OK_FILE"

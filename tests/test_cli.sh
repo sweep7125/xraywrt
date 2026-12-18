@@ -37,12 +37,13 @@ assert_false 'read wrapper rejects profiles arguments' env XRAYWRT_BACKEND="$bac
 # The subscription link is a credential: the read wrapper always asks for the masked form.
 assert_eq 'backend subscription-json --mask' "$(XRAYWRT_BACKEND="$backend" sh "$read_cli" subscription-json)" 'read wrapper masks the subscription link'
 assert_false 'read wrapper rejects subscription-json arguments' env XRAYWRT_BACKEND="$backend" sh "$read_cli" subscription-json x
-assert_eq 'backend check-ip' "$(XRAYWRT_BACKEND="$backend" sh "$read_cli" check-ip)" 'check-ip read wrapper'
-assert_false 'read wrapper rejects check-ip arguments' env XRAYWRT_BACKEND="$backend" sh "$read_cli" check-ip x
 assert_false 'read wrapper rejects config-check' env XRAYWRT_BACKEND="$backend" sh "$read_cli" config-check
-# Execute dispatch with the normal module bootstrap removed, not a duplicated case.
-strip_xraywrt_cli_bootstrap >"$tmpdir/cli.sh"
+# Execute dispatch of the real CLI, not a duplicated case.
+xraywrt_cli_copy >"$tmpdir/cli.sh"
 export XRAYWRT_LIB_DIR
+for alias in add-subscription use-subscription delete-subscription update-lists geodata-update recover; do
+ assert_false "no standalone $alias" grep -q "^$alias)" "$tmpdir/cli.sh"
+done
 sed '/^case "$cmd" in/i profile_json() { printf "profile:%s\\n" "$*"; }' "$tmpdir/cli.sh" >"$tmpdir/profile-cli.sh"
 assert_eq 'profile:--compact' "$(sh "$tmpdir/profile-cli.sh" profile-json --compact)" 'compact profile reaches backend'
 assert_eq 'profile:' "$(sh "$tmpdir/profile-cli.sh" profile-json)" 'default profile unchanged'
@@ -86,72 +87,10 @@ pass 'runtime-config usage'
 )
 pass 'runtime-config backend dispatch'
 
-# Run real core_update_locked and dispatch, substituting only update/service edges.
-strip_xraywrt_cli_bootstrap >"$tmpdir/core-cli.sh"
-cat >"$tmpdir/init" <<'I'
-#!/bin/sh
-[ "$1" = restart ] || exit 99
-sleep 0.1
-echo restarted >"$RESTART_MARKER"
-if [ "${RESTART_LOCK_CHECK:-0}" = 1 ]; then
- exec 7>>"$CORE_STATE_DIR/core.flock"
- flock -n 7 || { echo 'Error: core update lock still held at restart' >&2; exit 97; }
- echo released >"$CORE_STATE_DIR/restart.lock"
-fi
-[ -z "${RESTART_ERROR:-}" ] || printf '\nError: %s\n\n' "$RESTART_ERROR" >&2
-exit "$RESTART_RC"
-I
-chmod +x "$tmpdir/init"
-export INIT_STUB="$tmpdir/init" RESTART_MARKER="$tmpdir/restarted"
-sed '/^cmd=/,$d' "$tmpdir/core-cli.sh" >"$tmpdir/core-prefix.sh"
+xraywrt_cli_copy >"$tmpdir/core-cli.sh"
 export CORE_STATE_DIR="$tmpdir/core-state"
 mkdir -p "$CORE_STATE_DIR"
-cat >>"$tmpdir/core-prefix.sh" <<'STUBS'
-PKG_STATE_DIR="$CORE_STATE_DIR"
-eval "$(sed -n '/^core_update_locked()/,/^}/p' "$XRAYWRT_LIB_DIR/core.sh" | sed 's|/etc/init.d/xraywrt restart|"$INIT_STUB" restart|')"
-core_version() { echo v1.19.30; }
-core_update_json() { command printf '{"updated":%s,"version":"v1.19.32","error":null}\n' "$UPDATED"; return "$UPDATE_RC"; }
-service_running() { [ "$RUNNING" = 1 ]; }
-printf() {
- if [ "$1" = '%s\n' ] && [ "${EXPECT_RESTART:-0}" = 1 ] && [ ! -f "$RESTART_MARKER" ]; then
-  echo 'printed before restart finished' >"$EARLY_PRINT"
- fi
- command printf "$@"
-}
-STUBS
-sed -n '/^cmd=/,$p' "$tmpdir/core-cli.sh" >>"$tmpdir/core-prefix.sh"
-mv "$tmpdir/core-prefix.sh" "$tmpdir/core-cli.sh"
-export UPDATED=true UPDATE_RC=0 RUNNING=1 RESTART_RC=0 EXPECT_RESTART=1 EARLY_PRINT="$tmpdir/early"
-out="$(sh "$tmpdir/core-cli.sh" core-update)"
-assert_false 'CLI prints only after foreground restart' test -e "$EARLY_PRINT"
-assert_eq true "$(jq -r .restarted <<<"$out")" 'successful restart reported'
-for scenario in stopped unchanged update_failure restart_failure; do
- rm -f "$RESTART_MARKER" "$EARLY_PRINT"
- export UPDATED=true UPDATE_RC=0 RUNNING=1 RESTART_RC=0 EXPECT_RESTART=0
- case "$scenario" in
- stopped) export RUNNING=0 ;;
- unchanged) export UPDATED=false ;;
- update_failure) export UPDATE_RC=1 ;;
- restart_failure) export RESTART_RC=1 EXPECT_RESTART=1 ;;
- esac
- rc=0
- out="$(sh "$tmpdir/core-cli.sh" core-update 2>"$tmpdir/core.err")" || rc=$?
- assert_eq false "$(jq -r .restarted <<<"$out")" "$scenario not restarted"
- case "$scenario" in
- restart_failure)
-  assert_eq 1 "$rc" 'restart failure status'
-  assert_eq true "$(jq -r .updated <<<"$out")" 'updated kept on restart failure'
-  assert_eq v1.19.32 "$(jq -r .version <<<"$out")" 'version kept on restart failure'
-  assert_eq 'Xray core updated, but the service restart failed [E:core_restart_empty]' "$(jq -r .error <<<"$out")" 'clear restart error in JSON'
-  assert_file_contains "$tmpdir/core.err" "Error: $(jq -r .error <<<"$out")" 'restart error in stderr'
-  ;;
- update_failure) assert_eq 1 "$rc" 'update failure status' ;;
- *) assert_eq 0 "$rc" 'no-op status' ;;
- esac
- [ "$scenario" = restart_failure ] || assert_false 'no restart when unnecessary' test -e "$RESTART_MARKER"
-done
-pass 'core CLI synchronous restart and result'
-
+sed -i '/^cmd=/i PKG_STATE_DIR="$CORE_STATE_DIR"' "$tmpdir/core-cli.sh"
 # polish: core update busy
 (
  set -e
@@ -167,25 +106,6 @@ pass 'core CLI synchronous restart and result'
  assert_file_contains "$tmpdir/core-busy.err" 'Error: Another core update is running' 'busy stderr'
 )
 pass 'core update busy'
-
-# polish: restart error kept
-(
- set -e
- restart_rc=0
- restart_out="$(UPDATED=true UPDATE_RC=0 RUNNING=1 RESTART_RC=1 EXPECT_RESTART=0 RESTART_ERROR='Xray rejected the configuration' sh "$tmpdir/core-cli.sh" core-update 2>"$tmpdir/restart-detail.err")" || restart_rc=$?
- assert_eq 1 "$restart_rc" 'restart error status'
- assert_eq 'Xray core updated, but the service restart failed: Xray rejected the configuration [E:core_restart|Xray rejected the configuration]' "$(jq -r .error <<<"$restart_out")" 'restart error kept'
-)
-pass 'restart error kept'
-
-# polish: lock released before restart
-(
- set -e
- lock_out="$(UPDATED=true UPDATE_RC=0 RUNNING=1 RESTART_RC=0 EXPECT_RESTART=0 RESTART_LOCK_CHECK=1 sh "$tmpdir/core-cli.sh" core-update)" || fail 'restart cannot take core lock'
- assert_eq true "$(jq -r .restarted <<<"$lock_out")" 'lock released before restart'
- assert_file_contains "$CORE_STATE_DIR/restart.lock" released 'init takes independent core lock'
-)
-pass 'lock released before restart'
 
 assert_eq 'backend lists-json' "$(XRAYWRT_BACKEND="$backend" sh "$read_cli" lists-json)" 'lists-json read wrapper'
 sed -i '/^case "$cmd" in/i lists_json() { echo lists-json; }' "$tmpdir/cli.sh"
@@ -207,7 +127,7 @@ assert_eq 'job-run:1-2 service stop' "$(sh "$tmpdir/cli.sh" job-run 1-2 service 
 pass 'job CLI boundary'
 
 # Exercise real config locking and CLI dispatch with harmless config operations.
-strip_xraywrt_cli_bootstrap >"$tmpdir/config-cli.sh"
+xraywrt_cli_copy >"$tmpdir/config-cli.sh"
 sed '/^cmd=/,$d' "$tmpdir/config-cli.sh" >"$tmpdir/config-prefix.sh"
 cat >>"$tmpdir/config-prefix.sh" <<'STUBS'
 . "$XRAYWRT_LIB_DIR/config.sh"
@@ -229,13 +149,15 @@ sh "$tmpdir/config-cli.sh" save-config /tmp/xraywrt-config.test
 assert_eq $'lock\nsave:/tmp/xraywrt-config.test' "$(cat "$CONFIG_ORDER")" 'cli save runs under the lock'
 for op in save-config restore-config; do
  rc=0
- CONFIG_RC=7 sh "$tmpdir/config-cli.sh" "$op" /tmp/xraywrt-config.test || rc=$?
+ set -- "$op"
+ [ "$op" != save-config ] || set -- "$@" /tmp/xraywrt-config.test
+ CONFIG_RC=7 sh "$tmpdir/config-cli.sh" "$@" || rc=$?
  assert_eq 7 "$rc" "$op returns locked operation status"
 done
 pass 'config CLI lock and return status'
 
 # core-update CLI (spec 4.3): options pass unchanged through the real lock wrapper.
-sed '/^case "$cmd" in/i core_update_json() { for a; do command printf "[%s]" "$a"; done >"$CORE_STATE_DIR/file-args"; echo '\''{"updated":false,"version":"1.2.3","error":null}'\''; }' "$tmpdir/core-cli.sh" >"$tmpdir/offline-cli.sh"
+sed '/^case "$cmd" in/i package_update() { shift; for a; do command printf "[%s]" "$a"; done >"$CORE_STATE_DIR/file-args"; echo '\''{"updated":false,"version":"1.2.3","error":null}'\''; }' "$tmpdir/core-cli.sh" >"$tmpdir/offline-cli.sh"
 forwarded() {
  : >"$CORE_STATE_DIR/file-args"
  EXPECT_RESTART=0 sh "$tmpdir/offline-cli.sh" core-update "$@" >/dev/null || fail "core-update $* rejected"
@@ -254,14 +176,14 @@ acl="$ROOT_DIR/rootfs/usr/share/rpcd/acl.d/luci-app-xraywrt.json"
 assert_eq 'null' "$(jq -c '."luci-app-xraywrt".write.file["/tmp/xraywrt-core.*"] // null' "$acl")" 'no ACL to upload a core file'
 pass 'core-update CLI options'
 
-# core-check: real dispatch, no arguments, not in the read wrapper (network + core.flock).
-sed '/^case "$cmd" in/i core_check_locked() { echo "check:$*"; }' "$tmpdir/core-cli.sh" >"$tmpdir/check-cli.sh"
-assert_eq 'check:' "$(sh "$tmpdir/check-cli.sh" core-check)" 'core-check dispatch'
-assert_false 'core-check rejects arguments' sh "$tmpdir/check-cli.sh" core-check x >/dev/null 2>&1
-assert_false 'read wrapper rejects core-check' env XRAYWRT_BACKEND="$backend" sh "$read_cli" core-check >/dev/null 2>&1
+# update-check: real dispatch, no arguments, not in the read wrapper (network + core.flock).
+sed '/^case "$cmd" in/i package_update() { echo "check:$1"; }' "$tmpdir/core-cli.sh" >"$tmpdir/check-cli.sh"
+assert_eq 'check:update-check' "$(sh "$tmpdir/check-cli.sh" update-check)" 'update-check dispatch'
+assert_false 'update-check rejects arguments' sh "$tmpdir/check-cli.sh" update-check x >/dev/null 2>&1
+assert_false 'read wrapper rejects update-check' env XRAYWRT_BACKEND="$backend" sh "$read_cli" update-check >/dev/null 2>&1
 usage="$(sh "$tmpdir/cli.sh" 2>&1 || true)"
-[[ "$usage" == *'core-update [--no-rollback]'* && "$usage" == *core-check* ]] || fail "usage lists core commands: $usage"
-pass 'core-check CLI'
+[[ "$usage" == *'core-update [--no-rollback]'* && "$usage" == *update-check* ]] || fail "usage lists core commands: $usage"
+pass 'update-check CLI'
 
 # B3: read-only list, state-changing override under the existing runtime lock.
 assert_eq 'backend balancers' "$(XRAYWRT_BACKEND="$backend" sh "$read_cli" balancers)" 'balancers read wrapper'
@@ -277,7 +199,7 @@ sh "$tmpdir/offline-cli.sh" core-update --channel a/b >"$tmpdir/channel.out" 2>&
 assert_file_not_contains "$ROOT_DIR/rootfs/usr/lib/xraywrt/core.sh" 'alternate channels' 'no dead channel branch'
 
 # Exercise the real auto-update dispatcher with controlled discovery outcomes.
-strip_xraywrt_cli_bootstrap >"$tmpdir/auto-cli.sh"
+xraywrt_cli_copy >"$tmpdir/auto-cli.sh"
 sed -i '/^case "$cmd" in/i\
 settings_load() { LISTS_INTERVAL="$TEST_INTERVAL"; }\
 subscription_due() { [ "$TEST_SUB_DUE" = 1 ]; }\

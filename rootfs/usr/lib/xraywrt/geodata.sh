@@ -5,7 +5,7 @@
 # State of the last geodata_ensure:
 #   GEODATA_FETCHED   candidate files staged in tmpfs; journal owns publication
 #   GEODATA_ERROR     reason of a failure
-#   GEODATA_TRANSIENT 1 when only a download failed or the config check was killed (a retry may help)
+#   GEODATA_TRANSIENT 1 when only a download failed, RAM was short or the config check was killed (a retry may help)
 GEODATA_FETCHED=""
 GEODATA_PREPARING=0
 
@@ -19,11 +19,10 @@ geodata_snapshot() {
 		[ ! -f "$file" ] || set -- "$@" "$file"
 	done
 	if [ "$#" -gt 0 ]; then
-		sha256sum "$@" >"$snapshot.tmp.$$" || return 1
+		atomic_output "$snapshot" sha256sum "$@"
 	else
-		: >"$snapshot.tmp.$$" || return 1
+		atomic_output "$snapshot" true
 	fi
-	mv -f "$snapshot.tmp.$$" "$snapshot"
 }
 
 geodata_unchanged() {
@@ -36,7 +35,7 @@ geodata_unchanged() {
 
 geodata_name_valid() {
 	case "$1" in
-	'' | .dat | *[!A-Za-z0-9._-]*) return 1 ;;
+	'' | .* | -* | *[!A-Za-z0-9._-]*) return 1 ;;
 	*.dat) return 0 ;;
 	esac
 	return 1
@@ -44,6 +43,33 @@ geodata_name_valid() {
 
 geodata_assets() {
 	sed -n 's/^geodata \([^ ]*\) .*/\1/p' "$1"
+}
+
+# A regular file or absent, never a symlink.
+geodata_plain() {
+	[ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
+}
+
+geodata_slot_safe() {
+	geodata_plain "$XRAY_SHARE_DIR/$1" && geodata_plain "$XRAY_SHARE_DIR/$1.old" && geodata_plain "$XRAY_SHARE_DIR/$1.new"
+}
+
+geodata_check_fail() {
+	geodata_settle err || return 1
+	err_code geodata_check 'The router core rejected the geodata files with your settings. No files were replaced.'
+	return 1
+}
+
+# geodata_first_missing <refs-file>: first ref that the candidate set lacks.
+geodata_first_missing() {
+	local name=""
+
+	while read -r name; do
+		[ -n "$name" ] || continue
+		[ -f "$GEODATA_TMP_DIR/assets/$name" ] && continue
+		printf '%s\n' "$name"
+		break
+	done <"$1"
 }
 
 # geodata_routes <url>: <url>; for a GitHub repo file its jsDelivr twin (or
@@ -93,13 +119,13 @@ geodata_fetch() {
 		return 1
 		;;
 	esac
-	avail="$(awk '$1 == "MemAvailable:" { print $2; exit }' "$MEMINFO_FILE" 2>/dev/null)"
-	if is_uint "$avail"; then
-		avail=$(($(uint_norm "$avail") * 1024 - 16777216))
+	if mem_avail; then
+		avail=$((MEM_AVAIL - RAM_RESERVE_BYTES))
 		[ "$avail" -ge "$limit" ] || limit="$avail"
 	fi
 	[ "$limit" -gt 0 ] || {
-		GEODATA_ERROR="geodata $file: not enough RAM"
+		GEODATA_ERROR="$(code_message geodata_ram 'Not enough router memory to check the geodata files. No files were replaced.')"
+		GEODATA_TRANSIENT=1
 		return 1
 	}
 	ensure_dir "$GEODATA_TMP_DIR" || return 1
@@ -141,10 +167,9 @@ geodata_stage_begin() {
 }
 
 geodata_stage_file() {
-	local source="$1" name="$2" size="" avail="" target="$XRAY_SHARE_DIR/$2"
+	local source="$1" name="$2" size="" target="$XRAY_SHARE_DIR/$2"
 
-	if ! { geodata_name_valid "$name" && [ -f "$source" ] && [ ! -L "$source" ] &&
-		[ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; }; }; then
+	if ! { geodata_name_valid "$name" && [ -f "$source" ] && [ ! -L "$source" ] && geodata_plain "$target"; }; then
 		GEODATA_ERROR="$(code_message geodata_path 'The geodata file name or path is unsafe. No files were replaced.')"
 		return 1
 	fi
@@ -153,9 +178,9 @@ geodata_stage_file() {
 		GEODATA_ERROR="$(code_message geodata_size 'The geodata file is empty or too large. No files were replaced.')"
 		return 1
 	}
-	avail="$(awk '$1 == "MemAvailable:" { print $2; exit }' "$MEMINFO_FILE" 2>/dev/null)"
-	if is_uint "$avail" && [ $(($(uint_norm "$avail") * 1024)) -lt $((size + 16777216)) ]; then
+	if mem_avail && [ "$MEM_AVAIL" -lt $((size + RAM_RESERVE_BYTES)) ]; then
 		GEODATA_ERROR="$(code_message geodata_ram 'Not enough router memory to check the geodata files. No files were replaced.')"
+		GEODATA_TRANSIENT=1
 		return 1
 	fi
 	rm -f "$GEODATA_TMP_DIR/assets/$name"
@@ -211,12 +236,7 @@ geodata_publish() {
 	[ ! -e "$journal" ] && [ ! -L "$journal" ] || return 1
 	for name in $GEODATA_FETCHED; do
 		[ "$name" = .manual ] || geodata_name_valid "$name" || return 1
-		[ ! -L "$XRAY_SHARE_DIR/$name" ] &&
-			{ [ ! -e "$XRAY_SHARE_DIR/$name" ] || [ -f "$XRAY_SHARE_DIR/$name" ]; } &&
-			[ ! -L "$XRAY_SHARE_DIR/$name.old" ] &&
-			[ ! -L "$XRAY_SHARE_DIR/$name.new" ] &&
-			{ [ ! -e "$XRAY_SHARE_DIR/$name.old" ] || [ -f "$XRAY_SHARE_DIR/$name.old" ]; } &&
-			{ [ ! -e "$XRAY_SHARE_DIR/$name.new" ] || [ -f "$XRAY_SHARE_DIR/$name.new" ]; } || return 1
+		geodata_slot_safe "$name" || return 1
 		size=$((size + $(wc -c <"$GEODATA_TMP_DIR/assets/$name")))
 	done
 	free="$(df -k "$XRAY_SHARE_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }')"
@@ -225,7 +245,7 @@ geodata_publish() {
 		err "$GEODATA_ERROR"
 		return 1
 	}
-	[ ! -L "$journal.tmp" ] && { [ ! -e "$journal.tmp" ] || [ -f "$journal.tmp" ]; } || return 1
+	geodata_plain "$journal.tmp" || return 1
 	GEODATA_PREPARING=1
 	printf 'prepare\n' >"$journal.tmp" || return 1
 	for name in $GEODATA_FETCHED; do
@@ -246,7 +266,7 @@ geodata_publish() {
 	for name in $GEODATA_FETCHED; do
 		mv -f "$XRAY_SHARE_DIR/$name.new" "$XRAY_SHARE_DIR/$name" || return 1
 	done
-	geodata_journal_stage published
+	sync
 }
 
 # Caller holds the runtime lock (including startup). Restoration is repeatable:
@@ -268,12 +288,7 @@ geodata_recover_files() {
 	while read -r name present extra; do
 		{ [ "$name" = .manual ] || geodata_name_valid "$name"; } &&
 			{ [ "$present" = 0 ] || [ "$present" = 1 ]; } && [ -z "$extra" ] &&
-			[ ! -L "$XRAY_SHARE_DIR/$name" ] &&
-			{ [ ! -e "$XRAY_SHARE_DIR/$name" ] || [ -f "$XRAY_SHARE_DIR/$name" ]; } &&
-			[ ! -L "$XRAY_SHARE_DIR/$name.old" ] &&
-			[ ! -L "$XRAY_SHARE_DIR/$name.new" ] &&
-			{ [ ! -e "$XRAY_SHARE_DIR/$name.old" ] || [ -f "$XRAY_SHARE_DIR/$name.old" ]; } &&
-			{ [ ! -e "$XRAY_SHARE_DIR/$name.new" ] || [ -f "$XRAY_SHARE_DIR/$name.new" ]; } || return 1
+			geodata_slot_safe "$name" || return 1
 	done <<EOF
 $(sed '1d' "$journal")
 EOF
@@ -318,18 +333,35 @@ geodata_settle() {
 	return 0
 }
 
-# Remove share/ files that no asset lists and no rule references, except
-# manual uploads (share/.manual) - they only take flash.
+# A missing or unreadable profile cannot prove a file is unused.
 geodata_prune() {
-	local profile="$1" path="" name=""
+	local path="" name="" protected="" profile="" entries=""
 
-	[ -r "$profile" ] || return 0
-	for path in "$XRAY_SHARE_DIR"/*; do
-		[ -f "$path" ] || continue
+	for profile in "$@"; do
+		[ -s "$profile" ] || return 0
+		entries="$(geodata_assets "$profile")" || return 0
+		protected="$protected
+$entries"
+		entries="$(sed -n 's/^geodata-ref //p' "$profile")" || return 0
+		protected="$protected
+$entries"
+	done
+	geodata_plain "$GEODATA_MANUAL_FILE" || return 0
+	if [ -f "$GEODATA_MANUAL_FILE" ]; then
+		entries="$(cat "$GEODATA_MANUAL_FILE")" || return 0
+		protected="$protected
+$entries"
+	fi
+	for path in "$XRAY_SHARE_DIR"/*.dat; do
 		name="${path##*/}"
-		grep -qxF "geodata-ref $name" "$profile" && continue
-		geodata_assets "$profile" | grep -qxF "$name" && continue
-		grep -qxF "$name" "$GEODATA_MANUAL_FILE" 2>/dev/null && continue
+		[ -f "$path" ] && [ ! -L "$path" ] || continue
+		geodata_name_valid "$name" || continue
+		case "$protected
+" in
+		*"
+$name
+"*) continue ;;
+		esac
 		rm -f "$path"
 	done
 }
@@ -362,6 +394,11 @@ geodata_apply() {
 	local candidate="$PKG_TMP_DIR/geodata-check.json" rc=0
 
 	geodata_apply_checked "$@" || rc=$?
+	if [ "$rc" = 0 ] && [ -z "${1:-}" ]; then
+		set -- "$candidate.profile"
+		if service_running; then set -- "$@" "$RUNTIME_CONFIG.profile"; fi
+		geodata_prune "$@"
+	fi
 	rm -f "$candidate" "$candidate.profile" "$candidate.pending-refs" "$candidate.live-refs"
 	return "$rc"
 }
@@ -376,41 +413,37 @@ geodata_apply_checked() {
 	else
 		: >"$candidate.profile" || { geodata_fail; return 1; }
 	fi
+	if [ -z "$manual" ]; then
+		geodata_ensure "$candidate.profile" "${2:-0}" || { geodata_fail; return 1; }
+		[ -n "$GEODATA_FETCHED" ] || { printf '{}\n'; return 0; }
+	fi
 	: >"$candidate.pending-refs" || { geodata_fail; return 1; }
 	if [ -f "$candidate" ] && ! xraywrt-json geodata-refs "$candidate" >"$candidate.pending-refs"; then
-		geodata_settle err || return 1
-		err_code geodata_check 'The router core rejected the geodata files with your settings. No files were replaced.'
+		geodata_check_fail
 		return 1
 	fi
 	: >"$candidate.live-refs" || { geodata_fail; return 1; }
 	if [ "$running" = 1 ] && ! xraywrt-json geodata-refs "$RUNTIME_CONFIG" >"$candidate.live-refs"; then
-		geodata_settle err || return 1
-		err_code geodata_check 'The router core rejected the geodata files with your settings. No files were replaced.'
+		geodata_check_fail
 		return 1
 	fi
 	for name in $GEODATA_FETCHED; do
-		if ! grep -qxF "$name" "$candidate.pending-refs" &&
-			! grep -qxF "$name" "$candidate.live-refs"; then
-			warning="$(code_message geodata_unverified 'These files are not used by the current settings, so they cannot be checked now. They will be checked when settings start using them.')"
-		else
+		if grep -qxF -e "$name" "$candidate.live-refs"; then
+			used=1 live_used=1
+		elif [ "$?" -ne 1 ]; then
+			geodata_check_fail
+			return 1
+		elif grep -qxF -e "$name" "$candidate.pending-refs"; then
 			used=1
-		fi
-		if grep -qxF "$name" "$candidate.live-refs"; then
-			live_used=1
+		elif [ "$?" -ne 1 ]; then
+			geodata_check_fail
+			return 1
+		else
+			warning="$(code_message geodata_unverified 'These files are not used by the current settings, so they cannot be checked now. They will be checked when settings start using them.')"
 		fi
 	done
-	while read -r name; do
-		[ -n "$name" ] || continue
-		[ -f "$GEODATA_TMP_DIR/assets/$name" ] && continue
-		pending_missing="$name"
-		break
-	done <"$candidate.pending-refs"
-	while read -r name; do
-		[ -n "$name" ] || continue
-		[ -f "$GEODATA_TMP_DIR/assets/$name" ] && continue
-		live_missing="$name"
-		break
-	done <"$candidate.live-refs"
+	pending_missing="$(geodata_first_missing "$candidate.pending-refs")"
+	live_missing="$(geodata_first_missing "$candidate.live-refs")"
 	if [ -n "$manual" ] && [ "$used" = 1 ]; then
 		missing="$pending_missing"
 		[ -n "$missing" ] || missing="$live_missing"
@@ -420,15 +453,13 @@ geodata_apply_checked() {
 	fi
 	if [ -x "$XRAY_BIN" ]; then
 		if [ -z "$pending_missing" ] && [ -f "$candidate" ] && ! xray_config_test_run "$candidate" "$XRAY_BIN" "$GEODATA_TMP_DIR/assets"; then
-			geodata_settle err || return 1
-			err_code geodata_check 'The router core rejected the geodata files with your settings. No files were replaced.'
+			geodata_check_fail
 			return 1
 		fi
 		# The same bytes need no second run when the pending config is the live one.
 		if [ -z "$live_missing" ] && [ "$running" = 1 ] && [ -f "$RUNTIME_CONFIG" ] && ! { [ -f "$candidate" ] && cmp -s "$candidate" "$RUNTIME_CONFIG"; }; then
 			xray_config_test_run "$RUNTIME_CONFIG" "$XRAY_BIN" "$GEODATA_TMP_DIR/assets" || {
-				geodata_settle err || return 1
-				err_code geodata_check 'The router core rejected the geodata files with your settings. No files were replaced.'
+				geodata_check_fail
 				return 1
 			}
 		fi
@@ -441,7 +472,7 @@ geodata_apply_checked() {
 		else
 			: >"$GEODATA_TMP_DIR/assets/.manual" || { geodata_fail; return 1; }
 		fi
-		grep -qxF "$manual" "$GEODATA_TMP_DIR/assets/.manual" ||
+		grep -qxF -e "$manual" "$GEODATA_TMP_DIR/assets/.manual" ||
 			printf '%s\n' "$manual" >>"$GEODATA_TMP_DIR/assets/.manual" || { geodata_fail; return 1; }
 		GEODATA_FETCHED="$GEODATA_FETCHED .manual"
 	fi
@@ -451,7 +482,7 @@ geodata_apply_checked() {
 	if [ "$live_used" = 1 ] && service_running && ! core_restart; then
 		geodata_settle err || return 1
 		if ! core_restart; then
-			err_code geodata_restart_rollback 'The previous geodata was restored, but XrayWRT could not restart. Traffic may go direct. Restart XrayWRT and check the system log.'
+			err_code geodata_restart_rollback 'The previous geodata was restored, but XrayWRT could not restart. VPN traffic may be unavailable. Restart XrayWRT and check the system log.'
 		else
 			err_code geodata_restart 'The new geodata could not be applied. The previous files were restored.'
 		fi
@@ -475,18 +506,7 @@ geodata_update() {
 		return $?
 	fi
 	[ "${1:-}" != --force ] || force=1
-	settings_load && profile_ensure || return 1
-	geodata_ensure "$PROFILE_FILE" "$force" || {
-		err "$GEODATA_ERROR"
-		geodata_settle err
-		return 1
-	}
-	if [ -n "$GEODATA_FETCHED" ]; then
-		geodata_apply || return 1
-	else
-		printf '{}\n'
-	fi
-	geodata_prune "$PROFILE_FILE"
+	settings_load && ensure_dir "$PKG_TMP_DIR" && geodata_apply "" "$force"
 }
 
 # The uploaded file (up to 64 MB of RAM in /tmp) is removed on every exit path.
@@ -506,6 +526,10 @@ geodata_install_uploaded() {
 		return 1
 	fi
 	settings_load || return 1
+	if provider_locked geodata; then
+		err_code geodata_locked 'This subscription does not allow personal rule databases.'
+		return 1
+	fi
 	geodata_stage_begin || { geodata_fail; return 1; }
 	geodata_stage_file "$file" "$name" || { geodata_fail; return 1; }
 	geodata_apply "$name"

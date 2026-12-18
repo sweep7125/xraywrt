@@ -35,7 +35,7 @@ atomic_write() { return 1; }
 if service_recovery_reload $$; then exit 1; fi
 [ ! -e "$RUNNING_MARKER" ]
 [ -e "$DEGRADED_FILE" ]
-[ ! -e "$PKG_STATE_DIR/policy" ]
+[ -e "$PKG_STATE_DIR/policy" ]
 . "$XRAYWRT_LIB_DIR/helpers.sh"
 policy_reapply() { touch "$PKG_STATE_DIR/policy" "$USER_STOP_FILE"; }
 service_recovery_reload $$
@@ -130,9 +130,11 @@ XRAY_CONFIG="$RECOVERY_LIVE/source"
 RUNTIME_CONFIG="$PKG_TMP_DIR/config.json"
 PROFILE_FILE="$RUNTIME_CONFIG.profile"
 XRAY_BIN="$RECOVERY_LIVE/core"
+core_package_installed() { :; }
 SUPERVISOR_CMD="$RECOVERY_LIVE/cli run-service"
 WATCHDOG_INTERVAL=0.05
 WATCHDOG_FAILS=1
+xray_api() { :; }
 CORE_READY_WAIT=5
 settings_load() { :; }
 cron_update() { :; }
@@ -214,7 +216,7 @@ ASH
 pass 'live degraded CLI reload and external recovery publish latest inputs without self-USR1 wait'
 
 (
- load_modules constants.sh helpers.sh validate.sh lists.sh dns.sh service.sh
+ load_modules constants.sh helpers.sh validate.sh lists.sh dns.sh nft.sh service.sh
  setup_runtime_paths "$tmpdir/callers"
  service_running() { return 0; }
  service_ready() { return 1; }
@@ -230,22 +232,26 @@ pass 'live degraded CLI reload and external recovery publish latest inputs witho
  route_ipv6_enabled() { return 1; }
  nft_connected_prefixes() { :; }
  nft_active() { return 0; }
- dns_apply() { fail 'degraded DNS refresh must not apply policy'; }
- route_setup() { fail 'degraded DNS refresh must not apply routes'; }
- nft_apply() { fail 'degraded DNS refresh must not apply nft'; }
+ dns_apply() { fail 'startup DNS refresh must not apply policy'; }
+ route_setup() { fail 'startup DNS refresh must not apply routes'; }
+ nft_apply() { fail 'startup DNS refresh must not apply nft'; }
  printf 'uses-wan-dns\n' >"$PROFILE_FILE"
  runtime_refresh() { fail 'startup WAN DNS cannot request restart'; }
  net_refresh
  touch "$DEGRADED_FILE"
  lists_apply /tmp/xraywrt-policy-list.changed - - >/dev/null
  assert_true 'degraded My rules call reload' test -e "$tmpdir/list-reloaded"
- # WAN DNS changes also refresh the live runtime, never policy while degraded.
+ # Degraded keeps the policy: a WAN change refreshes the runtime and the policy.
  runtime_refresh() { touch "$tmpdir/dns-refreshed"; }
+ dns_apply() { echo dns >>"$tmpdir/degraded-policy"; }
+ route_setup() { echo route >>"$tmpdir/degraded-policy"; }
+ nft_apply() { echo nft >>"$tmpdir/degraded-policy"; }
 
  net_refresh
  assert_true 'degraded WAN DNS refresh reaches runtime' test -e "$tmpdir/dns-refreshed"
+ assert_eq $'dns\nroute\nnft' "$(cat "$tmpdir/degraded-policy" 2>/dev/null)" 'degraded WAN refresh follows with DNS, routes and nft'
 )
-pass 'degraded domain-list and WAN-DNS callers update runtime without policy'
+pass 'degraded domain-list and WAN-DNS callers update runtime and policy'
 
 (
  load_modules constants.sh helpers.sh validate.sh lists.sh service.sh
@@ -277,6 +283,7 @@ pass 'list outcomes distinguish waiting from failed application'
  echo '{}' >"$RUNTIME_CONFIG"
  WATCHDOG_INTERVAL=0.001
  WATCHDOG_FAILS=1
+xray_api() { :; }
  probe_count=0
  settings_load() { :; }
  wait_for_ready() { :; }

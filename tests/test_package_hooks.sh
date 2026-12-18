@@ -84,7 +84,6 @@ extract_preinst() {
 	render_package_define preinst |
 		rewrite_package_paths |
 		sed \
-			-e "s|/tmp/luci-app-xraywrt.skip-start|$skip_start|g" \
 			-e "s|/tmp/xraywrt.skip-start|$skip_start|g" \
 			-e "s|/tmp/luci-app-xraywrt.was-running|$was_running_marker|g" \
 			-e "s|/lib/apk/db/installed|$tmpdir/apk-installed|g"
@@ -94,10 +93,10 @@ extract_postinst() {
 	render_package_define postinst |
 		rewrite_package_paths |
 		sed \
-			-e "s|/tmp/luci-app-xraywrt.skip-start|$skip_start|g" \
 			-e "s|/tmp/xraywrt.skip-start|$skip_start|g" \
 			-e "s|/tmp/luci-app-xraywrt.was-running|$was_running_marker|g" \
-			-e "s|/usr/lib/xraywrt/constants.sh|$XRAYWRT_LIB_DIR/constants.sh|g" \
+			-e "s|/tmp/luci-|$tmpdir/luci-|g" \
+			-e "s|/usr/lib/xraywrt/constants.sh|$XRAYWRT_LIB_DIR/constants.sh; USER_STOP_FILE=$tmpdir/stopped|g" \
 			-e "s|/usr/bin/xraywrt|$tmpdir/xraywrt|g" \
 			-e "s|/etc/init.d/xraywrt |$tmpdir/init-xraywrt |g" \
 			-e 's|/etc/init.d/rpcd reload|true|g'
@@ -243,6 +242,7 @@ exit 0
 EOF
 cat >"$tmpdir/init-xraywrt" <<EOF
 #!/bin/sh
+[ "\$XRAYWRT_UPDATE_CONTROL" = 1 ] || exit 1
 printf 'init:%s\n' "\$*" >>"$hook_log"
 EOF
 chmod +x "$tmpdir/bin/pgrep" "$tmpdir/init-xraywrt"
@@ -292,6 +292,15 @@ assert_eq 1 "$marker_fail_rc" "migrate failure with marker still exits 1"
 assert_file_contains "$hook_log" "init:start" "migrate failure with marker still starts the service"
 [[ ! -e "$was_running_marker" ]] || fail "marker removed after failed migrate"
 pass "was-running marker keeps service running across upgrade"
+
+PATH="$tmpdir/bin-running:$PATH" IPKG_INSTROOT="" "$preinst_path"
+: >"$tmpdir/stopped"
+: >"$hook_log"
+PATH="$tmpdir/bin-stopped:$PATH" IPKG_INSTROOT="" "$script_path"
+assert_file_contains "$hook_log" "init:stop" "upgrade stop uses update control"
+assert_file_not_contains "$hook_log" "init:start" "user Stop survives upgrade"
+rm -f "$tmpdir/stopped"
+pass "Stop between preinst and postinst prevents restart"
 
 printf 'new-config\n' >"$backup_path"
 printf 'old-config\n' >"$live_config"
@@ -405,6 +414,7 @@ for prefix in $upload_prefixes; do
 	esac || fail "backend accepts LuCI upload $prefix"
 done
 assert_eq '["exec"]' "$(jq -c '."luci-app-xraywrt".read.file["/usr/bin/xraywrt-read"]' "$acl_file")" "ACL read scope should execute only read-only backend wrapper"
+assert_eq null "$(jq -c '."luci-app-xraywrt".read.uci' "$acl_file")" 'read access cannot expose subscription credentials'
 # A14.1: exactly the backend entry points and upload prefixes LuCI uses.
 assert_eq '["/usr/bin/xraywrt-read"]' "$(jq -c '."luci-app-xraywrt".read.file | keys' "$acl_file")" "ACL read files are only the read wrapper"
 assert_eq '["/etc/init.d/xraywrt","/tmp/xraywrt-config.*","/tmp/xraywrt-geodata.*","/tmp/xraywrt-policy-list.*","/usr/bin/xraywrt"]' "$(jq -c '."luci-app-xraywrt".write.file | keys' "$acl_file")" "ACL write files are the backend, init script and upload prefixes"
@@ -412,7 +422,8 @@ assert_eq '["/etc/init.d/xraywrt","/tmp/xraywrt-config.*","/tmp/xraywrt-geodata.
 assert_eq '["exec"]' "$(jq -c '."luci-app-xraywrt".read.ubus.file' "$acl_file")" "ACL read scope has no ubus file.read (no LuCI caller)"
 # api.readLarge uses fs.exec_direct; cgi-exec checks session cgi-io/exec/read before the file ACL.
 assert_eq '["exec"]' "$(jq -c '."luci-app-xraywrt".read."cgi-io"' "$acl_file")" "ACL read scope grants cgi-exec for readLarge"
-assert_eq "null" "$(jq -c '."luci-app-xraywrt".write."cgi-io" // null' "$acl_file")" "cgi-exec granted once, in read scope"
+# cgi-upload checks session cgi-io/upload/write, then the file write ACL of the target.
+assert_eq '["upload"]' "$(jq -c '."luci-app-xraywrt".write."cgi-io"' "$acl_file")" "ACL write scope grants cgi-upload only (cgi-exec stays in read scope)"
 assert_eq '["exec"]' "$(jq -c '."luci-app-xraywrt".write.ubus.file' "$acl_file")" "ACL write scope has no ubus file.write (cgi-io stages uploads)"
 assert_eq '["exec"]' "$(jq -c '."luci-app-xraywrt".write.file["/usr/bin/xraywrt"]' "$acl_file")" "ACL should keep validated backend execution"
 assert_eq '["write"]' "$(jq -c '."luci-app-xraywrt".write.file["/tmp/xraywrt-config.*"]' "$acl_file")" "ACL should allow only XrayWRT temp config staging from LuCI"
@@ -485,7 +496,6 @@ assert_file_contains "$keep_file" "/opt/xraywrt/subs/*/config.json" "sysupgrade 
 assert_file_contains "$keep_file" "/opt/xraywrt/subs/*/subscription.json" "sysupgrade keeps the saved subscriptions' metadata"
 assert_file_contains "$keep_file" "/opt/xraywrt/subs/*/lists" "sysupgrade keeps the saved subscriptions' own lists"
 assert_file_not_contains "$keep_file" "subs/*/share" "sysupgrade drops the parked rule databases"
-assert_file_contains "$ROOT_DIR/rootfs/etc/apk/protected_paths.d/xraywrt.list" "/opt/xraywrt/lst/direct_dst.txt" "APK protected paths should preserve direct destination list"
 assert_file_not_contains "$ROOT_DIR/rootfs/etc/apk/protected_paths.d/xraywrt.list" "/www/luci-static" "APK protected paths should not preserve stale LuCI assets"
 
 pass "package hook snippets"
@@ -510,14 +520,12 @@ start_service
 assert_file_contains "$hook_log" "xraywrt:prepare" "a stale marker (failed install) must not block Start"
 [[ ! -e "$skip_start" ]] || fail "stale marker removed"
 : >"$hook_log"
-assert_file_not_contains "$hook_log" "xraywrt:prepare" "skipped start should not prepare"
 start_service
 assert_file_contains "$hook_log" "xraywrt:prepare" "next start should run normally"
 assert_file_contains "$hook_log" "procd:open" "next start should launch the service"
 pass "default postinst start skipped once"
 
 assert_eq null "$(jq -c '."luci-app-xraywrt".read.file["/opt/xraywrt/lst/direct_src.txt"]' "$acl_file")" "fourth list read ACL"
-assert_file_contains "$ROOT_DIR/Makefile" './rootfs/opt/xraywrt/lst/$$$$list.txt' "fourth list packaged"
 assert_file_not_contains "$ROOT_DIR/rootfs/www/luci-static/resources/view/xraywrt/traffic.js" LIST_FILES 'lists uses lists-json, not direct files'
 assert_file_contains "$ROOT_DIR/rootfs/www/luci-static/resources/view/xraywrt/traffic.js" "api.readLarge('lists-json')" 'lists reads large JSON through CGI helper'
 
@@ -580,9 +588,7 @@ XRAYWRT_LIB_DIR="$uninstall_root/lib" ash "$uninstall_root/cli" uninstall
 assert_eq 'init:stop' "$(head -n 1 "$uninstall_root/actions")" "uninstall stops first, outside runtime lock"
 assert_false 'uninstall removes fw4 input include even with a lingering policy' test -e "$uninstall_root/usr/share/nftables.d/chain-pre/input/30-xraywrt.nft"
 assert_eq 1 "$(grep -c '^fw4:reload$' "$uninstall_root/actions")" 'uninstall reloads fw4 after removing include'
-for removed in bin/xray share; do
-	[[ ! -e "$uninstall_root/opt/xraywrt/$removed" && ! -L "$uninstall_root/opt/xraywrt/$removed" ]] || fail "uninstall removes $removed"
-done
+[[ ! -e "$uninstall_root/opt/xraywrt/share" && ! -L "$uninstall_root/opt/xraywrt/share" ]] || fail "uninstall removes share"
 for removed in etc/xraywrt/subscription.json etc/xraywrt/core.json etc/xraywrt/policy-cache tmp/xraywrt var/run/xraywrt tmp/dnsmasq.test.d/xraywrt.conf; do
 	[[ ! -e "$uninstall_root/$removed" ]] || fail "uninstall removes $removed"
 done
@@ -627,7 +633,7 @@ touch "$uninstall_root/opt/xraywrt/bin/xray" "$uninstall_root/opt/xraywrt/share/
 rc=0
 XRAYWRT_LIB_DIR="$uninstall_root/lib" ash "$uninstall_root/cli" uninstall || rc=$?
 assert_eq 1 "$rc" "uninstall reports cron cleanup failure"
-[[ ! -e "$uninstall_root/opt/xraywrt/bin/xray" ]] || fail "cron failure must not skip core deletion"
+[[ -e "$uninstall_root/opt/xraywrt/bin/xray" ]] || fail "uninstall must leave package files alone"
 [[ ! -e "$uninstall_root/opt/xraywrt/share" ]] || fail "cron failure must not skip geodata deletion"
 pass "uninstall continues deletions after cron failure"
 
@@ -668,9 +674,8 @@ run_core_hook() {
 	[[ -z "$exe" ]] || ln -s "$exe" "$core_proc/4242/exe"
 	[[ -z "$pid_file" ]] || echo 4242 >"$core_state/xray.pid"
 	if [[ "$lock" == held ]]; then
-		flock -x "$core_state/core.flock" sleep 5 &
-		lock_pid=$!
-		sleep 0.3
+		start_runtime_lock_holder "$core_state/core.flock" "$tmpdir/core-lock.ready"
+		lock_pid=$LOCK_HOLDER_PID
 	fi
 	ash "$core_hook"
 	[[ -z "$lock_pid" ]] || { kill "$lock_pid" 2>/dev/null; wait "$lock_pid" 2>/dev/null || true; }

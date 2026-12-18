@@ -76,7 +76,7 @@ pass 'generator separates config rejection from other failures'
  load_modules xray-config.sh
  lists_profile_filter() { :; }
  XRAY_CONFIG="$tmpdir/hand.json"
- printf '{"outbounds":[{"tag":"direct","protocol":"freedom"}]}\n' >"$XRAY_CONFIG"
+ printf '{"dns":{"servers":["localhost"]},"outbounds":[{"tag":"direct","protocol":"freedom"}]}\n' >"$XRAY_CONFIG"
  xray_params_json() { jq '.wan_dns = []' "$ROOT_DIR/tests/fixtures/xray/params/default.json"; }
  dns_wan_servers() { :; }
  rc=0
@@ -94,7 +94,7 @@ pass 'generator separates config rejection from other failures'
  dns_wan_servers() { :; }
  xray_params_json() { jq '.wan_dns = []' "$ROOT_DIR/tests/fixtures/xray/params/default.json"; }
  lists_profile_filter() { :; }
- printf '{"outbounds":[{"tag":"direct","protocol":"freedom"}]}\n' >"$XRAY_CONFIG"
+ printf '{"dns":{"servers":["localhost"]},"outbounds":[{"tag":"direct","protocol":"freedom"}]}\n' >"$XRAY_CONFIG"
  unset -f xray_config_generate
  source "$XRAYWRT_LIB_DIR/xray-config.sh"
  service_prepare_cmd 2>/dev/null && fail 'empty WAN DNS fails the start'

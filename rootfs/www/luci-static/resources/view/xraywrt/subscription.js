@@ -7,7 +7,7 @@
 return view.extend({
  load: () => configuration.load(),
  render: sub => E('div', { class: 'mw-page' }, [
-  E('h2', api.text(_('Subscription'))), api.jobNotice(), configuration.render(sub, 'subscription')
+  E('h2', api.text(_('Subscriptions'))), api.jobNotice(), configuration.render(sub, 'subscription')
  ]),
 
  handleSave: null,

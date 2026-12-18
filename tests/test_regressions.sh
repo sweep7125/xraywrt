@@ -28,6 +28,8 @@ provider() { jq "$1" "$ROOT_DIR/tests/fixtures/xray/src/single.json"; }
 generate() { xray_config_generate "$src" "$out" || fail "$name: generation failed"; }
 case "$name" in
 startup_settings|watchdog_settings)
+	core_package_installed() { :; }
+	xray_api() { :; }
 	RUNTIME_CONFIG="$out"
 	RUNTIME_LOCK_FILE="$tmpdir/lock"
 	SERVICE_PID_FILE="$PKG_STATE_DIR/pid"
@@ -35,11 +37,11 @@ startup_settings|watchdog_settings)
 	XRAY_BIN="$tmpdir/core"
 	printf '#!/bin/sh\nexec sleep 30\n' >"$XRAY_BIN"
 	chmod +x "$XRAY_BIN"
-	cp "$ROOT_DIR/tests/fixtures/xray/out/single.proxy-first.json" "$RUNTIME_CONFIG"
-	printf 'direct-first\n' >"$tmpdir/mode"
+	cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$RUNTIME_CONFIG"
+	printf 'fake-ip\n' >"$tmpdir/mode"
 	settings_load() { POLICY_MODE="$(cat "$tmpdir/mode")"; echo load >>"$events"; }
 	# Change settings after the initial load, before startup policy is installed.
-	wait_for_ready() { [ "$name" != startup_settings ] || echo proxy-first >"$tmpdir/mode"; }
+	wait_for_ready() { [ "$name" != startup_settings ] || echo core >"$tmpdir/mode"; }
 	policy_apply() {
 		assert_true "$name: policy applies under flock" test "${LOCK_DEPTH:-0}" -gt 0
 		assert_false "$name: own lock is not busy" lock_busy
@@ -57,7 +59,7 @@ startup_settings|watchdog_settings)
 		[ "$probe_count" -lt 5 ] || kill -9 "$pid"
 		if [ "$probe_count" = 2 ]; then
 			assert_false "$name: marker absent while degraded" test -e "$RUNNING_MARKER"
-			echo proxy-first >"$tmpdir/mode"
+			echo core >"$tmpdir/mode"
 		fi
 		[ "$probe_count" -ge 2 ] && [ "$probe_count" -le 4 ]
 	}
@@ -65,9 +67,9 @@ startup_settings|watchdog_settings)
 	run_service 2>/dev/null || rc=$?
 	assert_eq 1 "$rc" "$name: dead core exits for respawn"
 	if [ "$name" = startup_settings ]; then
-		assert_eq proxy-first "$(sed -n 's/^apply://p' "$events" | head -n1)" "$name: startup applies freshly loaded settings"
+		assert_eq core "$(sed -n 's/^apply://p' "$events" | head -n1)" "$name: startup applies freshly loaded settings"
 	else
-		assert_eq $'direct-first\nproxy-first' "$(sed -n 's/^apply://p' "$events")" "$name: recovery uses changed profile"
+		assert_eq $'fake-ip\ncore' "$(sed -n 's/^apply://p' "$events")" "$name: recovery uses changed profile"
 		assert_eq 3 "$(grep -c '^load$' "$events")" "$name: settings reloaded at startup and recovery"
 	fi
 	;;
@@ -76,6 +78,7 @@ auto_update_ready|lists_refresh_ready)
 	service_running() { return 0; }
 	settings_load() { LISTS_INTERVAL=1; }
 	subscription_due() { return 1; }
+	package_update() { :; }
 	lists_update_remote() { echo changed; }
 	lists_urls() { echo https://lists.example/list; }
 	with_lock() { "$@"; }

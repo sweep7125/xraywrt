@@ -12,11 +12,7 @@ load_modules constants.sh helpers.sh validate.sh xray-config.sh lists.sh service
 setup_runtime_paths "$tmpdir"
 
 
-LIST_DIR="$tmpdir/lst"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src.txt"
-DIRECT_SRC_LIST_FILE="$LIST_DIR/direct_src.txt"
-POLICY_CACHE_DIR="$tmpdir/cache"
+setup_list_paths "$tmpdir"
 PKG_TMP_DIR="$tmpdir/tmp"
 lists_ensure_files
 
@@ -51,6 +47,21 @@ assert_file_contains "$tmpdir/v6" "2606:4700::1;8443" "remote v6 keeps own ports
 assert_file_contains "$tmpdir/v6" ";53" "port-only entry in v6"
 assert_file_not_contains "$tmpdir/v4" "999.1.1.1" "invalid entry skipped"
 pass "mixed families resolved"
+
+for value in ::1 1::/64 2001:db8::1 fe80::1 ::ffff:1.2.3.4 1:2:3:4:5:6:7:8 1:2:3:4:5:6:7:8:9 1::2::3 12345:: :::; do
+ # is_ipv6 validates addresses; lists_classify additionally accepts CIDRs.
+ expected=""
+ if is_ipv6 "${value%/*}"; then expected="6 $value"; fi
+ assert_eq "$expected" "$(printf '%s\n' "$value" | lists_classify)" "IPv6 validators agree for $value"
+done
+for awk_impl in default busybox; do
+ (
+  if [ "$awk_impl" = busybox ]; then awk() { busybox awk "$@"; }; fi
+  assert_eq '' "$(printf '1::/129\n' | lists_classify)" "$awk_impl rejects IPv6 prefix above 128"
+  assert_eq '1::/129' "$(printf '1::/129\n' | lists_classify 1)" "$awk_impl reports invalid IPv6 prefix"
+ )
+done
+pass "IPv6 validators agree"
 
 # Provider selectors retain transport and port conditions for both families.
 printf '1.1.1.1;443;udp\n2001:db8::1;;tcp\n1.1.1.2;80-90;tcp\n1.1.1.3;443;sctp\n' | set_dst
@@ -147,10 +158,10 @@ printf 'has proxy-ips\nproxy-ip 1.2.3.4\nhas direct-ips\nproxy-ip x\ndirect-ip 7
 printf '5.6.7.8 core\n9.9.9.0/24 proxy\n6.6.6.6 direct\n6.6.6.7 gone\nexample.org core\n' >"$RULES_FILE"
 lists_resolve dst "$tmpdir/p4" "$tmpdir/p6"
 assert_eq $'1.2.3.4\n5.6.7.8\n9.9.9.0/24' "$(cat "$tmpdir/p4")" 'provider list plus own core and tag addresses; no site, direct or unknown target'
-POLICY_MODE=proxy-first
-assert_eq $'7.7.7.7\n6.6.6.6' "$(lists_source direct)" 'proxy-first: provider direct list plus own direct addresses'
-POLICY_MODE=direct-first
-assert_eq 6.6.6.6 "$(lists_source direct)" 'direct-first: only own direct addresses bypass'
+POLICY_MODE=core
+assert_eq $'7.7.7.7\n6.6.6.6' "$(lists_source direct)" 'core: provider direct list plus own direct addresses'
+POLICY_MODE=fake-ip
+assert_eq 6.6.6.6 "$(lists_source direct)" 'fake-ip: only own direct addresses bypass'
 printf 'has proxy-ips\nproxy-ip 999.1.1.1\nproxy-ip https://p.example/l.txt\n' >"$PROFILE_FILE"
 : >"$RULES_FILE"
 warn() { echo "$*" >>"$tmpdir/warnings"; }
@@ -181,7 +192,7 @@ PROFILE
  declare -F lists_profile_filter >/dev/null || fail 'lists_profile_filter helper missing'
  lists_profile_filter "$filter_profile"
  assert_eq $'proxy-ip 91.108.4.0/22\nproxy-ip https://p.example/x.txt;443' "$(cat "$filter_profile")" 'filter keeps ips and public https'
- assert_eq $'xraywrt: ignored list URL https://10.0.0.1/x.txt (only public https URLs)\nxraywrt: ignored list URL http://p.example/y (only public https URLs)' "$(cat "$tmpdir/filter.warnings")" 'exactly two filter warnings'
+ assert_eq $'xraywrt: ignored list URL 10.0.0.1 (only public https URLs)\nxraywrt: ignored list URL p.example (only public https URLs)' "$(cat "$tmpdir/filter.warnings")" 'exactly two filter warnings'
 )
 pass 'filter keeps ips'
 
@@ -220,12 +231,40 @@ printf '%s core\n' "${urls[@]}" >"$RULES_FILE"
 lists_profile_filter "$PROFILE_FILE"
 assert_eq https://p.example/l.txt "$(lists_provider_entries dst)" 'provider URLs filtered'
 for url in "${urls[@]}"; do
- assert_file_contains "$tmpdir/warnings" "xraywrt: ignored list URL $url (only public https URLs)" 'exact provider URL warning'
+ assert_file_contains "$tmpdir/warnings" "xraywrt: ignored list URL $(url_host "$url") (only public https URLs)" 'provider URL warning names only the host'
 done
+assert_false 'provider URL warnings carry no link path' grep -Fq '/x' "$tmpdir/warnings"
 rm "$PROFILE_FILE"
 assert_eq "$(printf '%s\n' "${urls[@]}" | grep -v '^ftp:')" "$(lists_source dst)" 'own URLs unrestricted; a link is http or https'
 : >"$RULES_FILE"
 pass 'provider url policy'
+
+# Default state: an empty My rules file must not start the generator at all.
+(
+ xraywrt-json() { echo called >>"$tmpdir/json-calls"; command xraywrt-json "$@"; }
+ : >"$RULES_FILE"
+ assert_eq '' "$(lists_rules_entries direct)$(lists_rules_urls)" 'empty My rules yield no entries'
+ [ ! -e "$tmpdir/json-calls" ] || fail 'empty My rules must not run xraywrt-json'
+ printf 'a.example direct\n' >"$RULES_FILE"
+ lists_rules_urls
+ [ -e "$tmpdir/json-calls" ] || fail 'non-empty My rules still run xraywrt-json'
+ : >"$RULES_FILE"
+)
+pass 'empty My rules skip the generator'
+
+# A profile without list URLs is left untouched.
+printf 'has proxy-ips\nproxy-ip 91.108.4.0/22\ndirect-ip 1.1.1.1;443\n' >"$tmpdir/nourl-profile"
+cp "$tmpdir/nourl-profile" "$tmpdir/nourl-profile.orig"
+lists_profile_filter "$tmpdir/nourl-profile"
+assert_eq "$(cat "$tmpdir/nourl-profile.orig")" "$(cat "$tmpdir/nourl-profile")" 'profile without URLs unchanged'
+pass 'profile filter skips profiles without URLs'
+
+(
+ printf 'proxy-ip http://localhost/list\n' >"$tmpdir/filter-error"
+ grep() { return 2; }
+ assert_false 'profile filter fails when URL scan fails' lists_profile_filter "$tmpdir/filter-error"
+)
+pass 'profile filter distinguishes grep errors from no match'
 
 # Expanded and zero-padded IPv6 literals take the same range checks in both awks.
 for awk_impl in default busybox; do
@@ -317,6 +356,8 @@ pass 'remote size'
  assert_true 'gc skipped without profile: unused cache untouched' cmp -s "$removed" "$tmpdir/gc/removed.before"
  load_modules xray-config.sh
  printf 'profile-schema 1\nfake-enabled 0\nhas proxy-ips\nproxy-ip https://provider.example/current\n' >"$PROFILE_FILE"
+ hash="$(sha256sum <"$XRAY_CONFIG")"
+ printf 'source %s\n' "${hash%% *}" >>"$PROFILE_FILE"
  lists_cache_gc
  assert_true 'readable profile retains provider cache' cmp -s "$current" "$tmpdir/gc/current.before"
  assert_false 'readable profile permits unused cache cleanup' test -e "$removed"
@@ -418,15 +459,27 @@ rules_check() {
 }
 rules_check $'a.example;443;sctp proxy\n' 'invalid domain protocol' '[E:rules_bad_entry|1|a.example;443;sctp proxy]'
 rules_check $'a.example;443;udp core\n' 'qualified domain core' '[E:rules_qualified_domain_core|1|a.example;443;udp core]'
-rules_check $'a.example direct\nb.example\n' 'no target' '[E:rules_no_target|2|b.example|direct, core, proxy, pool]'
+rules_check $'a.example;443;udp\n' 'qualified domain without target' '[E:rules_qualified_domain_core|1|a.example;443;udp]'
 rules_check $'a.example gone\n' 'unknown target' '[E:rules_unknown_target|1|a.example gone|gone|direct, core, proxy, pool]'
 rules_check $'a.example direct\n\n1.2.3.4;443-80 direct\n' 'inverted port range' '[E:rules_bad_entry|3|1.2.3.4;443-80 direct]'
 rules_check $'a.example proxy extra\n' 'extra word' '[E:rules_bad_entry|1|a.example proxy extra]'
 rules_check $'bad host direct\n' 'bad site' '[E:rules_bad_entry|1|bad host direct]'
 rules_check $'aa:bb:cc:dd:ee:ff core\n' 'a MAC is not an address of My rules' '[E:rules_bad_entry|1|aa:bb:cc:dd:ee:ff core]'
 rules_check $'https://youtube.com direct\n' 'a site address is not a list link' '[E:rules_bad_entry|1|https://youtube.com direct]'
+rules_check $'http://lists.example/ips.txt direct\n' 'a list link over plain http' '[E:rules_https|1|http://lists.example/ips.txt direct]'
 rules_check $'https://youtube.com/ direct\n' 'a link without a path is not a list link' '[E:rules_bad_entry|1|https://youtube.com/ direct]'
 rules_check $'1.2.3.4-1.2.3.9 direct\n' 'an address range is not a site' '[E:rules_bad_entry|1|1.2.3.4-1.2.3.9 direct]'
+rules_check $'1.2.3.4-1.2.3.9;443 direct\n' 'qualified IPv4 range' '[E:rules_bad_entry|1|1.2.3.4-1.2.3.9;443 direct]'
+printf 'set hide_config 1\n' >>"$PROFILE_FILE"
+rules_check $'a.example gone\n' 'hidden unknown target' '[E:rules_unknown_target|1|a.example gone|gone|direct, core]'
+sed -i '/^set hide_config /d' "$PROFILE_FILE"
+# The error names at most 20 targets and marks a longer list with "...".
+twenty="$(seq -f ', t%g' 1 18 | tr -d '\n')"
+{ printf 'profile-schema 1\nfake-enabled 0\n'; seq -f 'rules-target t%g' 1 20; } >"$PROFILE_FILE"
+rules_check $'a.example gone\n' 'twenty targets' "gone|direct, core$twenty, t19, t20]"
+{ printf 'profile-schema 1\nfake-enabled 0\n'; seq -f 'rules-target t%g' 1 21; } >"$PROFILE_FILE"
+rules_check $'a.example gone\n' 'twenty-one targets' "gone|direct, core$twenty, t19, t20, ...]"
+printf 'profile-schema 1\nfake-enabled 0\nrules-target proxy\nrules-target pool\n' >"$PROFILE_FILE"
 # The targets are read from a profile built with the saved settings, so they load first.
 (
  settings_load() { echo load >>"$tmpdir/order"; }
@@ -438,7 +491,7 @@ rules_check $'1.2.3.4-1.2.3.9 direct\n' 'an address range is not a site' '[E:rul
 )
 # direct and core are reserved: they stay valid even when the configuration has a tag of that name.
 printf 'profile-schema 1\nfake-enabled 0\nrules-target proxy\nrules-reserved direct\n' >"$PROFILE_FILE"
-printf '# comment\nexample.com direct\nexample.org core\nexample.net proxy # trailing\n1.2.3.0/24 direct\n2001:db8::/32 core\nhttps://list.example/a.txt proxy\n' >"$upload"
+printf '# comment\ndirect\ncore\nproxy\nexample.com direct\nexample.test\n192.0.2.1\nhttps://list.example/b.txt;443;udp\nexample.org core\nexample.net proxy # trailing\n1.2.3.0/24 direct\n2001:db8::/32 core\nhttps://list.example/a.txt proxy\n' >"$upload"
 assert_eq '{"changed":true}' "$(lists_apply "$upload" - - | jq -c '{changed}')" 'valid rules accepted'
 { for i in $(seq 1 10001); do echo "h$i.example core"; done; } >"$upload"
 assert_false 'too many sites rejected' lists_apply "$upload" - - 2>"$tmpdir/rules.err"
@@ -500,6 +553,11 @@ for kind in dst direct; do
  lists_resolve "$kind" "$tmpdir/m4" "$tmpdir/m6" "$tmpdir/mac"
  assert_eq '' "$(cat "$tmpdir/mac")" 'address lists exclude remote MACs'
 done
+# A list link saved before https-only keeps its cached copy.
+printf '198.51.100.7\n' >"$(lists_cache_file http://old.example/list)"
+printf 'http://old.example/list core\n' >"$RULES_FILE"
+lists_resolve dst "$tmpdir/m4" "$tmpdir/m6" "$tmpdir/mac"
+assert_file_contains "$tmpdir/m4" 198.51.100.7 'saved http list link still routes its cached list'
 printf 'has proxy-ips\nproxy-ip aa:bb:cc:dd:ee:ff\n' >"$PROFILE_FILE"
 : >"$RULES_FILE"
 lists_resolve dst "$tmpdir/m4" "$tmpdir/m6" "$tmpdir/mac"
@@ -515,6 +573,19 @@ pass 'mac only in device lists'
  assert_file_contains "$tmpdir/examples.err" '(30 total)' 'invalid total retained'
 )
 pass 'invalid list examples bounded with total'
+
+# A bare "https://" only separates the diagnosed part inside lists_resolve; as an
+# uploaded device-list line it is invalid like any other URL.
+assert_eq 'https://' "$(printf 'https://\n' | lists_classify 1 src)" 'bare https:// is invalid in device lists'
+assert_eq '' "$(printf 'https://\n' | lists_classify 0 direct_src)" 'bare https:// is not classified as an address'
+(
+ upload="/tmp/xraywrt-policy-list.bare.$$"
+ trap 'rm -f "$upload"' EXIT
+ printf '192.0.2.1\nhttps://\n' >"$upload"
+ assert_false 'bare https:// rejected on upload' lists_install - "$upload" - 2>"$tmpdir/bare.err"
+ assert_file_contains "$tmpdir/bare.err" 'https://' 'bare https:// reported as invalid'
+)
+pass 'bare https:// rejected in device lists'
 
 (
  first="/tmp/xraywrt-policy-list.first.$$"
@@ -598,3 +669,74 @@ pass 'interrupted list publication stages swept'
  assert_eq $'nft\nnft\nreload\nnft' "$(cat "$tmpdir/policy.log")" 'only a link with a tag target rebuilds the config'
 )
 pass 'changed remote lists rebuild the config only for tag targets'
+(
+ PROVIDER_LOCKS=rules
+ printf '1.1.1.1 core\n2.2.2.2 direct\nhttps://example.org/hidden proxy\n' >"$RULES_FILE"
+ echo '1.1.1.1' >"$SRC_LIST_FILE"
+ assert_eq '' "$(lists_source src)" 'locked devices ignored'
+ assert_eq '' "$(lists_rules_urls)" 'locked proxy URLs not fetched'
+ assert_eq '2.2.2.2 direct' "$(lists_json | jq -r .rules)" 'only direct visible'
+ upload="$(mktemp /tmp/xraywrt-policy-list.XXXXXX)"
+ echo '3.3.3.3' >"$upload"
+ assert_false 'locked proxy rejected' lists_install "$upload" - - 2>"$tmpdir/direct.err"
+ assert_file_contains "$tmpdir/direct.err" '[E:rules_locked]' 'direct only error'
+ echo '4.4.4.4 direct' >"$upload"
+ lists_install "$upload" - -
+ rm -f "$upload"
+ assert_file_contains "$RULES_FILE" '1.1.1.1 core' 'hidden rules preserved'
+ assert_file_contains "$RULES_FILE" '4.4.4.4 direct' 'direct edited'
+)
+pass 'locked rules keep hidden targets and devices'
+
+# lists-json answers from a fresh profile alone (no settings_load, so no `uci show`);
+# a missing or stale profile goes through settings_load, which rebuilds it first.
+(
+ vars="XRAY_CONFIG PROFILE_FILE XRAY_SHARE_DIR LIST_DIR RULES_FILE SRC_LIST_FILE DIRECT_SRC_LIST_FILE POLICY_CACHE_DIR PKG_TMP_DIR PKG_STATE_DIR PKG_PERSIST_DIR CONFIG_INVALID_FILE ROUTE_PROC_ROOT RUNTIME_LOCK_FILE"
+ for v in $vars; do printf '%s=%q\n' "$v" "${!v}"; done >"$tmpdir/cli.env"
+ xraywrt_cli_copy | sed "/^cmd=/i . '$tmpdir/cli.env'" >"$tmpdir/lists-cli.sh"
+ mkdir -p "$tmpdir/rec"
+ printf '#!/bin/sh\necho "$*" >>"%s"\nexec "%s" "$@"\n' "$tmpdir/uci.calls" "$tmpdir/bin/uci" >"$tmpdir/rec/uci"
+ chmod +x "$tmpdir/rec/uci"
+ lists_cli() { : >"$tmpdir/uci.calls"; PATH="$tmpdir/rec:$PATH" sh "$tmpdir/lists-cli.sh" lists-json >"$tmpdir/cli.json"; }
+ settings_loaded() { grep -q '^-q show xraywrt$' "$tmpdir/uci.calls"; }
+ fresh_profile() {
+  { printf 'profile-schema 1\nfake-enabled 0\nsource %s\n' "$(sha256sum <"$XRAY_CONFIG" | cut -d' ' -f1)"; printf '%s\n' "$@"; } >"$PROFILE_FILE"
+ }
+ printf '1.1.1.1 core\n2.2.2.2 direct\n' >"$RULES_FILE"
+ echo 3.3.3.3 >"$SRC_LIST_FILE"
+ echo 4.4.4.4 >"$DIRECT_SRC_LIST_FILE"
+ PROVIDER_LOCKS='' lists_json >"$tmpdir/full.json"
+ PROVIDER_LOCKS=rules lists_json >"$tmpdir/locked.json"
+ assert_false 'locked and full outputs differ' cmp -s "$tmpdir/full.json" "$tmpdir/locked.json"
+ fake_uci_reset
+ set_active_subscription https://sub.example/x
+ jq '.xraywrt.locked = ["rules"]' "$XRAY_DEFAULT_CONFIG" >"$XRAY_CONFIG"
+
+ fresh_profile 'locked rules'
+ lists_cli
+ assert_true 'fresh locked profile: direct-only output' cmp -s "$tmpdir/locked.json" "$tmpdir/cli.json"
+ assert_false 'fresh profile skips settings_load' settings_loaded
+ fresh_profile 'locked disable_quic'
+ lists_cli
+ assert_true 'fresh unlocked profile: full output' cmp -s "$tmpdir/full.json" "$tmpdir/cli.json"
+ assert_false 'fresh unlocked profile skips settings_load' settings_loaded
+
+ # settings_load honours profile locks only with an active subscription URL.
+ uci delete xraywrt.settings.subscription
+ fresh_profile 'locked rules'
+ lists_cli
+ assert_true 'locks without a subscription are ignored' cmp -s "$tmpdir/full.json" "$tmpdir/cli.json"
+ set_active_subscription https://sub.example/x
+
+ rm -f "$PROFILE_FILE"
+ lists_cli
+ assert_true 'missing profile: rebuilt locked' cmp -s "$tmpdir/locked.json" "$tmpdir/cli.json"
+ assert_true 'missing profile goes through settings_load' settings_loaded
+
+ fresh_profile
+ jq '.xraywrt.locked = ["rules"] | .remarks = "changed"' "$XRAY_DEFAULT_CONFIG" >"$XRAY_CONFIG"
+ lists_cli
+ assert_true 'stale profile: rebuilt locked' cmp -s "$tmpdir/locked.json" "$tmpdir/cli.json"
+ assert_true 'stale profile goes through settings_load' settings_loaded
+)
+pass 'lists-json answers from a fresh profile, otherwise through settings_load'

@@ -29,7 +29,7 @@ geodata_publish
   command ln "$@"
  }
  assert_false 'restore failure is not success' geodata_recover
- assert_eq published "$(head -n1 "$XRAY_SHARE_DIR/.geodata-transaction")" 'interrupted recovery must remain uncommitted'
+ assert_eq prepare "$(head -n1 "$XRAY_SHARE_DIR/.geodata-transaction")" 'interrupted recovery must remain uncommitted'
  assert_eq old "$(cat "$XRAY_SHARE_DIR/a.dat")" 'first old member restored before second restoration fails'
  assert_eq new-manual "$(cat "$GEODATA_MANUAL_FILE")" 'second member still has distinct new bytes'
  assert_true 'restore failure retains full journal' test -f "$XRAY_SHARE_DIR/.geodata-transaction"
@@ -72,6 +72,27 @@ geodata_publish
 )
 geodata_recover
 pass 'procd respawn recovers under runtime lock before core start'
+
+# A failed recovery is the start error: without it status flickers starting/stopped with no reason.
+(
+ printf 'prepare\n' >"$XRAY_SHARE_DIR/.geodata-transaction"
+ geodata_recover() { echo 'rollback failed [E:geodata_rollback]' >&2; return 1; }
+ rm -f "$LAST_ERROR_FILE"
+ PREPARE_RETRY_WAIT=3
+ sleep() {
+  lock_busy && fail 'backoff must not hold the runtime lock'
+  echo sleep >>"$tmpdir/backoff"
+ }
+ assert_false 'failed recovery stops the supervisor' run_service 2>/dev/null
+ assert_eq 'rollback failed [E:geodata_rollback]' "$(cat "$LAST_ERROR_FILE")" 'failed recovery is recorded as the start error'
+ assert_eq $'sleep\nsleep\nsleep' "$(cat "$tmpdir/backoff")" 'failed recovery backs off before the respawn'
+ : >"$tmpdir/backoff"
+ sleep() { echo sleep >>"$tmpdir/backoff"; rm -f "$XRAY_SHARE_DIR/.geodata-transaction"; }
+ assert_false 'a recovery done meanwhile still respawns' run_service 2>/dev/null
+ assert_eq sleep "$(cat "$tmpdir/backoff")" 'a Start that recovers ends the backoff'
+)
+rm -f "$XRAY_SHARE_DIR/.geodata-transaction"
+pass 'supervisor records a failed geodata recovery'
 
 # The actual init Start -> prepare path must recover before prune/config test.
 geodata_stage_begin
@@ -126,6 +147,10 @@ pass 'nonregular recovery target cannot consume the only backup'
 (
  rm -f "$tmpdir/runtime.json"
  settings_load() { :; }
+ settings_ensure_generated() { :; }
+ service_recover() { :; }
+ runtime_dirs_init() { :; }
+ cron_update() { :; }
  runtime_config_build() { assert_eq 1 "$LOCK_DEPTH" 'missing-runtime respawn build is locked'; touch "$tmpdir/build-locked"; return 1; }
  assert_false 'stop test before core spawn' run_service
  assert_true 'missing runtime build reached under lock' test -f "$tmpdir/build-locked"

@@ -1,0 +1,9 @@
+HTTP/2 200 
+content-type: application/json; charset=utf-8
+subscription-userinfo: upload=0; download=0; total=0; expire=1700000000
+announce: base64:0J3QvtCy0L7RgdGC0Lgg0YHQtdGA0LLQuNGB0LA=
+support-url: https://provider.example/support
+profile-title: base64:UHJvdmlkZXIgRXhhbXBsZQ==
+profile-web-page-url: https://provider.example/
+profile-update-interval: 24
+

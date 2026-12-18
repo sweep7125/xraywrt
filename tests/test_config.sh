@@ -51,24 +51,29 @@ runtime_config_fixture() {
 (
  set -e
  runtime_config_fixture file
- cp "$FX/out/single.proxy-first.json" "$RUNTIME_CONFIG"
+ src >"$XRAY_CONFIG"
+ cp "$FX/out/single.core.json" "$RUNTIME_CONFIG"
  declare -F runtime_config_json >/dev/null || fail 'runtime_config_json helper missing (runtime file)'
  runtime_config_json >"$tmpdir/runtime-file.json"
  assert_eq false "$(jq -r .generated "$tmpdir/runtime-file.json")" 'runtime file is not a generated preview'
  jq -j .content "$tmpdir/runtime-file.json" >"$tmpdir/runtime-file.content"
  # Spec 15: secrets are shown as "***", everything else as is.
- secrets='["id","password","privateKey","publicKey","shortId","pass","user","secretKey","preSharedKey"]'
- jq -S --argjson k "$secrets" 'walk(if type == "object" then with_entries(if .key as $x | $k | index($x) then .value = "***" else . end) else . end)' \
+ secrets='["id","password","privatekey","publickey","shortid","shortids","pass","user","secretkey","presharedkey","encryption","decryption","auth","seed","mldsa65seed","echserverkeys","secrets","key"]'
+ jq -S --argjson k "$secrets" 'walk(if type == "object" then with_entries(if (.key | ascii_downcase) as $x | ($k | index($x)) and .value != "none" then .value = "***" else . end) else . end)' \
   "$RUNTIME_CONFIG" >"$tmpdir/runtime-file.want"
  jq -S . "$tmpdir/runtime-file.content" >"$tmpdir/runtime-file.got"
  assert_true 'runtime file shown with hidden secrets' cmp -s "$tmpdir/runtime-file.want" "$tmpdir/runtime-file.got"
  id="$(jq -r '[.. | objects | .id? // empty] | first' "$RUNTIME_CONFIG")"
  [ -n "$id" ] || fail 'fixture has a user id'
  assert_false 'runtime view has no user id' grep -qF "$id" "$tmpdir/runtime-file.content"
- jq '.outbounds[0].settings = {"servers": [{"address": "x", "port": 1, "users": [{"user": "u", "pass": "p"}]}]} | .outbounds[0].streamSettings = {"realitySettings": {"publicKey": "k", "shortId": "s"}}' \
+ jq '.outbounds[0].settings = {"servers": [{"address": "x", "port": 1, "users": [{"user": "u", "pass": "p", "ID": "i", "Password": "q"}]}]} | .outbounds[0].streamSettings = {"realitySettings": {"publicKey": "k", "shortId": "s"}}
+  | .outbounds[1] = {"protocol": "vless", "settings": {"address": "x", "port": 1, "id": "i", "encryption": "mlkem768x25519plus.native.0rtt.SECRET"}, "streamSettings": {"security": "tls", "tlsSettings": {"certificates": [{"certificate": ["c"], "key": ["k"]}]}}}
+  | .outbounds[2] = {"protocol": "vless", "settings": {"address": "x", "port": 1, "id": "i", "encryption": "none"}}' \
   "$RUNTIME_CONFIG" >"$tmpdir/r.json" && mv "$tmpdir/r.json" "$RUNTIME_CONFIG"
- runtime_config_json | jq -r .content | jq -e '.outbounds[0].settings.servers[0].users[0] == {user: "***", pass: "***"} and .outbounds[0].streamSettings.realitySettings == {publicKey: "***", shortId: "***"}' >/dev/null ||
-  fail 'socks and reality secrets hidden'
+ runtime_config_json | jq -r .content | jq -e '.outbounds[0].settings.servers[0].users[0] == {user: "***", pass: "***", ID: "***", Password: "***"} and .outbounds[0].streamSettings.realitySettings == {publicKey: "***", shortId: "***"}
+  and .outbounds[1].settings.encryption == "***" and .outbounds[1].streamSettings.tlsSettings.certificates == [{certificate: ["c"], key: "***"}]
+  and .outbounds[2].settings.encryption == "none"' >/dev/null ||
+  fail 'socks, reality, VLESS encryption and TLS key secrets hidden, in any case'
 )
 pass 'runtime file'
 
@@ -203,6 +208,13 @@ cron_update() { echo cron >>"$tmpdir/events"; }
 dns_restart_dnsmasq() { echo dns-restart >>"$tmpdir/events"; }
 src '.xraywrt = {"disable-quic": true}' >"$XRAY_CONFIG"
 xray_config_generate "$XRAY_CONFIG" "$RUNTIME_CONFIG"
+(
+ cd "$tmpdir"
+ xray_config_generate "$XRAY_CONFIG" relative.json
+ assert_true 'slashless destination is a config file' cmp -s relative.json "$RUNTIME_CONFIG"
+ assert_true 'slashless destination has a profile' test -s relative.json.profile
+)
+pass 'xray_config_generate writes a slashless destination in the current directory'
 # shellcheck disable=SC2031 # set only inside the preview subshell
 cp "$RUNTIME_CONFIG.profile" "$PROFILE_FILE"
 cp "$XRAY_CONFIG" "$tmpdir/cand"
@@ -215,18 +227,18 @@ assert_eq '' "$(cat "$tmpdir/events")" "unchanged no restart"
 src '.xraywrt = {"disable-quic": false}' >"$tmpdir/cand"
 assert_eq 'saved' "$(config_install "$tmpdir/cand" | xraywrt-json get action)" "provider-key-only change keeps the core"
 assert_eq $'cron\npolicy' "$(cat "$tmpdir/events")" "provider-key-only change applies profile without restart"
-# Both modes route the WAN DNS fallback directly, so this mode flip changes only policy.
-src '.xraywrt = {"mode": "direct-first"}' >"$tmpdir/cand"
-: >"$tmpdir/events"
-config_install "$tmpdir/cand" >/dev/null
-assert_eq $'cron\npolicy' "$(cat "$tmpdir/events")" "mode flip applies policy without restarting the core or DNS"
-assert_eq direct-first "$(profile_get mode)" "provider key flips mode"
 # fakedns servers switch fake-IP on: the dnsmasq cache is flushed exactly once.
-src '.xraywrt = {"mode": "direct-first"} | .dns.servers = [{"address": "fakedns"}, "https://dns.example.com/dns-query"]' >"$tmpdir/cand"
+src '.xraywrt = {"mode": "core"} | .dns.servers = [{"address": "fakedns"}, "https://dns.example.com/dns-query"]' >"$tmpdir/cand"
 : >"$tmpdir/events"
 config_install "$tmpdir/cand" >/dev/null
 assert_eq $'restart\ncron\npolicy\ndns-restart' "$(cat "$tmpdir/events")" "DNS mode flushes cache exactly once"
 assert_eq 0 "$(profile_get fake-domains)" "fakedns domains counted in the profile"
+# With provider FakeDNS a mode-only change needs no restart.
+jq '.xraywrt.mode="fake-ip"' "$XRAY_CONFIG" >"$tmpdir/cand"
+: >"$tmpdir/events"
+config_install "$tmpdir/cand" >/dev/null
+assert_eq $'cron\npolicy' "$(cat "$tmpdir/events")" "mode flip applies policy without restarting the core or DNS"
+assert_eq fake-ip "$(profile_get mode)" "provider key flips mode"
 : >"$tmpdir/events"
 jq '.log = {"loglevel": "info"}' "$tmpdir/cand" >"$tmpdir/cand.next" && mv "$tmpdir/cand.next" "$tmpdir/cand"
 config_install "$tmpdir/cand" >/dev/null
@@ -236,12 +248,14 @@ jq '.routing.rules += [{"port": "27", "outboundTag": "block"}]' "$tmpdir/cand" >
 config_install "$tmpdir/cand" >/dev/null
 assert_eq restart "$(cat "$tmpdir/events")" "same profile no policy or DNS restart"
 : >"$tmpdir/events"
-src '.xraywrt = {"mode": "direct-first"}' >"$tmpdir/cand"
+src '.xraywrt = {"mode": "core"}' >"$tmpdir/cand"
 config_install "$tmpdir/cand" >/dev/null
 assert_eq $'restart\ncron\npolicy\ndns-restart' "$(cat "$tmpdir/events")" 'removing last FakeDNS flushes cache exactly once'
 assert_eq 0 "$(profile_get fake-enabled)" 'removing last FakeDNS clears activation'
 src '.outbounds[0].tag = "BROKEN"' >"$XRAY_CONFIG"
+touch "$RUNTIME_CONFIG"
 assert_false "prepare failure" runtime_config_build "$RUNTIME_CONFIG"
+assert_false "failed generation drops the stale runtime config" test -e "$RUNTIME_CONFIG"
 assert_file_contains "$CONFIG_ERR_FILE" 'missing type' "prepare records error"
 src >"$XRAY_CONFIG"
 runtime_config_build "$RUNTIME_CONFIG"
@@ -250,7 +264,7 @@ assert_false "prepare clears error" test -f "$CONFIG_ERR_FILE"
 pass "no-op install, restart/profile/DNS transitions and prepare check records"
 
 # Exercise the real save-config dispatch, including its upload path guard.
-load_modules subscription.sh
+load_modules subscription.sh job.sh
 sed '/^LIB=/,/xraywrt_load_modules.*exit 1/d' "$ROOT_DIR/rootfs/usr/bin/xraywrt" >"$tmpdir/cli.sh"
 config_cli() { ( set -- "$@"; source "$tmpdir/cli.sh"; ); }
 upload="/tmp/xraywrt-config.safety.$$"

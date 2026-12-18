@@ -19,9 +19,10 @@ if core_restart; then echo "silent supervisor must still fail" >&2; exit 1; fi
 kill "$sup" $(cat "$SUPERVISOR_PID_FILE") 2>/dev/null || :
 # The supervisor aborted its readiness wait on Stop and wrote "fail" first: still not a failed restart.
 rm -f "$USER_STOP_FILE"
-( trap ': >"$USER_STOP_FILE"; echo fail >"$RESTART_RESULT_FILE"' USR1; while :; do sleep 0.1; done ) & sup=$!
+( trap ': >"$USER_STOP_FILE"; echo fail >"$RESTART_RESULT_FILE"' USR1; : >"$STOP_DIR/sup-ready"; while :; do sleep 0.1; done ) & sup=$!
 echo "$sup" >"$SUPERVISOR_PID_FILE"
-sleep 0.3
+i=0; while [ ! -f "$STOP_DIR/sup-ready" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
+[ -f "$STOP_DIR/sup-ready" ] || { kill "$sup" 2>/dev/null; echo "fake supervisor never became ready" >&2; exit 1; }
 core_restart || { kill "$sup" 2>/dev/null; echo "fail answer after Stop must not be a failed restart" >&2; exit 1; }
 kill "$sup" 2>/dev/null || :
 ASH

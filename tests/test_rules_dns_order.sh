@@ -16,9 +16,10 @@ command -v node >/dev/null || fail 'node missing from the test image'
 # gen_rules <mode> <rules text>: runtime config of the router with My rules,
 # without the TPROXY listeners (no NET_ADMIN in the test container). The WAN
 # DNS is the fake upstream of the probe on 127.0.0.1:53.
+jq '.dns.servers=[{address:"fakedns",domains:["domain:provider.test"],skipFallback:true},"localhost"]' "$FX/src/single.json" >"$tmpdir/src.json"
 gen_rules() {
 	printf '%s\n' "$2" >"$tmpdir/rules.txt"
-	gen "$FX/src/single.json" ".mode_override = true | .mode = \"$1\" | .wan_dns = [\"127.0.0.1\"] | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {} | .dns_forward_other_types = 0 | .api_listen = \"$tmpdir/api.sock,0600\""
+	gen "$tmpdir/src.json" ".mode_override = true | .mode = \"$1\" | .wan_dns = [\"127.0.0.1\"] | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {} | .api_listen = \"$tmpdir/api.sock,0600\""
 	assert_eq 0 "$rc" "generate: $errtxt"
 	jq '.inbounds |= map(select(.tag == "xraywrt-dns-in"))' <<<"$out" >"$tmpdir/runtime.json"
 }
@@ -87,17 +88,17 @@ check() {
 }
 
 # The example of the brief: disjoint blocks of different targets.
-check direct-first $'google.ai direct\ngoogle.com core' google.ai=real www.google.com=fake other.org=real
+check fake-ip $'google.ai direct\ngoogle.com core' google.ai=real www.google.com=fake other.org=real
 # Nested names, the longer one first and the shorter one first.
-check direct-first $'mail.example.com core\nexample.com direct' mail.example.com=fake a.mail.example.com=fake www.example.com=real
-check direct-first $'example.com direct\nmail.example.com core' mail.example.com=real a.mail.example.com=real www.example.com=real
+check fake-ip $'mail.example.com core\nexample.com direct' mail.example.com=fake a.mail.example.com=fake www.example.com=real
+check fake-ip $'example.com direct\nmail.example.com core' mail.example.com=real a.mail.example.com=real www.example.com=real
 # The kind of the matcher does not decide: the earlier line does.
-check direct-first $'example.com direct\nfull:mail.example.com core' mail.example.com=real
-check direct-first $'full:mail.example.com core\nexample.com direct' mail.example.com=fake www.example.com=real
-check direct-first $'keyword:mail core\nexample.com direct' mail.example.com=fake www.example.com=real
-check direct-first $'example.com direct\nkeyword:mail core' mail.example.com=real mail.other.org=fake
+check fake-ip $'example.com direct\nfull:mail.example.com core' mail.example.com=real
+check fake-ip $'full:mail.example.com core\nexample.com direct' mail.example.com=fake www.example.com=real
+check fake-ip $'keyword:mail core\nexample.com direct' mail.example.com=fake www.example.com=real
+check fake-ip $'example.com direct\nkeyword:mail core' mail.example.com=real mail.other.org=fake
 # A direct run between two runs of one target does not merge them.
-check direct-first $'a.example core\nb.example.org direct\nc.example core\nexample.org core' a.example=fake b.example.org=real c.example=fake www.example.org=fake
+check fake-ip $'a.example core\nb.example.org direct\nc.example core\nexample.org core' a.example=fake b.example.org=real c.example=fake www.example.org=fake
 # A tag target is a fake IP like core.
-check direct-first $'mail.example.com proxy\nexample.com direct' mail.example.com=fake www.example.com=real
+check fake-ip $'mail.example.com proxy\nexample.com direct' mail.example.com=fake www.example.com=real
 pass 'My rules: the first matching line decides the DNS answer on the real core'

@@ -10,17 +10,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh settings.sh dns.sh xray-config.sh lists.sh
 setup_runtime_paths "$tmpdir"
-
-
-# polish: long hex mark
-(
- set -e
- assert_true 'five hex digits accepted' is_valid_uint32_mark 0x1BD00
- assert_true 'eight hex digits accepted' is_valid_uint32_mark 0x12345678
- assert_false 'nine significant hex digits rejected' is_valid_uint32_mark 0x123456789
- assert_false 'long hex mark with leading zeros rejected' is_valid_uint32_mark 0x000000001
-)
-pass 'long hex mark'
+setup_list_paths "$tmpdir"
 
 # polish: settings_load resets flag
 check_settings_load_flag() {
@@ -48,7 +38,6 @@ ash -c '
 pass "uint_norm decimal normalization"
 
 fake_uci_set xraywrt.settings.lists_interval 08
-fake_uci_set xraywrt.settings.netbird_mark 0113920
 fake_uci_set xraywrt.settings.cron_minute 07
 ash -c '
  for module in constants helpers validate settings xray-config lists; do
@@ -57,10 +46,10 @@ ash -c '
  PROFILE_FILE="$1/profile"
  XRAY_CONFIG="$1/source.json"
  settings_load || exit 1
- [ "$LISTS_INTERVAL:$NETBIRD_MARK:$CRON_MINUTE" = "8:113920:7" ]
+ [ "$LISTS_INTERVAL:$CRON_MINUTE" = "8:7" ]
 ' ash "$tmpdir" || fail "leading zeros in UCI load as decimal in ash"
 settings_load || fail "leading-zero settings must load"
-assert_eq '8:113920:7' "$LISTS_INTERVAL:$NETBIRD_MARK:$CRON_MINUTE" "normalized UCI settings"
+assert_eq '8:7' "$LISTS_INTERVAL:$CRON_MINUTE" "normalized UCI settings"
 assert_eq 1 "$SETTINGS_LOADED" "successful load sets guard"
 fake_uci_set xraywrt.settings.lists_interval 24
 settings_require
@@ -74,22 +63,29 @@ assert_eq 0 "$LISTS_INTERVAL" "require loads when guard is absent"
 pass "settings normalized and lazy loaded without suppressing refresh"
 
 settings_load || fail "empty UCI must load"
-assert_eq "proxy-first" "$POLICY_MODE" "default policy mode"
+assert_eq "core" "$POLICY_MODE" "default policy mode"
 assert_eq redir-host "$DNS_MODE" "no config defaults to redir-host"
 assert_eq "br-lan" "$SOURCE_INTERFACES" "default source interface"
-assert_eq "0:0:0:0:0" "$DNS_HIJACK:$DISABLE_QUIC:$NETBIRD_PROXY:$BYPASS_NTP:$BYPASS_SUBSCRIPTION_DNS" "default toggles"
+assert_eq "1:1" "$DNS_HIJACK:$DISABLE_QUIC" "default toggles"
+mkdir -p "${RULES_FILE%/*}"
+echo 'example.org direct' >"$RULES_FILE"
+settings_load
+assert_eq 1 "$DISABLE_QUIC" 'My rules do not change QUIC blocking'
+fake_uci_set xraywrt.settings.disable_quic 0
+settings_load
+assert_eq 0 "$DISABLE_QUIC" 'explicit QUIC off wins'
+rm "$RULES_FILE"
 assert_eq "0:0" "$SUBSCRIPTION_INTERVAL:$LISTS_INTERVAL" "default intervals (no provider period)"
-assert_eq "113920" "$NETBIRD_MARK" "default NetBird mark"
 assert_eq 0 "$DIRECT_LISTENER" "no config has no direct listener"
 assert_eq warning "$CORE_LOG_LEVEL" "default Xray log level"
-assert_eq 'proxy-first:0:0::1' "$UCI_MODE:$MODE_OVERRIDE:$DNS_FORWARD_OVERRIDE:$PROFILE_NAME:$DNS_FORWARD_OTHER_TYPES" "default generator inputs"
-assert_eq '0 5 * * *' "$GEODATA_CRON" 'default geodata cron'
+assert_eq 'core:0:' "$UCI_MODE:$MODE_OVERRIDE:$PROFILE_NAME" "default generator inputs"
+assert_eq provider "$GEODATA_INTERVAL" 'default geodata cron'
 assert_eq '[]' "$GEODATA_ASSETS_JSON" 'default user geodata list'
 fake_uci_set xraywrt.settings.geodata_asset 'own.dat=https://own.example/a?x=y'
-fake_uci_set xraywrt.settings.geodata_cron '15 6 * * 1-5'
+fake_uci_set xraywrt.settings.geodata_interval weekly
 settings_load
 assert_eq '["own.dat=https://own.example/a?x=y"]' "$GEODATA_ASSETS_JSON" 'user asset parameter'
-assert_eq '15 6 * * 1-5' "$GEODATA_CRON" 'custom schedule'
+assert_eq weekly "$GEODATA_INTERVAL" 'custom schedule'
 params="$(xray_params_json)"
 assert_eq '["own.dat=https://own.example/a?x=y"]' "$(jq -c .geodata_asset <<<"$params")" 'wrapper forwards user assets'
 assert_eq true "$(jq -c .ipv6 <<<"$params")" 'wrapper reports IPv6 routing'
@@ -115,10 +111,6 @@ expect_invalid() {
 }
 
 expect_invalid source_network_interfaces 'br;lan'
-expect_invalid netbird_mark 0x04000000
-expect_invalid netbird_mark 0x0401BD00
-expect_invalid netbird_mark 0x08000000
-expect_invalid netbird_mark 0x1BD01
 expect_invalid lists_interval abc
 expect_invalid core_log_level trace
 expect_invalid mode auto
@@ -134,20 +126,14 @@ done
 pass "settings rejects invalid values"
 
 fake_uci_reset
-fake_uci_set xraywrt.settings.mode direct-first
+fake_uci_set xraywrt.settings.mode fake-ip
 fake_uci_set xraywrt.settings.provider_override 'mode dns_forward_other_types block_https_svcb'
 fake_uci_set xraywrt.settings.block_https_svcb 1
 fake_uci_set xraywrt.settings.source_network_interfaces 'br-lan wg0'
-fake_uci_set xraywrt.settings.bypass_ntp 0
+fake_uci_set xraywrt.settings.dns_hijack 0
 settings_load || fail "valid settings must load"
-assert_eq "direct-first:1:1|br-lan wg0|0" "$UCI_MODE:$MODE_OVERRIDE:$DNS_FORWARD_OVERRIDE|$SOURCE_INTERFACES|$BYPASS_NTP" "explicit values"
-assert_eq "1:1" "$BLOCK_HTTPS_SVCB:$BLOCK_HTTPS_SVCB_OVERRIDE" "HTTPS/SVCB user override loaded"
-assert_eq "1:true" "$(xray_params_json | jq -r '[.block_https_svcb,.block_https_svcb_override] | join(":")')" "generator receives opt-in and override"
-key_on="$(xray_config_key "$ROOT_DIR/tests/fixtures/xray/src/single.json")"
-fake_uci_set xraywrt.settings.block_https_svcb 0
-settings_load
-key_off="$(xray_config_key "$ROOT_DIR/tests/fixtures/xray/src/single.json")"
-[ "$key_on" != "$key_off" ] || fail 'HTTPS/SVCB setting invalidates runtime fingerprint'
+assert_eq "fake-ip:1|br-lan wg0|0" "$UCI_MODE:$MODE_OVERRIDE|$SOURCE_INTERFACES|$DNS_HIJACK" "explicit values"
+xray_params_json | jq -e 'has("block_https_svcb") or has("dns_forward_other_types") | not' >/dev/null || fail 'obsolete DNS inputs'
 pass "settings explicit values"
 
 fake_uci_reset
@@ -214,33 +200,50 @@ assert_false "lock file is not a symlink" test -L "$RUNTIME_LOCK_FILE"
 pass "stale owner metadata cannot block the runtime lock"
 
 fake_uci_reset
-printf 'profile-schema 1\nfake-enabled 1\nmode direct-first\nfake-domains 2\nset disable_quic 0\nset dns_hijack 0\n' >"$PROFILE_FILE"
+printf 'profile-schema 1\nfake-enabled 1\nmode fake-ip\nfake-domains 2\nset disable_quic 0\nset dns_hijack 0\nset package_auto_update 1\nset update_channel beta\nupdate-mirror https://example.org\n' >"$PROFILE_FILE"
 fake_uci_set xraywrt.settings.disable_quic 1
 fake_uci_set xraywrt.settings.dns_hijack 1
-fake_uci_set xraywrt.settings.mode proxy-first
+fake_uci_set xraywrt.settings.mode core
 settings_load
-assert_eq '0:0:direct-first' "$DISABLE_QUIC:$DNS_HIJACK:$POLICY_MODE" "provider wins and the profile mode is effective"
+assert_eq '0:0:fake-ip' "$DISABLE_QUIC:$DNS_HIJACK:$POLICY_MODE" "provider wins and the profile mode is effective"
 assert_eq 'fake-ip:1' "$DNS_MODE:$DIRECT_LISTENER" "fakedns domains enable fake-IP and the direct listener"
 assert_true "both provider keys exposed" test "${PROVIDER_KEYS#*disable_quic}" != "$PROVIDER_KEYS"
-fake_uci_set xraywrt.settings.provider_override 'disable_quic bypass_ntp'
-fake_uci_set xraywrt.settings.bypass_ntp 0
+assert_eq 'never:' "$PACKAGE_UPDATE_INTERVAL:$UPDATE_MIRRORS" 'no provider install permission or inactive mirror'
+assert_eq stable "$UPDATE_CHANNEL" 'the provider cannot set the update channel'
+for channel in Beta 'beta ' stable; do
+ fake_uci_set xraywrt.settings.update_channel "$channel"
+ settings_load
+ assert_eq stable "$UPDATE_CHANNEL" "update_channel '$channel' is stable"
+done
+fake_uci_set xraywrt.settings.update_channel beta
 settings_load
-assert_eq '1:0:0' "$DISABLE_QUIC:$DNS_HIJACK:$BYPASS_NTP" "per-key and stale overrides"
+assert_eq beta "$UPDATE_CHANNEL" 'update_channel beta'
+uci delete xraywrt.settings.update_channel
+set_active_subscription https://sub.example
+fake_uci_set xraywrt.settings.package_update_interval weekly
+fake_uci_set xraywrt.settings.provider_override 'disable_quic discord_voice package_auto_update'
+settings_load
+assert_eq weekly:https://example.org "$PACKAGE_UPDATE_INTERVAL:$UPDATE_MIRRORS" 'active provider mirror and router schedule'
+assert_eq '1:0:0' "$DISABLE_QUIC:$DNS_HIJACK:$DISCORD_VOICE" "per-key and stale overrides"
 sed -i '/set disable_quic/d' "$PROFILE_FILE"
 settings_load
 assert_eq 1 "$DISABLE_QUIC" "override survives key drop"
 printf 'set disable_quic 0\n' >>"$PROFILE_FILE"
 settings_load
 assert_eq '1:0' "$DISABLE_QUIC:$DNS_HIJACK" "override survives re-add without affecting other key"
-for auto in missing 1 0; do
- fake_uci_set xraywrt.settings.subscription_auto_update "$auto"
- [ "$auto" != missing ] || uci delete xraywrt.settings.subscription_auto_update
- for header in 12 08 000 0 9999 abc missing; do
+sed -i '/set dns_hijack/d' "$PROFILE_FILE"
+printf 'set dns_hijack 1 \n' >>"$PROFILE_FILE"
+settings_load
+assert_eq 0 "$DNS_HIJACK" 'provider boolean with trailing whitespace is not literal 1'
+for auto in missing provider never; do
+ fake_uci_set xraywrt.settings.subscription_interval "$auto"
+ [ "$auto" != missing ] || uci delete xraywrt.settings.subscription_interval
+ for header in 12 08 000 0 9999 abc 99999999999999999999 missing; do
   printf '{"header_interval":"%s"}\n' "$header" >"$tmpdir/meta"
   SUBSCRIPTION_META_FILE="$tmpdir/meta"
   [ "$header" != missing ] || echo '{}' >"$SUBSCRIPTION_META_FILE"
   expected=0
-  if [ "$auto" != 0 ]; then
+  if [ "$auto" != never ]; then
    case "$header" in 12) expected=12 ;; 08) expected=8 ;; esac
   fi
   assert_eq "$expected" "$(settings_subscription_interval)" "auto=$auto header=$header"
@@ -281,7 +284,7 @@ assert_false 'shipped config has no core_auto_update' grep -q core_auto_update "
 pass 'no core_auto_update setting'
 
 # Spec 13: shipped UCI defaults.
-for opt in "mode 'proxy-first'" "dns_forward_other_types '1'" "core_log_level 'warning'"; do
+for opt in "mode 'core'" "core_log_level 'warning'"; do
 	assert_file_contains "$ROOT_DIR/rootfs/etc/config/xraywrt" "option $opt" "default $opt"
 done
 assert_false 'the old list source options are gone' grep -E '_list_source|fake_domains_source' "$ROOT_DIR/rootfs/etc/config/xraywrt"
@@ -305,3 +308,20 @@ assert_eq true "$(xray_params_json | jq -r .log_level_override)" 'override passe
 settings_load
 assert_eq error "$CORE_LOG_LEVEL" 'absent provider uses UCI log level'
 pass 'core log level provider value and override'
+(
+ fake_uci_reset
+ set_active_subscription https://sub.example
+ fake_uci_set xraywrt.settings.provider_override 'disable_quic lists_interval dns_hijack'
+ fake_uci_set xraywrt.settings.disable_quic 1
+ fake_uci_set xraywrt.settings.dns_hijack 1
+ fake_uci_set xraywrt.settings.lists_interval 168
+ fake_uci_set xraywrt.settings.subscription_interval never
+ echo '{"header_interval":6}' >"$SUBSCRIPTION_META_FILE"
+ printf 'profile-schema 1\nfake-enabled 0\nset disable_quic 0\nset lists_interval 12\nset dns_hijack 0\nlocked disable_quic\nlocked lists_interval\nlocked subscription_interval\nlocked dns_hijack\n' >"$PROFILE_FILE"
+ settings_load
+ assert_eq 0:12:6:0 "$DISABLE_QUIC:$LISTS_INTERVAL:$SUBSCRIPTION_INTERVAL:$DNS_HIJACK" 'provider locks ignore overrides'
+ rm "$SUBSCRIPTION_META_FILE"
+ settings_load
+ assert_false 'no interval header means no lock' provider_locked subscription_interval
+)
+pass 'active subscription locks require provider values'

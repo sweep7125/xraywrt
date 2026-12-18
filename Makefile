@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-xraywrt
-PKG_VERSION:=0.1.10
+PKG_VERSION:=0.2.1
 PKG_RELEASE:=1
 PKG_MAINTAINER:=ristavor <90447432+ristavor@users.noreply.github.com>
 PKG_LICENSE:=GPL-3.0-or-later
@@ -15,7 +15,7 @@ XRAYWRT_LISTS:=always_proxy_dst always_proxy_src direct_dst direct_src rules
 XRAYWRT_CONFLICTS:=luci-app-mihowrt xray-core luci-app-xray podkop luci-app-podkop luci-app-passwall luci-app-passwall2 luci-app-openclash luci-app-homeproxy luci-app-nikki nikki luci-app-ssclash luci-app-v2raya luci-app-mihomo https-dns-proxy adguardhome
 
 LUCI_TITLE:=LuCI Support for XrayWRT
-LUCI_DEPENDS:=+luci-base +cgi-io +ucode +ucode-mod-fs +nftables +kmod-nft-tproxy +curl +ca-bundle
+LUCI_DEPENDS:=+luci-base +cgi-io +ucode +ucode-mod-fs +nftables +kmod-nft-tproxy +curl +ca-bundle +usign
 LUCI_PKGARCH:=all
 
 PKG_BUILD_DEPENDS:=luci-base/host
@@ -72,6 +72,10 @@ define Package/$(PKG_NAME)/install
 	$(CP) ./rootfs/usr/lib/xraywrt/* $(1)/usr/lib/xraywrt/
 	sed -i -f ./tools/harden.sed $(1)/usr/bin/xraywrt $(1)/usr/bin/xraywrt-read $(1)/usr/lib/xraywrt/helpers.sh $(1)/etc/init.d/xraywrt
 	sed -i 's/^PKG_VERSION=.*/PKG_VERSION="$(PKG_VERSION)"/' $(1)/usr/lib/xraywrt/constants.sh
+
+	$(INSTALL_DIR) $(1)/usr/share/xraywrt/keys
+	$(CP) ./rootfs/usr/share/xraywrt/keys/. $(1)/usr/share/xraywrt/keys/
+	$(INSTALL_DATA) ./rootfs/opt/xraywrt/config.json $(1)/usr/share/xraywrt/
 
 	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
 	$(INSTALL_DATA) ./rootfs/usr/share/luci/menu.d/luci-app-xraywrt.json $(1)/usr/share/luci/menu.d/
@@ -168,11 +172,11 @@ define Package/$(PKG_NAME)/postinst
 	[ -e /tmp/luci-app-xraywrt.was-running ] && was_running=1
 	pgrep -f "$$SUPERVISOR_PATTERN" >/dev/null 2>&1 && was_running=1
 	rm -f /tmp/luci-app-xraywrt.was-running
-	[ "$$was_running" = 1 ] && /etc/init.d/xraywrt stop >/dev/null 2>&1
+	[ "$$was_running" = 1 ] && XRAYWRT_UPDATE_CONTROL=1 /etc/init.d/xraywrt stop >/dev/null 2>&1
 	[ -x /usr/bin/xraywrt ] && /usr/bin/xraywrt migrate >/dev/null 2>&1 || rc=1
 	# apk never merges the shipped default; migration.sh owns new options.
 	rm -f /etc/config/xraywrt.apk-new
-	[ "$$was_running" != 1 ] || /etc/init.d/xraywrt start >/dev/null 2>&1
+	[ "$$was_running" != 1 ] || [ -f "$$USER_STOP_FILE" ] || XRAYWRT_UPDATE_CONTROL=1 /etc/init.d/xraywrt start >/dev/null 2>&1
 	/etc/init.d/rpcd reload
 	rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null || true
 	rm -rf /tmp/luci-modulecache 2>/dev/null || true

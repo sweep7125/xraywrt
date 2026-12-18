@@ -17,9 +17,6 @@ YAML subscriptions and share links such as `vless://` are not supported.
 - Remove conflicting proxy and DNS packages before installation; the installer
   reports conflicts. Run only one proxy stack at a time.
 
-**NetBird on the router** can disrupt IPv4 connections from your devices
-through Xray in both traffic modes. See [NetBird compatibility](docs/user-guide.md#netbird).
-
 ## Install
 
 On the router, as root:
@@ -28,29 +25,36 @@ On the router, as root:
 wget -qO- https://raw.githubusercontent.com/sweep7125/xraywrt/main/install.sh | sh
 ```
 
-Choose install and language. The installer checks package checksums, installs
+Choose install and language. The installer verifies the signed update manifest
+and the package checksums it lists, installs
 LuCI packages and dependencies, and runs `xraywrt core-update` to install the
 separate core package from `sweep7125/xraywrt-core`; app releases are in
 `sweep7125/xraywrt`. Latest selects stable releases, not prereleases. If no core package matches the architecture, the app
 remains installed with the service disabled. For Russian LuCI, also install
 `luci-i18n-base-ru`.
 
-1. Open **LuCI → Services → XrayWRT → Subscription**, enter a JSON subscription
+1. Open **LuCI → Services → XrayWRT → Subscriptions**, enter a JSON subscription
    URL and press **Connect**. Or enter a manual configuration under
-   **Advanced → Xray config**.
-2. Check **Home** and use **What goes via VPN** to set traffic mode and rules.
+   **Advanced → Xray configuration → Open editor**.
+2. Check **Home** and use **Rules** to set traffic mode and rules.
 3. Use **Home** to start or stop the service and select a provider server when
    a selector is available. See the [user guide](docs/user-guide.md).
 
+Subscriptions and URL lists download only over `https://`.
+A subscription response without servers is refused and the current configuration is kept.
+
+After a successful subscription update, XrayWRT keeps the last address of the
+initial chain of permanent redirects (301 or 308). Temporary redirects do not
+change the link.
+
 ## Updates
 
-Run the installer again to update app packages and an installed core package.
-On existing installations, it updates a managed core package before the app.
-For manual upgrades or older cores installed outside APK, install the
-`xraywrt-core` package at version `0.27.1-r1` or newer before updating XrayWRT.
-The core is not updated automatically: use **Updates → Update the core** or
-`xraywrt core-update`. Subscription and remote-list updates are separate.
-Check available flash and RAM before updating. A stopped service stays stopped.
+Use **Updates → Check for updates → Update** or `xraywrt update-check` and
+`xraywrt update`. The signed stable manifest covers the app, installed Russian
+translation and packaged core. A nightly check always runs; automatic installs
+are off by default and only you can enable them.
+See the [user guide](docs/user-guide.md#start-stop-and-update) for the nightly
+schedule and rollback limits. A stopped service stays stopped.
 
 ## No access to GitHub
 
@@ -71,12 +75,27 @@ copying. Checksums verify integrity, not release authenticity; packages are not
 signed. Install dependencies on the router:
 
 ```sh
-apk update && apk add luci-base cgi-io ucode ucode-mod-fs nftables kmod-nft-tproxy curl ca-bundle
+apk update && apk add luci-base cgi-io ucode ucode-mod-fs nftables kmod-nft-tproxy curl ca-bundle usign
 ```
 
 Then follow [local installation](docs/user-guide.md#install-from-local-files).
-A custom `XRAYWRT_RELEASE_URL` package mirror is another trust point; plain HTTP
-cannot protect its checksum file. It does not provide the core.
+A custom `XRAYWRT_RELEASE_URL` package mirror must serve `stable-v1.json`
+(`beta-v1.json` for the beta channel), its `.sig` and the APKs named in it; the
+installer verifies them. It does not provide the core.
+
+## Beta versions
+
+To test the next version before its release, switch the router to the beta channel:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/sweep7125/xraywrt/beta/install.sh | XRAYWRT_CHANNEL=beta sh
+```
+
+Updates then come from the beta channel. To return, run the same command with
+`XRAYWRT_CHANNEL=stable` once this version is released as stable: the installed
+version is kept until stable catches up; there is no downgrade. Before that
+release the stable channel has no update list: the command fails and the router
+stays on beta.
 
 ## If internet is lost
 
@@ -89,7 +108,7 @@ logread -e xraywrt
 ```
 
 Stop removes XrayWRT DNS redirection and routing policy to restore direct access.
-It lasts until reboot. Disable autostart in **Advanced → Service → Start on boot**
+It lasts until reboot. Disable autostart in **Advanced → Router → Start on boot**
 or run `service xraywrt disable`. This is not a kill switch.
 
 ## Remove

@@ -6,7 +6,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh lists.sh nft.sh route.sh dns.sh service.sh
 setup_runtime_paths "$tmpdir"
-POLICY_MODE=direct-first
+POLICY_MODE=fake-ip
 SOURCE_INTERFACES=br-lan
 DNS_AUTO_RESOLVFILE="$tmpdir/resolv"
 NET_FP_FILE="$PKG_STATE_DIR/net.fp"

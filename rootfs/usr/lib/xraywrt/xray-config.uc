@@ -10,28 +10,50 @@ function code_message(code, fmt, ...args) {
 	return sprintf(fmt, ...args) + ' [E:' + code + (length(args) ? '|' + join('|', args) : '') + ']';
 }
 
+function arr(v) {
+	return type(v) == 'array' ? v : [];
+}
+
+// The protocol of an inbound or outbound as the core reads it: any case, aliases resolved.
+const PROTOCOL_ALIASES = {tunnel: 'dokodemo-door', mixed: 'socks', block: 'blackhole', direct: 'freedom'};
+function protocol_of(x) {
+	let p = type(x?.protocol) == 'string' ? lc(x.protocol) : null;
+	return PROTOCOL_ALIASES[p] ?? p;
+}
+
+function invalid(msg) {
+	die(code_message('config_invalid', 'config: %s', msg));
+}
+
+// POSIX regex stops at NUL, so it needs its own check.
+function has_control(s) {
+	return index(s, '\x00') >= 0 || match(s, /[[:cntrl:]]/);
+}
+
 // Display text may lose controls; identifiers and URLs must keep their identity.
 function profile_field(value, display) {
 	let text = '' + value;
-	if (index(text, '\x00') >= 0 || match(text, /[[:cntrl:]]/)) {
+	if (has_control(text)) {
 		if (!display) die(code_message('profile_invalid', 'config: The subscription contains invalid data and was not applied; the previous settings are kept.'));
 		text = replace(join(' ', split(text, '\x00')), /[[:cntrl:]]/g, ' ');
 	}
 	return text;
 }
 
+const DISPLAY_KINDS = ['profile', 'warn', 'ignored'];
 function profile_record(profile, kind, ...fields) {
-	let line = join(' ', [kind, ...map(fields, (v) => profile_field(v, kind in ['profile', 'warn', 'ignored']))]);
+	let line = join(' ', [kind, ...map(fields, (v) => profile_field(v, kind in DISPLAY_KINDS))]);
 	push(profile, line);
 }
 
 // Validate definitions and references, including ones not emitted in the profile.
+const ID_KEYS = ['tag', 'ruleTag', 'outboundTag', 'inboundTag', 'balancerTag', 'dialerProxy', 'selector', 'fallbackTag', 'subjectSelector', 'destOverride'];
 function check_identifiers(value) {
 	if (type(value) == 'array') {
 		for (let item in value) check_identifiers(item);
 	} else if (type(value) == 'object') {
 		for (let key, item in value) {
-			if (key in ['tag', 'ruleTag', 'outboundTag', 'inboundTag', 'balancerTag', 'dialerProxy', 'selector', 'fallbackTag', 'subjectSelector', 'destOverride']) {
+			if (key in ID_KEYS) {
 				for (let field in (type(item) == 'array' ? item : [item])) profile_field(field, false);
 			}
 			check_identifiers(item);
@@ -43,9 +65,48 @@ function warn_code(profile, code, fmt, ...args) {
 	profile_record(profile, 'warn', code_message(code, fmt, ...args));
 }
 
+// The keys this generator reads or sanitises, in the core's spelling.
+const CANONICAL_KEYS = {};
+for (let k in ['log', 'loglevel', 'access', 'error', 'dnsLog', 'maskAddress', 'outputs', 'api', 'metrics', 'listen',
+	'inbounds', 'outbounds', 'routing', 'dns', 'geodata', 'observatory', 'burstObservatory', 'fakeDns', 'ipPool',
+	'protocol', 'tag', 'port', 'settings', 'streamSettings', 'sockopt', 'mark', 'tproxy', 'masterKeyLog',
+	'sniffing', 'enabled', 'destOverride', 'routeOnly', 'domainsExcluded', 'ipsExcluded',
+	'firewall', 'finalRules', 'action', 'ip', 'network', 'address', 'vnext', 'servers', 'peers', 'endpoint',
+	'redirect', 'proxySettings', 'reverse', 'rules', 'balancers', 'strategy', 'type', 'domain', 'domains',
+	'queryStrategy', 'finalQuery', 'skipFallback', 'hosts', 'assets', 'file', 'url', 'cron',
+	'blockedSourceIPs', 'allowedSourceIPs', 'forceFallbackIps', ...ID_KEYS])
+	CANONICAL_KEYS[lc(k)] = k;
+// Free-form maps whose keys are data: the core does not rename inside them. Lowercase: any case matches.
+const DATA_KEYS = ['env', 'policy', 'transport', 'hosts', 'attrs', 'headers', 'header', 'h2params', 'xraywrt'];
+
+// Like the core (ferrum conf schema walk): a key equal to a field ignoring
+// ASCII case becomes the field unless the field is set; in sorted key order,
+// so a later variant is ignored there and dropped here.
+function canonical_keys(value) {
+	if (type(value) == 'array') {
+		for (let item in value) canonical_keys(item);
+	} else if (type(value) == 'object') {
+		for (let key in sort(keys(value))) {
+			let name = CANONICAL_KEYS[lc(key)];
+			if (name == null || name == key) continue;
+			if (value[name] == null) value[name] = value[key];
+			delete value[key];
+		}
+		for (let key, item in value)
+			if (!(lc(key) in DATA_KEYS)) canonical_keys(item);
+	}
+}
+
+// Keys of the `xraywrt` block are kebab-case; `_` reads as `-`, the first spelling wins.
+function provider_block(x) {
+	let block = {};
+	for (let k, v in x) block[replace(k, /_/g, '-')] ??= v;
+	return block;
+}
+
 // Spec 5.1: one Xray config object (or an array of them) with outbounds.
 function load_source(text, parse) {
-	if (length(text) > MAX_SOURCE) die(code_message('config_invalid', 'config: %s', 'larger than 8 MiB'));
+	if (length(text) > MAX_SOURCE) invalid('larger than 8 MiB');
 	// ucode \x escapes are code points, not bytes: chr() for the UTF-8 BOM.
 	if (substr(text, 0, 3) == chr(239, 187, 191)) text = substr(text, 3);
 	let first = match(text, /^[[:space:]]*(.?)/)[1], value;
@@ -65,6 +126,9 @@ function load_source(text, parse) {
 	}
 	let list = type(value) == 'array' ? value : [value];
 	if (!length(list)) die(code_message('config_outbounds', 'config: no outbounds'));
+	canonical_keys(list);
+	for (let c in list)
+		if (type(c?.xraywrt) == 'object') c.xraywrt = provider_block(c.xraywrt);
 	return {list, array: type(value) == 'array'};
 }
 
@@ -93,34 +157,33 @@ function pinned_name(src) {
 	return named ? named.xraywrt['router-profile'] : null;
 }
 
-function pinned_profile(src) {
-	let name = pinned_name(src);
+function profile_named(src, name) {
 	return name == null ? null : filter(src.list, (c) => type(c) == 'object' && c.remarks == name)[0];
 }
 
 // Spec 5.3: array element by `remarks`; empty or unknown profile takes the
 // first element (unknown with a warning). An object source ignores profile.
 function select_profile(src, want, profile) {
-	let list = src.list, cfg = list[0], pinned = pinned_profile(src);
+	let list = src.list, cfg = list[0], name = pinned_name(src), pinned = profile_named(src, name);
 	if (pinned) {
 		cfg = pinned;
 		profile_record(profile, 'profile-pinned', 1);
 	} else if (src.array && want) {
-		let found = filter(list, (c) => type(c) == 'object' && c.remarks == want);
-		if (length(found)) cfg = found[0];
+		let found = profile_named(src, want);
+		if (found) cfg = found;
 		else warn_code(profile, 'profile_missing', 'profile "%s" not found, using "%s"', want, cfg?.remarks ?? '');
 	}
-	if (!pinned && pinned_name(src) != null)
-		warn_code(profile, 'router_profile_missing', 'router-profile "%s" not found', pinned_name(src));
+	if (!pinned && name != null)
+		warn_code(profile, 'router_profile_missing', 'router-profile "%s" not found', name);
 	if (!has_outbounds(cfg)) die(code_message('config_outbounds', 'config: no outbounds'));
 	if (type(cfg.remarks) == 'string' && cfg.remarks != '') profile_record(profile, 'profile', cfg.remarks);
 	return cfg;
 }
 
 const BOOL_KEYS = {
-	'discord-voice': 'discord_voice', 'disable-quic': 'disable_quic', 'dns-hijack': 'dns_hijack', 'bypass-ntp': 'bypass_ntp',
-	'bypass-subscription-dns': 'bypass_subscription_dns', 'block-client-ipv6': 'block_client_ipv6',
-	'dns-forward-other-types': 'dns_forward_other_types', 'block-https-svcb': 'block_https_svcb'
+	'hide-config': 'hide_config',
+	'discord-voice': 'discord_voice', 'disable-quic': 'disable_quic', 'dns-hijack': 'dns_hijack',
+	'block-client-ipv6': 'block_client_ipv6'
 };
 
 function hours_of(v) {
@@ -144,17 +207,43 @@ function list_of(v) {
 
 // Spec 5.2: the provider key `xraywrt` becomes profile lines that
 // settings.sh and lists.sh read like x-mihowrt in MihoWRT.
-function provider_keys(x, profile) {
-	if (x == null) return;
+// Returns the accepted `set` values by name.
+function provider_keys(x, profile, from_subscription) {
+	let set = {};
+	if (x == null) return set;
 	if (type(x) != 'object') {
 		profile_record(profile, 'ignored', 'xraywrt');
-		return;
+		return set;
 	}
 	for (let key, val in x) {
 		let v = null;
-		if (key == 'router-profile') continue;
+		if (key in ['locked', 'router-profile', 'dns-forward-other-types', 'block-https-svcb', 'bypass-ntp', 'bypass-subscription-dns']) continue;
+		if (key == 'update-mirrors') {
+			let count = 0, invalid = false;
+			for (let url in (type(val) == 'array' ? val : [val])) {
+				if (count >= 4 || type(url) != 'string' || has_control(url) || !match(url, /^https:\/\/[^[:space:]\/?#@]+(\/[^[:space:]?#]*)?$/)) {
+					invalid = true;
+					continue;
+				}
+				profile_record(profile, 'update-mirror', replace(url, /\/+$/, ''));
+				count++;
+			}
+			if (invalid) profile_record(profile, 'warn', 'update-mirrors: invalid or excess entries ignored');
+			continue;
+		}
+		if (key == 'min-version' && type(val) == 'string' && match(val, /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$/)) {
+			// Home compares it with the installed app; a hand-entered config has no provider to ask for one.
+			if (from_subscription) profile_record(profile, 'min-version', val);
+			continue;
+		}
 		if (key == 'mode') {
-			if (val in ['proxy-first', 'direct-first']) v = ['mode', val];
+			if (val == 'proxy-first') val = 'core';
+			if (val == 'direct-first') val = 'fake-ip';
+			if (val in ['core', 'fake-ip']) v = ['mode', val];
+		} else if (key == 'hide-config' && !from_subscription) {
+			// Not a warning: it only tells config_hidden to check the source once a subscription is added.
+			profile_record(profile, 'has', key);
+			continue;
 		} else if (key in BOOL_KEYS) {
 			v = bool_of(val);
 			if (v != null) v = [BOOL_KEYS[key], v];
@@ -169,9 +258,12 @@ function provider_keys(x, profile) {
 				continue;
 			}
 		}
-		if (v != null) profile_record(profile, 'set', ...v);
-		else profile_record(profile, 'ignored', key);
+		if (v != null) {
+			profile_record(profile, 'set', ...v);
+			set[v[0]] = '' + v[1];
+		} else profile_record(profile, 'ignored', key);
 	}
+	return set;
 }
 
 // Deletes every `masterKeyLog` below value; returns whether one was found.
@@ -189,22 +281,44 @@ function strip_key_log(value) {
 	return found;
 }
 
+// The core trims and lowercases log.loglevel, so " Debug" means debug.
+function core_log_level(cfg) {
+	let level = type(cfg.log?.loglevel) == 'string' ? lc(trim(cfg.log.loglevel)) : null;
+	return level in ['debug', 'info', 'warning', 'error', 'none'] ? level : null;
+}
+
 // Spec 6.2: router-owned sections are dropped or replaced, everything else
 // is the provider's and passes through unchanged.
 function apply_ownership(cfg, params, profile) {
-	if (cfg.log?.loglevel in ['debug', 'info', 'warning', 'error', 'none']) {
-		profile_record(profile, 'set', 'core_log_level', cfg.log.loglevel);
-		if (!params.log_level_override) params.log_level = cfg.log.loglevel;
-	}
+	if (core_log_level(cfg)) profile_record(profile, 'set', 'core_log_level', core_log_level(cfg));
 	let out = {};
 	for (let k, v in cfg)
-		if (!(k in ['remarks', 'xraywrt', 'api', 'stats', 'metrics'])) out[k] = v;
-	out.log = {loglevel: params.log_level, access: 'none', dnsLog: false};
-	if (cfg.inbounds != null && type(cfg.inbounds) != 'array') die(code_message('config_invalid', 'config: %s', 'inbounds is not an array'));
-	let seen = {};
+		if (!(k in ['remarks', 'xraywrt', 'api'])) out[k] = v;
+	if (out.log != null && type(out.log) != 'object') invalid('log is not an object');
+	if (params.log_level_override) {
+		out.log ??= {};
+		out.log.loglevel = params.log_level;
+	}
+	if (params.from_subscription && out.log != null) {
+		// Only these ferrum LogConfig keys cannot make the core write files.
+		let log = {};
+		for (let k, v in out.log)
+			if (k in ['loglevel', 'dnsLog', 'maskAddress'] || (k in ['access', 'error'] && (!v || v == 'none'))) log[k] = v;
+		if (out.log.outputs != null)
+			warn_code(profile, 'log_outputs', 'log outputs removed: a subscription must not choose where Xray writes logs');
+		out.log = log;
+	}
+	if (params.from_subscription) {
+		let listen = out.metrics?.listen;
+		if (listen != null && (type(listen) != 'string' || !match(listen, /^(127\.[0-9.]+|localhost|\[::1\]):[0-9]+$/))) {
+			delete out.metrics;
+			warn_code(profile, 'metrics_listen', 'metrics removed: a subscription must listen on loopback');
+		}
+	}
+	if (cfg.inbounds != null && type(cfg.inbounds) != 'array') invalid('inbounds is not an array');
 	out.inbounds = filter(cfg.inbounds ?? [], (ib, i) => {
 		let name = ib?.tag || sprintf('#%d', i + 1);
-		if (ib?.protocol == 'tun') {
+		if (protocol_of(ib) == 'tun') {
 			warn_code(profile, 'inbound_tun', 'inbound %s (tun) removed: the router uses TPROXY', name);
 			return false;
 		}
@@ -215,45 +329,44 @@ function apply_ownership(cfg, params, profile) {
 			return false;
 		}
 		if (type(ib.listen) != 'string' || !match(ib.listen, /^(127\.[0-9.]+|::1|localhost)$/)) {
-			ib.listen = '127.0.0.1';
-			warn_code(profile, 'inbound_listen', 'inbound %s listens on 127.0.0.1 only: a subscription must not open ports on the network', name);
-		}
-		// 0.0.0.0 and :: on one port both became 127.0.0.1: the core would fail to bind at start.
-		// tcp and udp inbounds may share a port.
-		let key = sprintf('%s:%s:%s', ib.listen, ib.port, ib.settings?.network ?? '');
-		if (seen[key]) {
-			warn_code(profile, 'inbound_duplicate', 'inbound %s removed: its address and port are already used by another inbound', name);
+			warn_code(profile, 'inbound_listen', 'inbound %s removed: a subscription must not open ports on the network', name);
 			return false;
 		}
-		seen[key] = true;
 		return true;
 	});
 	// Xray appends TLS session keys to this file as root.
-	if (params.from_subscription && strip_key_log([out.inbounds, cfg.outbounds]))
+	if (params.from_subscription && strip_key_log(out))
 		warn_code(profile, 'master_key_log', 'masterKeyLog removed: a subscription must not make Xray write files');
-	if ('fakedns' in cfg) {
-		warn_code(profile, 'fakedns_replaced', 'fakedns section replaced');
-		delete out.fakedns;
-	}
+	// A VLESS reverse bridge carries connections from the provider's server into the router.
+	if (params.from_subscription)
+		for (let i, ob in arr(out.outbounds))
+			if (protocol_of(ob) == 'vless' && ob.settings?.reverse != null) {
+				delete ob.settings.reverse;
+				warn_code(profile, 'outbound_reverse', 'outbound %s reverse removed: a subscription must not open a path into the router', ob.tag || sprintf('#%d', i + 1));
+			}
 	return out;
 }
 
 const RESERVED = 'xraywrt-';
 
+function is_reserved(tag) {
+	return substr(tag, 0, length(RESERVED)) == RESERVED;
+}
+
 function check_tag(tag) {
-	if (type(tag) == 'string' && substr(tag, 0, length(RESERVED)) == RESERVED)
-		die(code_message('config_invalid', 'config: %s', sprintf('tag "%s" uses reserved prefix %s', tag, RESERVED)));
+	if (type(tag) == 'string' && is_reserved(tag))
+		invalid(sprintf('tag "%s" uses reserved prefix %s', tag, RESERVED));
 }
 
 // Tags the provider defines; references to router tags stay allowed.
 function check_reserved(cfg) {
-	for (let ib in (type(cfg.inbounds) == 'array' ? cfg.inbounds : [])) check_tag(ib?.tag);
+	for (let ib in arr(cfg.inbounds)) check_tag(ib?.tag);
 	for (let ob in cfg.outbounds) check_tag(ob?.tag);
-	for (let b in (type(cfg.routing?.balancers) == 'array' ? cfg.routing.balancers : [])) check_tag(b?.tag);
-	for (let r in (type(cfg.routing?.rules) == 'array' ? cfg.routing.rules : [])) check_tag(r?.ruleTag);
-	for (let s in (type(cfg.dns?.servers) == 'array' ? cfg.dns.servers : [])) check_tag(s?.tag);
+	for (let b in arr(cfg.routing?.balancers)) check_tag(b?.tag);
+	for (let r in arr(cfg.routing?.rules)) check_tag(r?.ruleTag);
+	for (let s in arr(cfg.dns?.servers)) check_tag(s?.tag);
 	for (let k in ['bridges', 'portals'])
-		for (let r in (type(cfg.reverse?.[k]) == 'array' ? cfg.reverse[k] : [])) check_tag(r?.tag);
+		for (let r in arr(cfg.reverse?.[k])) check_tag(r?.tag);
 }
 
 function with_mark(ob, mark) {
@@ -263,74 +376,86 @@ function with_mark(ob, mark) {
 	return ob;
 }
 
-function references_legacy_block(value) {
-	if (type(value) == 'array') {
-		for (let item in value) if (references_legacy_block(item)) return true;
-	} else if (type(value) == 'object') {
-		for (let key, item in value) {
-			if (key in ['outboundTag', 'dialerProxy', 'fallbackTag'] &&
-			    (item == 'xraywrt-block' || type(item) == 'array' && 'xraywrt-block' in item)) return true;
-			if (key in ['selector', 'subjectSelector'] && type(item) == 'array')
-				for (let prefix in item)
-					if (type(prefix) == 'string' && substr('xraywrt-block', 0, length(prefix)) == prefix) return true;
-			if (key == 'proxySettings' && item?.tag == 'xraywrt-block') return true;
-			if (references_legacy_block(item)) return true;
+// Provider standard: tags a subscription sets for XrayWRT, any case.
+function tag_is(x, tag) {
+	return type(x?.tag) == 'string' && lc(x.tag) == tag;
+}
+
+// Block rules without a port condition that cover every destination, read as ferrum does:
+// `finalRules` only when `firewall` is absent or null, a string list split on commas
+// without trimming, and an empty `ip`, `network` or `port` ("", ",", 0) as no condition.
+function full_blocker(ob) {
+	let rules = ob.settings?.firewall ?? ob.settings?.finalRules, nets = {}, ips = {};
+	if (type(rules) != 'array' || !length(rules)) return false;
+	for (let r in rules)
+		if (type(r) != 'object' || lc('' + r.action) != 'block') return false;
+	for (let r in rules) {
+		if (r.port != null && r.port !== 0 && !match('' + r.port, /^[[:space:],]*$/)) continue;
+		let list = map(type(r.network) == 'string' ? split(r.network, ',') : arr(r.network), (n) => lc('' + n));
+		let ip = type(r.ip) == 'string' ? split(r.ip, ',') : arr(r.ip);
+		let all = !length(list) || ('tcp' in list && 'udp' in list);
+		if (!length(ip)) {
+			if (all) return true;
+			for (let n in list) nets[n] = true;
+		} else if (all) {
+			for (let x in ip) ips[x] = true;
 		}
 	}
-	return false;
+	return (nets.tcp && nets.udp) || (ips['0.0.0.0/0'] && ips['::/0']) || false;
 }
 
 // Spec 6.4: every provider outbound (chains too) dials with the router mark,
 // so nft lets core traffic out without a TPROXY loop. The first outbound
 // stays first (Xray's default); service outbounds go last.
 function apply_outbounds(cfg, params, profile) {
-	let mark = params.mark, legacy_block = references_legacy_block(cfg);
+	let mark = params.mark;
 	for (let i, ob in cfg.outbounds) {
-		if (type(ob) != 'object') die(code_message('config_invalid', 'config: %s', sprintf('outbound #%d is not an object', i + 1)));
+		if (type(ob) != 'object') invalid(sprintf('outbound #%d is not an object', i + 1));
 		let old = ob.streamSettings?.sockopt?.mark;
 		if (old != null && old != mark)
 			warn_code(profile, 'outbound_mark', 'outbound "%s" mark %s replaced with %s', ob.tag ?? '#' + (i + 1), old, mark);
 		with_mark(ob, mark);
 	}
-	let directs = filter(cfg.outbounds, (ob) => type(ob.tag) == 'string' && lc(ob.tag) == 'direct');
-	let direct = length(directs) == 1 ? directs[0] : null;
-	let direct_tag = direct?.tag ?? 'xraywrt-direct';
-	// Bootstrap must not inherit a provider redirect or recursively resolve DNS.
-	push(cfg.outbounds, with_mark({tag: 'xraywrt-direct', protocol: 'freedom', streamSettings: {sockopt: {domainStrategy: 'ForceIP'}}}, mark));
-	// Spec 6.4: nft never sends private addresses to the core, so only a
-	// whitelist domain resolving to one (DNS rebinding) reaches them here.
-	let nets = params.local_nets ?? [];
-	if (!length(nets)) die(code_message('config_invalid', 'config: %s', 'local_nets is empty'));
-	let head = [{action: 'allow', port: '53'}];
-	push(head, {action: 'block', ip: nets});
-	for (let i, ob in cfg.outbounds) {
-		if (ob.protocol != 'freedom' || ob.streamSettings.sockopt.dialerProxy) continue;
-		if (ob.settings == null) ob.settings = {};
-		let own = ob.settings.finalRules ?? [];
-		if (type(own) != 'array') die(code_message('config_invalid', 'config: %s', sprintf('outbound "%s" finalRules is not an array', ob.tag ?? '#' + (i + 1))));
-		ob.settings.finalRules = [...head, ...own];
-	}
-	let blocks = filter(cfg.outbounds, (ob) => type(ob.tag) == 'string' && lc(ob.tag) == 'block');
-	let block_tag = length(blocks) == 1 && blocks[0].protocol == 'blackhole' ? blocks[0].tag : 'xraywrt-block';
-	if (block_tag == 'xraywrt-block' || legacy_block) push(cfg.outbounds, {tag: 'xraywrt-block', protocol: 'blackhole'});
-	push(cfg.outbounds, with_mark({tag: 'xraywrt-dns', protocol: 'dns'}, mark));
-	return {block_tag, direct_tag};
+	let obs = cfg.outbounds;
+	// The guess skips a freedom that redirects or dials through another outbound: no direct exit.
+	return filter(obs, (ob) => tag_is(ob, 'xwrt-direct'))[0] ?? filter(obs, (ob) => tag_is(ob, 'direct'))[0] ??
+		filter(obs, (ob) => protocol_of(ob) == 'freedom' && ob.tag && !full_blocker(ob) &&
+			!ob.settings?.redirect && !ob.streamSettings.sockopt.dialerProxy)[0];
 }
 
 function is_fakedns(s) {
-	return s == 'fakedns' || type(s) == 'object' && s.address == 'fakedns';
+	let addr = type(s) == 'object' ? s.address : s;
+	return type(addr) == 'string' && lc(addr) == 'fakedns';
+}
+
+function is_regular_dns(s) {
+	let addr = type(s) == 'object' ? s.address : s;
+	return type(addr) == 'string' && trim(addr) != '' && !is_fakedns(addr);
 }
 
 // UX 4.1: prefer an enabled sniffing block, then the provider's transparent listener.
 function provider_sniffing(cfg) {
-	let inbounds = type(cfg.inbounds) == 'array' ? cfg.inbounds : [];
+	let inbounds = arr(cfg.inbounds);
 	let sniffers = filter(inbounds, (ib) => type(ib?.sniffing) == 'object');
 	let enabled = filter(sniffers, (ib) => ib.sniffing.enabled == true);
 	if (length(enabled)) sniffers = enabled;
-	let transparent = filter(sniffers, (ib) => ib.protocol in ['tunnel', 'dokodemo-door'] &&
+	let transparent = filter(sniffers, (ib) => protocol_of(ib) == 'dokodemo-door' &&
 		ib.streamSettings?.sockopt?.tproxy in ['tproxy', 'redirect']);
 	let source = transparent[0] ?? sniffers[0];
-	return source ? json(sprintf('%J', source.sniffing)) : null;
+	if (!source) return null;
+	let sniffing = json(sprintf('%J', source.sniffing));
+	// The core also reads a comma-separated string, untrimmed.
+	if (type(sniffing.destOverride) == 'string') sniffing.destOverride = split(sniffing.destOverride, ',');
+	return sniffing;
+}
+
+// The core reads these destOverride aliases (ferrum conf go_pb sniffing).
+const SNIFF_ALIASES = {https: 'tls', ssl: 'tls', 'fakedns+others': 'fakedns'};
+function sniff_types(sniffing) {
+	return map(sniffing.destOverride ?? [], (name) => {
+		let t = type(name) == 'string' ? lc(name) : '';
+		return SNIFF_ALIASES[t] ?? t;
+	});
 }
 
 function tproxy_inbound(tag, listen, port, sniffing) {
@@ -342,28 +467,32 @@ function tproxy_inbound(tag, listen, port, sniffing) {
 }
 
 // Spec 6.3: listeners match the nft tproxy targets on loopback.
-function router_inbounds(params, fake, sniffing) {
+function router_inbounds(params, fake, sniffing, dns_enabled) {
 	let p = params.ports;
 	if (fake) {
 		if (sniffing?.enabled != true) sniffing = {enabled: true, destOverride: ['fakedns'], routeOnly: true};
-		else if (!('fakedns' in (sniffing.destOverride ?? [])))
+		else if (!('fakedns' in sniff_types(sniffing)))
 			sniffing.destOverride = ['fakedns', ...(sniffing.destOverride ?? [])];
 	}
 	let list = [tproxy_inbound('xraywrt-tproxy4', '127.0.0.1', p.tproxy, sniffing)];
 	// ::1 does not exist, and the core cannot bind it, when IPv6 is off.
 	if (params.ipv6) push(list, tproxy_inbound('xraywrt-tproxy6', '::1', p.tproxy, sniffing));
-	// nft sends only the IPv4 fake pool of direct devices here (spec 6.3, 7.2).
-	if (fake)
-		push(list, tproxy_inbound('xraywrt-fakeip-direct', '127.0.0.1', p.direct, {enabled: true, destOverride: ['fakedns'], routeOnly: true}));
-	let dns = {allowedNetwork: 'tcp,udp'};
-	push(list, {tag: 'xraywrt-dns-in', protocol: 'tunnel', listen: '127.0.0.1', port: p.dns, settings: dns});
+	if (fake) {
+		let direct = {enabled: true, destOverride: ['fakedns'], routeOnly: true};
+		push(list, tproxy_inbound('xraywrt-fakeip-direct', '127.0.0.1', p.direct, direct));
+		if (params.ipv6) push(list, tproxy_inbound('xraywrt-fakeip-direct6', '::1', p.direct, direct));
+	}
+	if (dns_enabled)
+		push(list, {tag: 'xraywrt-dns-in', protocol: 'tunnel', listen: '127.0.0.1', port: p.dns, settings: {allowedNetwork: 'tcp,udp'}});
 	return list;
 }
 
 // Spec 6.2: `run -test` binds no ports, so a provider inbound on a router
 // port would pass the check and only fail at start.
-function check_inbound_ports(cfg, params) {
-	let p = params.ports, own = [p.tproxy, p.direct, p.dns];
+function check_inbound_ports(cfg, params, fake, dns_enabled) {
+	let p = params.ports, own = [p.tproxy];
+	if (fake) push(own, p.direct);
+	if (dns_enabled) push(own, p.dns);
 	for (let i, ib in cfg.inbounds) {
 		let v = ib?.port;
 		if (v == null) continue;
@@ -373,8 +502,8 @@ function check_inbound_ports(cfg, params) {
 			let lo = +m[1], hi = m[3] != null ? +m[3] : lo;
 			for (let x in own)
 				if (x >= lo && x <= hi)
-					die(code_message('config_invalid', 'config: %s', sprintf('inbound %s port %s collides with a router port',
-						type(ib.tag) == 'string' ? sprintf('"%s"', ib.tag) : '#' + (i + 1), '' + v)));
+					invalid(sprintf('inbound %s port %s collides with a router port',
+						type(ib.tag) == 'string' ? sprintf('"%s"', ib.tag) : '#' + (i + 1), '' + v));
 		}
 	}
 }
@@ -384,25 +513,47 @@ function router_api(params) {
 	return {tag: 'xraywrt-api', listen: params.api_listen, services: ['HandlerService', 'RoutingService', 'StatsService']};
 }
 
-// Spec 6.5: router rules go first, the provider's follow unchanged.
-// direct_ips: WAN DNS that the internal DNS may reach directly (7.3).
-// own: the routing rules of My rules, already in the order of its lines.
-function router_rules(cfg, params, fake, direct_ips, own, block_tag, direct_tag) {
-	if (cfg.routing == null) cfg.routing = {};
-	if (type(cfg.routing) != 'object') die(code_message('config_invalid', 'config: %s', 'routing is not an object'));
-	let provider = cfg.routing.rules ?? [];
-	if (type(provider) != 'array') die(code_message('config_invalid', 'config: %s', 'routing.rules is not an array'));
-	let rules = [
-		{inboundTag: ['xraywrt-dns-in'], outboundTag: 'xraywrt-dns'},
-		{inboundTag: ['xraywrt-dns-internal'], ip: ['127.0.0.1', ...direct_ips], port: 53, outboundTag: 'xraywrt-direct'}
-	];
-	if (fake)
-		push(rules, {ip: [params.fakeip_range], outboundTag: block_tag},
-			{inboundTag: ['xraywrt-fakeip-direct'], outboundTag: direct_tag});
-	cfg.routing.rules = [...rules, ...own, ...provider];
+function dns_outbound(cfg, rules) {
+	let dns = filter(cfg.outbounds, (ob) => protocol_of(ob) == 'dns');
+	if (length(dns) > 1) {
+		let tags = map(dns, (ob) => ob.tag);
+		for (let r in rules) if (r?.outboundTag && r.outboundTag in tags) return r.outboundTag;
+	}
+	if (length(dns)) {
+		if (!dns[0].tag) invalid('DNS outbound requires a tag');
+		return dns[0].tag;
+	}
+	push(cfg.outbounds, {tag: 'xraywrt-dns', protocol: 'dns'});
+	return 'xraywrt-dns';
 }
 
-const SERVER_PROTOCOLS = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http', 'hysteria', 'wireguard'];
+// Spec 6.5: router rules go first, the provider's follow unchanged.
+function router_rules(cfg, params, fake, own, direct) {
+	if (cfg.routing == null) cfg.routing = {};
+	if (type(cfg.routing) != 'object') invalid('routing is not an object');
+	let provider = cfg.routing.rules ?? [];
+	if (type(provider) != 'array') invalid('routing.rules is not an array');
+	let rules = [];
+	if (length(cfg.dns?.servers)) {
+		let ip = own.bootstrap.ip, tags = own.bootstrap.tags;
+		if (fake || length(tags)) {
+			let firewall = [];
+			if (length(tags)) push(firewall, {action: 'allow', network: 'tcp,udp', ip, port: '53'});
+			push(firewall, {action: 'block', reply: {type: 'reject'}});
+			push(cfg.outbounds, with_mark({tag: 'xraywrt-direct', protocol: 'freedom', settings: {firewall}}, params.mark));
+		}
+		push(rules, {inboundTag: ['xraywrt-dns-in'], outboundTag: dns_outbound(cfg, provider)});
+		if (length(tags)) push(rules, {inboundTag: tags, ip, port: 53, outboundTag: 'xraywrt-direct'});
+	}
+	if (fake) {
+		// An unmapped fake address cannot pass the bootstrap DNS firewall.
+		push(rules, {ip: fake, outboundTag: 'xraywrt-direct'});
+		if (direct) push(rules, {inboundTag: ['xraywrt-fakeip-direct', 'xraywrt-fakeip-direct6'], outboundTag: direct.tag});
+	}
+	cfg.routing.rules = [...rules, ...own.rules, ...provider];
+}
+
+const SERVER_PROTOCOLS = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http', 'hysteria', 'masque', 'wireguard'];
 
 // Host names only: IPs need no bootstrap, and anything else must not reach
 // the dnsmasq config.
@@ -413,87 +564,147 @@ function host_name(v) {
 	return match(v, /^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/) && length(v) <= 253 ? v : null;
 }
 
-// Spec 7.4: domain addresses of the provider's proxy servers.
-function server_hosts(cfg) {
-	let hosts = [];
-	let add = (v) => {
-		let h = host_name(v);
-		if (h != null && !(h in hosts)) push(hosts, h);
-	};
+// Addresses of the provider's proxy servers, as written.
+function server_addresses(cfg) {
+	let out = [];
 	let each = (list, f) => {
 		if (type(list) == 'array') for (let x in list) if (type(x) == 'object') f(x);
 	};
 	for (let ob in cfg.outbounds) {
 		if (type(ob) != 'object') continue;
 		let s = ob.settings;
-		if (!(ob.protocol in SERVER_PROTOCOLS) || type(s) != 'object') continue;
-		add(s.address);
-		each(s.vnext, (x) => add(x.address));
-		each(s.servers, (x) => add(x.address));
+		if (!(protocol_of(ob) in SERVER_PROTOCOLS) || type(s) != 'object') continue;
+		push(out, s.address);
+		each(s.vnext, (x) => push(out, x.address));
+		each(s.servers, (x) => push(out, x.address));
 		each(s.peers, (x) => {
-			let m = type(x.endpoint) == 'string' ? match(x.endpoint, /^([A-Za-z0-9._-]+):[0-9]+$/) : null;
-			if (m) add(m[1]);
+			let m = type(x.endpoint) == 'string' ? match(x.endpoint, /^\[?([^]\[]+)\]?:[0-9]+$/) : null;
+			if (m) push(out, m[1]);
 		});
 	}
-	return hosts;
+	return out;
+}
+
+// Spec 7.4: domain addresses of the provider's proxy servers.
+function server_hosts(cfg) {
+	return uniq(filter(map(server_addresses(cfg), host_name), (h) => h != null));
+}
+
+// A server address is real unless it is a known stub: after the core's own
+// normalisation (Address::parse) empty, localhost, the unspecified address or
+// loopback. Host names are not validated: whatever the core accepts may work.
+function real_address(v) {
+	if (type(v) != 'string') return false;
+	v = replace(lc(trim(replace(trim(v), /^\[(.*)\]$/, '$1'))), /\.$/, '');
+	let ip = iptoarr(v);
+	if (!ip) return !(v in ['', 'localhost']);
+	// The core reads an IPv4-mapped IPv6 address as the IPv4 address.
+	if (length(ip) == 16 && join(',', slice(ip, 0, 12)) == '0,0,0,0,0,0,0,0,0,0,255,255') ip = slice(ip, 12);
+	return length(ip) == 4 ? ip[0] != 127 && join('.', ip) != '0.0.0.0' : !(arrtoip(ip) in ['::', '::1']);
+}
+
+// A subscription whose profiles have no real server is the provider's refusal
+// (Remnawave stubs for an expired user or a device limit). Returns null when
+// a profile has a server, else the reason: the stub remarks, then `extra`, as
+// one line of untrusted text with no control characters, at most 4 parts and
+// 450 bytes ('' when there is none).
+function refusal(text, extra, api) {
+	let list = length(text) ? load_source(text, api.parse).list : [], parts = [], reason = '';
+	for (let c in list)
+		if (type(c) == 'object' && length(filter(server_addresses(c), real_address))) return null;
+	for (let r in [...map(list, (c) => c?.remarks), extra]) {
+		if (type(r) != 'string') continue;
+		// The regex stops at NUL, so NUL goes first.
+		r = trim(replace(join('\x01', split(r, '\x00')), /[[:cntrl:]]+/g, ' '));
+		if (r != '' && !(r in parts) && length(parts) < 4) push(parts, r);
+	}
+	for (let p in parts) reason += (reason == '' ? '' : match(reason, /[.!?]$/) ? ' ' : '. ') + p;
+	if (length(reason) > 450) {
+		let end = 450;
+		// Cut before a UTF-8 continuation byte, never inside a character.
+		while (end > 0 && (ord(reason, end) & 0xC0) == 0x80) end--;
+		reason = trim(substr(reason, 0, end)) + '…';
+	}
+	return reason;
 }
 
 const DNS_TAG = 'xraywrt-dns-internal';
 
-function server_label(s) {
-	if (type(s) != 'object') return '' + s;
-	return s.port != null ? sprintf('%s:%s', s.address, s.port) : '' + s.address;
-}
-
 // Spec 7.3: a plain (UDP/TCP) server on loopback port 53 or the DNS inbound
 // port, or the system resolver, sends queries back through dnsmasq to Xray.
-function loops_back(s, params) {
-	if (type(s) == 'object' && type(s.domains) == 'array' && length(s.domains)) return false;
+function loopback_family(s, params) {
 	let addr = type(s) == 'object' ? s.address : s, port = type(s) == 'object' ? s.port : null;
 	if (type(addr) != 'string') return false;
-	if (addr == 'localhost') return true;
+	addr = lc(addr);
+	if (addr == 'localhost') return 4;
 	let m = match(addr, /^([a-z+]+):\/\/(.*)$/);
 	if (m) {
-		if (!(m[1] in ['udp', 'tcp', 'tcp+local'])) return false;
-		addr = m[2];
+		if (!(m[1] in ['udp', 'udp+local', 'tcp', 'tcp+local'])) return false;
+		addr = replace(split(m[2], /[\/?#]/)[0], /^.*@/, '');
+		port = 53;
 	}
 	m = match(addr, /^\[([0-9A-Fa-f:.]+)\]:([0-9]+)$/) ?? match(addr, /^([^:]+):([0-9]+)$/);
-	let host = m ? m[1] : addr;
-	port = m ? +m[2] : (port ?? 53);
-	return (match(host, /^127\./) || host in ['::1', 'localhost']) && port in [53, params.ports.dns];
+	let host = m ? m[1] : replace(addr, /^\[|\]$/g, '');
+	port = m ? +m[2] : (port || 53);
+	if (!(port in [53, params.ports.dns])) return false;
+	if (host == '::1') return 6;
+	return match(host, /^127\./) || host == 'localhost' ? 4 : false;
 }
 
-// Spec 7.3, 7.4: the provider's dns stays; the router sets the tag and adds
-// the WAN DNS when there is no regular server. Proxy hosts resolve
-// through the dnsmasq bypass. Returns the WAN DNS that must go direct.
 function router_dns(cfg, params, profile) {
-	let dns = cfg.dns ?? {};
-	if (type(dns) != 'object') die(code_message('config_invalid', 'config: %s', 'dns is not an object'));
+	let dns = cfg.dns ?? {}, tags = [], addresses = [];
+	if (type(dns) != 'object') invalid('dns is not an object');
 	let servers = dns.servers ?? [];
-	if (type(servers) != 'array') die(code_message('config_invalid', 'config: %s', 'dns.servers is not an array'));
-	for (let s in servers)
-		if (loops_back(s, params))
-			die(code_message('config_invalid', 'config: %s', sprintf('DNS server "%s" loops back to dnsmasq or Xray; restrict it with domains', server_label(s))));
-	if (type(dns.tag) == 'string' && dns.tag != DNS_TAG)
-		for (let r in (type(cfg.routing?.rules) == 'array' ? cfg.routing.rules : []))
-			if (type(r?.inboundTag) == 'array' && dns.tag in r.inboundTag) {
-				r.inboundTag = map(r.inboundTag, (t) => t == dns.tag ? DNS_TAG : t);
-				warn_code(profile, 'dns_tag', 'dns tag "%s" renamed to %s', dns.tag, DNS_TAG);
-			}
-	let list = [...servers], direct = [];
-	if (!length(filter(servers, (s) => !is_fakedns(s)))) {
-		if (length(params.wan_dns ?? [])) {
-			push(list, ...params.wan_dns);
-			profile_record(profile, 'uses-wan-dns');
-			direct = params.wan_dns;
-		} else {
-			die(code_message('config_invalid', 'config: %s', 'no DNS server: add dns.servers to the configuration'));
-		}
+	if (type(servers) != 'array') invalid('dns.servers is not an array');
+	let fake = length(filter(servers, is_fakedns));
+	if (params.mode == 'fake-ip' && (!fake || !length(filter(servers, is_regular_dns))))
+		die(code_message('fake_ip_dns', 'config: fake-ip requires FakeDNS and a regular DNS server'));
+	if (!length(servers)) {
+		profile_record(profile, 'dns-passthrough');
+		return;
 	}
-	let out = {tag: DNS_TAG, servers: list};
-	for (let k, v in dns) if (!(k in ['tag', 'servers'])) out[k] = v;
-	cfg.dns = out;
-	return direct;
+	if (fake == length(servers)) invalid('dns.servers contains only FakeDNS');
+	for (let i, s in servers) {
+		let family = loopback_family(s, params);
+		if (!family) continue;
+		let ip = filter(params.wan_dns, (a) => length(iptoarr(a)) == (family == 6 ? 16 : 4))[0] ?? params.wan_dns[0];
+		if (!ip) invalid('no WAN DNS server to replace localhost');
+		if (!s?.tag && !dns.tag) dns.tag = DNS_TAG;
+		push(tags, s?.tag || dns.tag);
+		push(addresses, ip);
+		servers[i] = type(s) == 'object' ? {...s, address: ip, port: 53} : ip;
+		warn_code(profile, 'dns_localhost', 'localhost DNS replaced with %s', ip);
+	}
+	if (length(tags)) profile_record(profile, 'uses-wan-dns');
+	return {tags: uniq(tags), ip: uniq(addresses)};
+}
+
+// Provider standard: the direct-DNS and proxy-DNS servers. A standard tag
+// decides its category; otherwise the first provider rule naming the
+// server's tag (server tag, else dns.tag) does, first server first. Only an
+// outbound that can be a proxy makes proxy-DNS.
+function dns_routes(cfg, servers, direct) {
+	let regular = filter(servers, is_regular_dns), rules = arr(cfg.routing?.rules), found = {};
+	for (let kind in ['direct', 'proxy'])
+		found[kind] = filter(regular, (s) => tag_is(s, 'xwrt-dns-to-' + kind))[0];
+	for (let s in regular) {
+		let tag = (type(s) == 'object' ? s.tag : null) || cfg.dns.tag;
+		// Like the core, a string inboundTag is a comma-separated list.
+		let rule = tag ? filter(rules, (r) => tag in (type(r?.inboundTag) == 'string' ? split(r.inboundTag, ',') : arr(r?.inboundTag)))[0] : null, kind = null;
+		if (rule?.outboundTag != null) {
+			let ob = filter(cfg.outbounds, (o) => o.tag == rule.outboundTag)[0];
+			if (ob && direct && ob.tag == direct.tag) kind = 'direct';
+			// A loopback re-enters routing: a valid My rules target (rule_targets), but no provable proxy.
+			else if (ob && !(protocol_of(ob) in ['freedom', 'blackhole', 'dns', 'ntp', 'loopback'])) kind = 'proxy';
+		} else if (rule && length(filter(arr(cfg.routing?.balancers), (b) => b?.tag == rule.balancerTag))) kind = 'proxy';
+		if (kind) found[kind] ??= s;
+	}
+	return found;
+}
+
+// A provider DNS server entry for our domains, placed before the provider's.
+function dns_copy(s, domains) {
+	return {...(type(s) == 'object' ? s : {address: s}), domains, skipFallback: true};
 }
 
 const FAKE_LIMIT = 10000;
@@ -501,6 +712,7 @@ const FAKE_LIMIT = 10000;
 const RULE_IPS_LIMIT = 10000;
 // Reserved targets: never a provider tag.
 const RULE_WORDS = ['direct', 'core'];
+const TPROXY_INS = ['xraywrt-tproxy4', 'xraywrt-tproxy6'];
 
 // Spec 11: one Xray domain per line, no prefix = domain:, # comments.
 function fake_entry(line) {
@@ -520,22 +732,23 @@ function fake_entry(line) {
 }
 
 // A provider tag that My rules can name: a proxy outbound or a balancer whose
-// tag is a single word that is not reserved.
-function rule_targets(cfg) {
+// tag is a single word that is not reserved. The direct exit is the word
+// `direct`, not a target of its own; a balancer of the same tag still is.
+function rule_targets(cfg, direct) {
 	let tags = [], reserved = [];
-	let take = (tag) => {
+	let take = (tag, exit) => {
 		if (type(tag) != 'string') return;
-		if (tag in RULE_WORDS) {
+		if (tag in RULE_WORDS || tag == exit) {
 			if (!(tag in reserved)) push(reserved, tag);
-		} else if (tag != '' && !match(tag, /[[:space:]#]/) && substr(tag, 0, length(RESERVED)) != RESERVED && !(tag in tags)) {
+		} else if (tag != '' && !match(tag, /[[:space:]#]/) && !is_reserved(tag) && !(tag in tags)) {
 			push(tags, tag);
 		}
 	};
 	for (let ob in cfg.outbounds)
-		if (type(ob) == 'object' && !(ob.protocol in ['freedom', 'blackhole', 'dns'])) take(ob.tag);
-	for (let b in (type(cfg.routing?.balancers) == 'array' ? cfg.routing.balancers : []))
+		if (type(ob) == 'object' && !(protocol_of(ob) in ['freedom', 'blackhole', 'dns', 'ntp'])) take(ob.tag, direct?.tag);
+	for (let b in arr(cfg.routing?.balancers))
 		if (type(b) == 'object') take(b.tag);
-	return {tags, reserved};
+	return {tags, reserved: filter(reserved, (tag) => !(tag in tags))};
 }
 
 // Return canonical decimal port syntax, distinct from an omitted qualifier.
@@ -588,8 +801,7 @@ function rule_what(word) {
 	return qualifiers ? {kind: 'site', value: site, ports: qualifiers.ports, proto: qualifiers.proto} : null;
 }
 
-// Lines of My rules: `<what> <target>`, `#` starts a comment. `error` is
-// bad_entry, no_target or unknown_target; the rest are usable as they stand.
+// Lines of My rules: `<what> [target]`, `#` starts a comment.
 function parse_rules(text, tags) {
 	let out = [], number = 0;
 	for (let raw in split(text ?? '', '\n')) {
@@ -597,9 +809,8 @@ function parse_rules(text, tags) {
 		let line = trim(replace(raw, /#.*/, ''));
 		if (!length(line)) continue;
 		let words = split(line, /[ \t]+/), what = rule_what(words[0]);
-		let e = {line: number, text: line, ...(what ?? {}), target: words[1]};
+		let e = {line: number, text: line, ...(what ?? {}), target: words[1] ?? 'core'};
 		if (!what || length(words) > 2) e.error = 'bad_entry';
-		else if (length(words) < 2) e.error = 'no_target';
 		else if (e.kind == 'site' && (e.ports || e.proto) && e.target == 'core') e.error = 'qualified_domain_core';
 		else if (!(e.target in RULE_WORDS) && !(e.target in tags)) e.error = 'unknown_target';
 		push(out, e);
@@ -612,6 +823,8 @@ function check_rules(text, tags) {
 	let errors = [], sites = 0;
 	for (let e in parse_rules(text, tags)) {
 		if (e.error) push(errors, {line: e.line, text: e.text, code: e.error, target: e.target});
+		// Only saving refuses http://: a saved line keeps its cached list.
+		else if (e.kind == 'url' && substr(e.value, 0, 7) == 'http://') push(errors, {line: e.line, text: e.text, code: 'https'});
 		else if (e.kind == 'site' && ++sites == FAKE_LIMIT + 1) push(errors, {line: e.line, text: e.text, code: 'limit'});
 	}
 	return errors;
@@ -650,89 +863,92 @@ function each_address(e, remote, readfile, visit) {
 
 // Sniffing can replace real packet destinations before named IP routing.
 function sniff_overrides(sniffing, row) {
- if (!(row.ports || row.proto) || sniffing?.enabled != true || sniffing.routeOnly == true) return false;
- let types = map(sniffing.destOverride ?? [], (name) => type(name) == 'string' ? lc(name) : '');
- return ((!row.proto || row.proto == 'tcp') && ('http' in types || 'tls' in types)) ||
-  ((!row.proto || row.proto == 'udp') && 'quic' in types);
+	if (!(row.ports || row.proto) || sniffing?.enabled != true || sniffing.routeOnly == true) return false;
+	let types = sniff_types(sniffing);
+	return ((!row.proto || row.proto == 'tcp') && ('http' in types || 'tls' in types)) ||
+		((!row.proto || row.proto == 'udp') && 'quic' in types);
 }
 
 // Expand and cap named-target runs identically for Xray and nft.
 function expand_address_run(run, remote, readfile, sniffing) {
- let rows = [], seen = {}, urls = {}, capped = !(run.target in RULE_WORDS);
- for (let e in run.items) {
-  if (e.kind == 'url') {
-   let key = selector_text(e);
-   if (urls[key]) continue;
-   urls[key] = true;
-  }
-  each_address(e, remote, readfile, (row) => {
-   if (capped && sniff_overrides(sniffing, row)) { run.rejected = true; return true; }
-   let key = selector_text(row);
-   if (seen[key]) return true;
-   seen[key] = true;
-   push(rows, row);
-   return !capped || length(rows) <= RULE_IPS_LIMIT;
-  });
-  if (capped && length(rows) > RULE_IPS_LIMIT) break;
- }
- return rows;
+	let rows = [], seen = {}, urls = {}, capped = !(run.target in RULE_WORDS);
+	for (let e in run.items) {
+		if (e.kind == 'url') {
+			let key = selector_text(e);
+			if (urls[key]) continue;
+			urls[key] = true;
+		}
+		each_address(e, remote, readfile, (row) => {
+			if (capped && sniff_overrides(sniffing, row)) { run.rejected = true; return true; }
+			let key = selector_text(row);
+			if (seen[key]) return true;
+			seen[key] = true;
+			push(rows, row);
+			return !capped || length(rows) <= RULE_IPS_LIMIT;
+		});
+		if (capped && length(rows) > RULE_IPS_LIMIT) break;
+	}
+	return rows;
 }
 
-// Expand before claiming: a rejected tuple cannot hide a later fallback.
+// Expand before claiming; return whether a surviving selector requires ordered policy.
 function prepare_address_run(run, remote, readfile, sniffing) {
- run.rows = expand_address_run(run, remote, readfile, sniffing);
- if (!(run.target in RULE_WORDS) && length(run.rows) > RULE_IPS_LIMIT) {
-  run.oversized = true;
-  run.rejected = true;
-  run.rows = [];
- }
+	run.rows = expand_address_run(run, remote, readfile, sniffing);
+	if (!(run.target in RULE_WORDS) && length(run.rows) > RULE_IPS_LIMIT) {
+		run.oversized = true;
+		run.rejected = true;
+		run.rows = [];
+	}
+	for (let row in run.rows) if (row.ports || row.proto) return true;
+	return false;
 }
 
 // Keep site deduplication and run boundaries identical for core and packet policy.
-function group_rule_runs(text, tags, on_error, on_limit) {
- let runs = [], seen = {}, site_core = {}, sites = 0, limited = false;
- for (let e in parse_rules(text, tags)) {
-  if (e.error) { if (on_error) on_error(e); continue; }
-  let key = selector_text(e);
-  if (e.kind == 'site' && (seen[key] || site_core[e.value])) continue;
-  if (e.kind == 'site') seen[key] = true;
-  if (e.kind == 'site' && e.target == 'core') site_core[e.value] = true;
-  let kind = e.kind == 'site' ? 'site' : 'ip';
-  if (kind == 'site' && sites >= FAKE_LIMIT) {
-   if (!limited && on_limit) on_limit();
-   limited = true;
-   continue;
-  }
-  if (kind == 'site') sites++;
-  let last = runs[-1];
-  if (last && last.kind == kind && last.target == e.target && (kind != 'site' || (last.ports == e.ports && last.proto == e.proto))) push(last.items, e);
-  else push(runs, {kind, target: e.target, ports: e.ports, proto: e.proto, items: [e]});
- }
- return runs;
+function group_rule_runs(entries, on_error, on_limit) {
+	let runs = [], seen = {}, site_core = {}, sites = 0, limited = false;
+	for (let e in entries) {
+		if (e.error) { if (on_error) on_error(e); continue; }
+		let key = selector_text(e);
+		if (e.kind == 'site' && (seen[key] || site_core[e.value])) continue;
+		if (e.kind == 'site') seen[key] = true;
+		if (e.kind == 'site' && e.target == 'core') site_core[e.value] = true;
+		let kind = e.kind == 'site' ? 'site' : 'ip';
+		if (kind == 'site' && sites >= FAKE_LIMIT) {
+			if (!limited && on_limit) on_limit();
+			limited = true;
+			continue;
+		}
+		if (kind == 'site') sites++;
+		let last = runs[-1];
+		if (last && last.kind == kind && last.target == e.target && (kind != 'site' || (last.ports == e.ports && last.proto == e.proto))) push(last.items, e);
+		else push(runs, {kind, target: e.target, ports: e.ports, proto: e.proto, items: [e]});
+	}
+	return runs;
 }
 
 // An ordered packet policy is needed only when the expanded input contains a
 // selector. Plain legacy lists retain their direct-before-intercept policy.
-function rule_packet_addresses(text, tags, remote, readfile, sniffing) {
- let runs = group_rule_runs(text, tags, null, null);
- let rows = [], seen = {}, ordered = false, skipped = false;
- for (let run in runs) {
-  if (run.kind != 'ip') continue;
-  prepare_address_run(run, remote, readfile, sniffing);
-  if (run.rejected) skipped = true;
-  for (let row in run.rows) if (row.ports || row.proto) ordered = true;
- }
- let packet_runs = filter(runs, (run) => run.kind == 'ip');
- if (!ordered) packet_runs = [...filter(packet_runs, (run) => run.target == 'direct'), ...filter(packet_runs, (run) => run.target != 'direct')];
- for (let run in packet_runs) for (let row in run.rows) {
-  let key = selector_text(row);
-  if (seen[key]) continue;
-  seen[key] = true;
-  push(rows, [run.target == 'direct' ? 'direct' : 'proxy', row.family, row.value, row.ports, row.proto]);
- }
+function rule_packet_addresses(text, tags, remote, readfile, sniffing, skip_direct) {
+	let entries = parse_rules(text, tags);
+	if (skip_direct) entries = filter(entries, (e) => e.target != 'direct');
+	let runs = group_rule_runs(entries, null, null);
+	let rows = [], seen = {}, ordered = false, skipped = false;
+	for (let run in runs) {
+		if (run.kind != 'ip') continue;
+		if (prepare_address_run(run, remote, readfile, sniffing)) ordered = true;
+		if (run.rejected) skipped = true;
+	}
+	let packet_runs = filter(runs, (run) => run.kind == 'ip');
+	if (!ordered) packet_runs = [...filter(packet_runs, (run) => run.target == 'direct'), ...filter(packet_runs, (run) => run.target != 'direct')];
+	for (let run in packet_runs) for (let row in run.rows) {
+		let key = selector_text(row);
+		if (seen[key]) continue;
+		seen[key] = true;
+		push(rows, [run.target == 'direct' ? 'direct' : 'proxy', row.family, row.value, row.ports, row.proto]);
+	}
 
- if (skipped && !length(rows)) return [['# skipped oversized run']];
- return ordered || skipped ? rows : [];
+	if (skipped && !length(rows)) return [['# skipped oversized run']];
+	return ordered || skipped ? rows : [];
 }
 
 // Xray has no rule that resumes provider routing. Subtract preceding core
@@ -849,7 +1065,7 @@ function address_route_rules(rows, shadows, ref, tag, nonpacket) {
 				if (e.ports) rule.port = e.ports;
 				if (e.proto) rule.network = e.proto;
 				// Packet selectors must not be applied to Xray's own DNS queries.
-				if (e.ports || e.proto) rule.inboundTag = ['xraywrt-tproxy4', 'xraywrt-tproxy6'];
+				if (e.ports || e.proto) rule.inboundTag = TPROXY_INS;
 				push(rules, rule);
 				group = groups[key] = {rule, seen: {}};
 			}
@@ -868,41 +1084,58 @@ function address_route_rules(rows, shadows, ref, tag, nonpacket) {
 // with the same target and kind make one run, so a run is one DNS server
 // entry and one routing rule and first-match order is that of the lines.
 // Returns the DNS entries and routing rules for the generator.
-function own_rules(cfg, params, api, profile, original_dns_tag, sniffing, direct_tag) {
-	let found = rule_targets(cfg), balancers = map(type(cfg.routing?.balancers) == 'array' ? cfg.routing.balancers : [], (b) => b?.tag);
+function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
+	let found = rule_targets(cfg, direct), balancers = map(arr(cfg.routing?.balancers), (b) => b?.tag);
 	for (let tag in found.tags) profile_record(profile, 'rules-target', tag);
 	for (let tag in found.reserved) profile_record(profile, 'rules-reserved', tag);
 	let text = params.rules_file ? api.readfile(params.rules_file) : null;
 	let missing = [];
-	let runs = group_rule_runs(text, found.tags, (e) => {
+	let entries = parse_rules(text, found.tags);
+	if (params.direct_only) entries = filter(entries, (e) => e.target == 'direct');
+	// Skip before deduplication so a later usable rule can still match.
+	let skip_direct = !direct && length(filter(entries, (e) => !e.error && e.target == 'direct'));
+	if (skip_direct) {
+		profile_record(profile, 'skip-direct', 1);
+		entries = filter(entries, (e) => e.error || e.target != 'direct');
+	}
+	let runs = group_rule_runs(entries, (e) => {
 		if (e.error == 'unknown_target') {
 			if (!(e.target in missing)) push(missing, e.target);
 		} else warn_code(profile, 'rule_ignored', 'My rules: line %s "%s" ignored', e.line, e.text);
 	}, () => warn_code(profile, 'rules_limit', 'My rules has more than %s sites, the rest is ignored', FAKE_LIMIT));
-	if (length(missing)) warn_code(profile, 'rules_target_missing', 'My rules: the targets %s are not in the configuration, their lines are skipped', join(', ', missing));
-	// UX 4.2: fake-IP sniffing alone cannot recognize arbitrary direct sites in
-	// proxy-first. Direct-first answers these names with real addresses, so they
-	// never reach the core and need no recognition.
-	let sniff = filter(profile, (l) => substr(l, 0, 6) == 'sniff ')[0];
-	let recognizes = length(filter(split(substr(sniff ?? '', 6), ','), (s) => s in ['http', 'tls', 'quic'])) > 0;
+	if (length(missing)) warn_code(profile, 'rules_target_missing', 'My rules: the targets %s cannot be used, their lines are skipped; use a server or group from the subscription, or direct', join(', ', missing));
+	let bootstrap = router_dns(cfg, params, profile);
+	let servers = cfg.dns?.servers ?? [];
+	if (!direct && (skip_direct || params.mode == 'fake-ip' || length(filter(servers, is_fakedns))))
+		warn_code(profile, 'direct_missing', 'The subscription has no direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists.');
+	// Provider standard: in core, own FakeDNS copies need the provider's
+	// FakeDNS server and FakeDNS sniffing to map fake addresses back.
+	let fake_ip = params.mode == 'fake-ip', fake_src = filter(servers, is_fakedns)[0];
+	let core_fake = !fake_ip && fake_src != null && length(filter(split(sniff, ','), (s) => s in ['fakedns', 'fakedns+others'])) > 0;
+	// UX 4.2: sniffing must recognize direct sites in core. Fake-IP answers
+	// these names with real addresses, so they never reach the core.
+	let recognizes = core_fake || length(filter(split(sniff, ','), (s) => s in ['http', 'tls', 'quic'])) > 0;
 	let direct_sites = filter(runs, (r) => r.kind == 'site' && r.target == 'direct' && !r.ports && !r.proto);
-	if (params.mode != 'direct-first' && length(direct_sites) && !recognizes) {
+	if (!fake_ip && length(direct_sites) && !recognizes) {
 		warn_code(profile, 'direct_no_sniffing', 'direct domains ignored: the provider config has no sniffing');
 		runs = filter(runs, (r) => !(r.kind == 'site' && r.target == 'direct' && !r.ports && !r.proto));
 	}
-	// Direct sites in direct-first get a real address from a general server:
-	// one limited to its own domains may not answer these.
-	let plain = filter(cfg.dns.servers, (s) => !is_fakedns(s));
-	let server = filter(plain, (s) => type(s) != 'object' || !length(s.domains))[0] ?? plain[0];
+	let routes = dns_routes(cfg, servers, direct);
+	// Direct sites in fake-ip need a real address: without a direct-DNS server
+	// use a general one, since one limited to its own domains may not answer.
+	if (fake_ip && !routes.direct) {
+		let plain = filter(servers, is_regular_dns);
+		routes.direct = filter(plain, (s) => type(s) != 'object' || !length(s.domains))[0] ?? plain[0];
+	}
 	let shadows = {}, ordered = false, claimed = {};
+	// Claim each run immediately so repeated lists do not retain duplicate rows.
 	for (let run in runs) {
 		if (run.kind != 'ip') continue;
-		prepare_address_run(run, params.rules_remote, api.readfile, sniffing);
+		if (prepare_address_run(run, params.rules_remote, api.readfile, sniffing)) ordered = true;
 		if (run.rejected && !run.oversized) {
 			profile_record(profile, 'rules-sniff-skipped-target', run.target);
 			warn_code(profile, 'rules_sniff_override', 'My rules: qualified named address selectors incompatible with sniffing are skipped');
 		}
-		for (let row in run.rows) if (row.ports || row.proto) ordered = true;
 		run.rows = filter(run.rows, (row) => {
 			let key = selector_text(row);
 			if (claimed[key]) return false;
@@ -911,94 +1144,85 @@ function own_rules(cfg, params, api, profile, original_dns_tag, sniffing, direct
 		});
 	}
 	let dns = [], rules = [], direct_count = 0, fake_count = 0;
+	let nonpacket;
 	for (let i, run in runs) {
-		let values = map(run.items, (e) => e.value), ref;
-		if (run.target == 'direct') ref = {outboundTag: direct_tag};
+		let values = map(run.items, (e) => e.value), tag = sprintf('xraywrt-rule-%d', i + 1), ref;
+		if (run.target == 'direct') ref = {outboundTag: direct.tag};
 		else if (run.target in balancers) ref = {balancerTag: run.target};
 		else ref = {outboundTag: run.target};
 		if (run.kind == 'site') {
 			if (run.ports || run.proto) {
-				let rule = {domain: values, inboundTag: ['xraywrt-tproxy4', 'xraywrt-tproxy6'], ...ref, ruleTag: sprintf('xraywrt-rule-%d', i + 1)};
+				let rule = {domain: values, inboundTag: TPROXY_INS, ...ref, ruleTag: tag};
 				if (run.ports) rule.port = run.ports;
 				if (run.proto) rule.network = run.proto;
 				push(rules, rule);
 				continue;
 			}
-			if (run.target == 'direct') {
-				direct_count += length(values);
-				if (params.mode == 'direct-first') {
-					let resolver = type(server) == 'object' ? server : {address: server};
-					// A matching provider FakeDNS entry is not excluded by skipFallback.
-					let entry = {...resolver, domains: values, skipFallback: true, finalQuery: true};
-					if (type(original_dns_tag) == 'string' && entry.tag == original_dns_tag) entry.tag = DNS_TAG;
-					push(dns, entry);
-				}
-			} else {
+			if (run.target == 'direct') direct_count += length(values);
+			let fake = run.target == 'core' ? fake_ip : run.target == 'direct' ? core_fake : fake_ip || core_fake;
+			let resolver = run.target == 'core' ? null : run.target == 'direct' ? routes.direct : routes.proxy;
+			if (fake) {
 				fake_count += length(values);
-				push(dns, {address: 'fakedns', domains: values, skipFallback: true, queryStrategy: 'UseIPv4'});
+				// Internal lookups skip FakeDNS and must reach the next entry.
+				let entry = dns_copy(fake_src, values);
+				delete entry.finalQuery;
+				push(dns, entry);
 			}
-			if (run.target != 'core') {
-				let tag = sprintf('xraywrt-rule-%d', i + 1);
-				if (run.target == 'direct' && direct_tag != 'xraywrt-direct') {
-					push(rules, {domain: values, inboundTag: ['xraywrt-tproxy4', 'xraywrt-tproxy6'], ...ref, ruleTag: tag});
-					push(rules, {domain: values, outboundTag: 'xraywrt-direct', ruleTag: tag + '-service'});
-				} else push(rules, {domain: values, ...ref, ruleTag: tag});
-			}
+			// finalQuery: a matched name never falls through to another server.
+			if (resolver != null) push(dns, {...dns_copy(resolver, values), finalQuery: true});
+			if (run.target != 'core') push(rules, {domain: values, ...ref, ruleTag: tag});
 		} else if (run.target in RULE_WORDS) {
 			if (ordered) for (let row in run.rows) add_address_shadow(shadows, row);
 		} else if (run.oversized) {
 			// A list that grew must not stop the start: skip the rule, tell Home.
 			warn_code(profile, 'rules_too_large', 'My rules: the rule "%s" has more than %s addresses and is skipped', run.target, RULE_IPS_LIMIT);
 		} else {
-			push(rules, ...address_route_rules(run.rows, shadows, ref, sprintf('xraywrt-rule-%d', i + 1), uniq([DNS_TAG, ...map(cfg.inbounds ?? [], (ib) => ib.tag ?? ''), ...map(cfg.dns.servers ?? [], (server) => type(server) == 'object' ? server.tag ?? '' : '')])));
+			if (!nonpacket) nonpacket = uniq([cfg.dns?.tag ?? '', ...map(cfg.inbounds, (ib) => ib?.tag ?? ''), ...map(servers, (s) => type(s) == 'object' ? s.tag ?? '' : '')]);
+			push(rules, ...address_route_rules(run.rows, shadows, ref, tag, nonpacket));
 		}
 	}
 	profile_record(profile, 'direct-domains', direct_count);
-	return {dns, rules, fake_count};
+	return {dns, rules, fake_count, bootstrap};
 }
 
-// Spec 7.2: the router's own fakedns server goes first, IPv4-only pool;
-// returns whether fake-IP is in use. `own` are the DNS server entries of
-// My rules in line order; they sit before the provider's servers.
 function router_fakedns(cfg, params, own, profile) {
-	let servers = cfg.dns.servers, provided = 0;
+	let servers = cfg.dns?.servers ?? [], provided = 0;
 	for (let s in servers)
-		if (is_fakedns(s) && type(s) == 'object' && type(s.domains) == 'array')
-			provided += length(s.domains);
+		if (is_fakedns(s)) provided += length(arr(s?.domains));
 	profile_record(profile, 'provider-fake-domains', provided);
-	let count = own.fake_count, out = [];
-	for (let s in servers) {
-		if (is_fakedns(s)) {
-			if (type(s) != 'object') s = {address: 'fakedns'};
-			s.queryStrategy ??= 'UseIPv4';
-			count += type(s.domains) == 'array' ? length(s.domains) : 0;
-		}
-		push(out, s);
-	}
-	cfg.dns.servers = [...own.dns, ...out];
-	profile_record(profile, 'fake-domains', count);
-	let fake = length(filter(cfg.dns.servers, is_fakedns)) > 0;
+	profile_record(profile, 'fake-domains', own.fake_count + provided);
+	if (length(own.dns)) cfg.dns.servers = [...own.dns, ...servers];
+	let fake = length(filter(servers, is_fakedns)) > 0;
 	profile_record(profile, 'fake-enabled', fake ? 1 : 0);
-	if (fake) cfg.fakedns = [{ipPool: params.fakeip_range, poolSize: 65535}];
-	return fake;
-}
-
-// The core selects DNS servers and applies FakeDNS policy.
-function dns_outbound(cfg, params) {
-	let ob = filter(cfg.outbounds, (o) => o.tag == 'xraywrt-dns')[0], rules = [];
-	if (bool_of(params.dns_forward_other_types ?? 1) == '1') {
-		if (bool_of(params.block_https_svcb) == '1')
-			push(rules, {qType: '65,64', action: 'return'});
-		push(rules, {action: 'resolve'});
-	} else {
-		push(rules, {qType: '1,28', action: 'hijack'});
+	if (!fake) return null;
+	// Leave automatic pool sizing to Ferrum. nft and the stale-IP guard
+	// need the complete CIDRs, not just the number of allocated addresses.
+	let pools = cfg.fakeDns;
+	if (pools == null) {
+		let strategy = match(lc(cfg.dns.queryStrategy ?? 'UseIP'), /^use(ipv?|_ipv?|_ip_v|-ipv?|-ip-v)([46])$/);
+		pools = [];
+		if (strategy?.[2] != '6') push(pools, {ipPool: params.fakeip_range});
+		if (strategy?.[2] != '4') push(pools, {ipPool: params.fakeip_range6});
 	}
-	ob.settings = {rules};
+	if (type(pools) != 'array') pools = [pools];
+	if (!length(pools)) invalid('invalid FakeDNS pool');
+	let ranges = {ip: [], ip6: []};
+	for (let pool in pools) {
+		let value = pool?.ipPool;
+		if (type(value) != 'string' || has_control(value) || !match(value, /^[0-9a-fA-F:.]+\/[0-9]+$/)) invalid('invalid FakeDNS pool');
+		let row = address_selector(value, false);
+		if (!row) invalid('invalid FakeDNS pool');
+		push(ranges[row.family], row.value);
+	}
+	for (let family, values in ranges) {
+		if (length(values)) profile_record(profile, 'fake-' + family, join(' ', uniq(values)));
+	}
+	return uniq([...ranges.ip, ...ranges.ip6]);
 }
 
 function geo_file(f) {
-	if (type(f) != 'string' || !match(f, /^[A-Za-z0-9._-]+\.dat$/))
-		die(code_message('config_invalid', 'config: %s', sprintf('geodata file "%s" is invalid', f ?? '')));
+	if (type(f) != 'string' || !match(f, /^[A-Za-z0-9_][A-Za-z0-9._-]*\.dat$/))
+		invalid(sprintf('geodata file "%s" is invalid', f ?? ''));
 	return f;
 }
 
@@ -1014,63 +1238,29 @@ function geo_walk(v, refs) {
 	}
 }
 
-// Numeric five-field cron, matching the Core editor's validation.
-function geodata_cron_valid(value) {
-	if (type(value) != 'string') return false;
-	let fields = split(trim(value), /[[:space:]]+/);
-	if (length(fields) != 5) return false;
-	let low = [0, 0, 1, 1, 0], high = [59, 23, 31, 12, 6];
-	for (let i = 0; i < 5; i++) {
-		for (let part in split(fields[i], ',')) {
-			let m = match(part, /^(\*|[0-9]+(-[0-9]+)?)(\/([0-9]+))?$/);
-			if (!m || (m[4] != null && (+m[4] < 1 || +m[4] > high[i] - low[i] + 1))) return false;
-			if (m[1] == '*') continue;
-			let range = split(m[1], '-'), a = +range[0], b = +(range[1] ?? range[0]);
-			if (a < low[i] || b > high[i] || a > b) return false;
-		}
+// Keys of inbounds and outbounds whose values ferrum resolves as geodata rules: sniffing
+// exclusions, freedom firewall, dns outbound rules, finalmask filters, REALITY fallback.
+const GEO_KEYS = ['ip', 'domain', 'domainsExcluded', 'ipsExcluded', 'blockedSourceIPs', 'allowedSourceIPs', 'forceFallbackIps'];
+function geo_fields(v, refs) {
+	if (type(v) == 'array') {
+		for (let x in v) geo_fields(x, refs);
+	} else if (type(v) == 'object') {
+		for (let k, x in v)
+			if (k in GEO_KEYS) geo_walk(x, refs);
+			else geo_fields(x, refs);
 	}
-	return true;
 }
 
-// Values a cron field of the given range matches: `*`, `a`, `a-b`, lists and /step.
-function cron_values(field, low, high) {
-	let count = 0;
-	for (let part in split(field, ',')) {
-		let m = match(part, /^(\*|[0-9]+(-[0-9]+)?)(\/([0-9]+))?$/), lo = low, hi = high;
-		if (m[1] != '*') {
-			let range = split(m[1], '-');
-			lo = +range[0];
-			hi = range[1] != null ? +range[1] : (m[4] != null ? high : lo);
-		}
-		count += int((hi - lo) / +(m[4] ?? 1)) + 1;
-	}
-	return count;
-}
-
-// The provider's schedule must be valid and run at most once a day; else the router's applies.
-function geodata_provider_cron(cfg, params, profile) {
-	let cron = cfg.geodata?.cron;
-	if (cron == null) return;
-	if (geodata_cron_valid(cron)) {
-		let fields = split(trim(cron), /[[:space:]]+/);
-		if (cron_values(fields[0], 0, 59) * cron_values(fields[1], 0, 23) <= 1) return;
-	}
-	let own = geodata_cron_valid(params.geodata_cron) ? params.geodata_cron : '0 5 * * *';
-	warn_code(profile, 'geodata_provider_cron', 'geodata cron "%s" from the subscription is invalid or more frequent than daily, using %s', cron, own);
-	cfg.geodata.cron = own;
-}
 
 function geodata_user_assets(cfg, params, profile) {
 	let entries = params.geodata_asset ?? [], own_names = [];
 	for (let entry in entries) {
-		let m = type(entry) == 'string' ? match(entry, /^([A-Za-z0-9._-]+\.dat)=(https:\/\/[^[:space:][:cntrl:]]+)$/) : null;
+		let m = type(entry) == 'string' ? match(entry, /^([A-Za-z0-9_][A-Za-z0-9._-]*\.dat)=(https:\/\/[^[:space:][:cntrl:]]+)$/) : null;
 		if (!m || !match(m[2], /^https:\/\/[^\/[:space:]?#]+/)) {
 			warn_code(profile, 'geodata_entry', 'geodata asset: invalid entry, expected NAME.dat=https://URL');
 			continue;
 		}
 		let g = cfg.geodata;
-		// Provider validation remains in geodata_refs; never repair invalid input.
-		if (g != null && (type(g) != 'object' || (g.assets != null && type(g.assets) != 'array'))) continue;
 		if (length(filter(g?.assets ?? [], (a) => a?.file == m[1]))) {
 			let own = m[1] in own_names;
 			if (own) warn_code(profile, 'geodata_duplicate', 'geodata %s: duplicate file name, entry skipped', m[1]);
@@ -1082,88 +1272,107 @@ function geodata_user_assets(cfg, params, profile) {
 		push(g.assets, {file: m[1], url: m[2]});
 		push(own_names, m[1]);
 	}
-	if (length(own_names) && !cfg.geodata.cron) {
-		let cron = params.geodata_cron ?? '0 5 * * *';
-		if (!geodata_cron_valid(cron)) {
-			warn_code(profile, 'geodata_cron', 'geodata cron: invalid schedule, using 0 5 * * *');
-			cron = '0 5 * * *';
-		}
-		cfg.geodata.cron = cron;
-	}
+	if (!cfg.geodata) return;
+	if (type(cfg.geodata.cron) == 'string') profile_record(profile, 'geodata-cron', cfg.geodata.cron);
+	let interval = params.geodata_interval;
+	if (interval == 'never') delete cfg.geodata.cron;
+	else if (interval in ['daily', '3days', 'weekly'])
+		cfg.geodata.cron = (params.cron_minute ?? 17) + ' 4 ' + (interval == '3days' ? '*/3 * *' : interval == 'weekly' ? '* * 1' : '* * *');
 }
 
 // Spec 10: the provider's geodata section stays; the profile lists its
-// assets and every file that routing or dns refers to.
+// assets and every file that the config refers to.
 function geodata_files(cfg) {
 	let refs = [];
 	geo_walk(cfg.routing, refs);
 	geo_walk(cfg.dns, refs);
+	// The core compiles each dns.hosts key as a domain rule.
+	if (type(cfg.dns?.hosts) == 'object') geo_walk(keys(cfg.dns.hosts), refs);
+	// Not geo_walk: a password or path there may look like ext:a:b.
+	geo_fields(cfg.inbounds, refs);
+	geo_fields(cfg.outbounds, refs);
 	return sort(refs);
+}
+
+function check_geodata(cfg) {
+	let g = cfg.geodata;
+	if (g == null) return;
+	if (type(g) != 'object') invalid('geodata is not an object');
+	if (g.assets != null && type(g.assets) != 'array') invalid('geodata.assets is not an array');
 }
 
 function geodata_refs(cfg, profile) {
 	let g = cfg.geodata;
 	if (g != null) {
-		if (type(g) != 'object') die(code_message('config_invalid', 'config: %s', 'geodata is not an object'));
-		if (g.assets != null && type(g.assets) != 'array') die(code_message('config_invalid', 'config: %s', 'geodata.assets is not an array'));
 		for (let a in g.assets ?? []) {
 			let f = geo_file(a?.file);
 			profile_field(a?.url, false);
 			if (type(a.url) != 'string' || !match(a.url, /^https:\/\/[^ \t\n]+$/))
-				die(code_message('config_invalid', 'config: %s', sprintf('geodata url "%s" is not https', a.url ?? '')));
+				invalid(sprintf('geodata url "%s" is not https', a.url ?? ''));
 			profile_record(profile, 'geodata', f, a.url);
 		}
 	}
 	for (let f in geodata_files(cfg)) profile_record(profile, 'geodata-ref', f);
 }
 
+function provider_locks(cfg, set, params, profile) {
+	if (!params.from_subscription) return;
+	for (let key in arr(cfg.xraywrt?.locked)) {
+		// Locks name the setting: snake_case, `-` reads as `_`.
+		if (type(key) == 'string') key = replace(key, /-/g, '_');
+		if (key in ['mode', 'dns_hijack', 'disable_quic', 'block_client_ipv6', 'discord_voice', 'lists_interval']) {
+			if (set[key] == null) continue;
+			if (key == 'mode') params.mode_override = false;
+		} else if (key == 'core_log_level') {
+			if (!core_log_level(cfg)) continue;
+			params.log_level_override = false;
+		} else if (key == 'geodata') {
+			params.geodata_asset = [];
+			params.geodata_interval = 'provider';
+		} else if (key == 'rules') params.direct_only = true;
+		else if (key != 'subscription_interval') {
+			warn_code(profile, 'setting_ignored', "ignored invalid or unknown setting '%s'", 'locked.' + key);
+			continue;
+		}
+		// The subscription interval header is checked by settings.sh.
+		profile_record(profile, 'locked', key);
+	}
+}
+
 function generate(text, params, api) {
 	let profile = [];
 	profile_record(profile, 'profile-schema', 1);
-	let cfg = select_profile(load_source(text, api.parse), params.profile ?? '', profile);
+	let src = load_source(text, api.parse);
+	let cfg = select_profile(src, params.profile ?? '', profile);
 	check_identifiers(cfg);
-	provider_keys(cfg.xraywrt, profile);
+	let set = provider_keys(cfg.xraywrt, profile, params.from_subscription);
+	provider_locks(cfg, set, params, profile);
+	check_reserved(cfg);
 	// Effective mode: the provider's unless UCI provider_override lists it.
-	let pm = filter(profile, (l) => substr(l, 0, 9) == 'set mode ');
-	let mode_at = length(profile);
-	let mode_source = params.mode_override ? 'user' : length(pm) ? 'provider' : 'auto';
-	if (mode_source == 'provider') params.mode = substr(pm[0], 9);
-	let pf = filter(profile, (l) => substr(l, 0, 28) == 'set dns_forward_other_types ');
-	if (length(pf) && !params.dns_forward_override) params.dns_forward_other_types = substr(pf[0], 28);
-	let pb = filter(profile, (l) => substr(l, 0, 21) == 'set block_https_svcb ');
-	if (length(pb) && !params.block_https_svcb_override) params.block_https_svcb = substr(pb[0], 21);
+	let mode_source = params.mode_override ? 'user' : set.mode != null ? 'provider' : 'auto';
+	if (mode_source != 'user') params.mode = set.mode ?? 'core';
+	profile_record(profile, 'mode', params.mode);
+	profile_record(profile, 'mode-source', mode_source);
 	let sniffing = provider_sniffing(cfg);
-	let sniff = sniffing?.enabled == true ? join(',', map(sniffing.destOverride ?? [], (name) => type(name) == 'string' ? lc(name) : '')) : '';
+	let sniff = sniffing?.enabled == true ? join(',', sniff_types(sniffing)) : '';
 	profile_record(profile, 'sniff', (sniff || '0'));
-	if (!sniff && length(filter(type(cfg.routing?.rules) == 'array' ? cfg.routing.rules : [], (r) => r?.domain != null)))
+	if (!sniff && length(filter(arr(cfg.routing?.rules), (r) => r?.domain != null)))
 		warn_code(profile, 'provider_no_sniffing', 'the provider config has no sniffing: domain rules see only IP addresses');
 	if (type(cfg.observatory) == 'object' || type(cfg.burstObservatory) == 'object')
-		for (let b in (type(cfg.routing?.balancers) == 'array' ? cfg.routing.balancers : []))
+		for (let b in arr(cfg.routing?.balancers))
 			if (b?.strategy?.type in ['leastPing', 'leastLoad'] && type(b.tag) == 'string' && b.tag != '')
 				profile_record(profile, 'observe-balancer', b.tag);
-	check_reserved(cfg);
 	cfg = apply_ownership(cfg, params, profile);
 	let hosts = server_hosts(cfg);
 	for (let h in hosts) profile_record(profile, 'server-host', h);
-	let tags = apply_outbounds(cfg, params, profile);
-	let original_dns_tag = cfg.dns?.tag;
-	let direct_ips = router_dns(cfg, params, profile);
-	if (mode_source == 'auto') params.mode = 'proxy-first';
-	// Keep the mode near provider settings in the line-oriented profile.
-	let mode_records = [];
-	profile_record(mode_records, 'mode', params.mode);
-	profile_record(mode_records, 'mode-source', mode_source);
-	profile = [...slice(profile, 0, mode_at), ...mode_records, ...slice(profile, mode_at)];
-	if ('uses-wan-dns' in profile && params.mode == 'proxy-first')
-		warn_code(profile, 'dns_wan', 'no proxy DNS configured, using WAN DNS directly');
-	let own = own_rules(cfg, params, api, profile, original_dns_tag, sniffing, tags.direct_tag);
-	let fake = router_fakedns(cfg, params, own, profile);
-	check_inbound_ports(cfg, params);
-	push(cfg.inbounds, ...router_inbounds(params, fake, sniffing));
+	let direct = apply_outbounds(cfg, params, profile);
+	let own = own_rules(cfg, params, api, profile, sniffing, sniff, direct);
+	let fake = router_fakedns(cfg, params, own, profile), dns_enabled = length(cfg.dns?.servers) > 0;
+	check_inbound_ports(cfg, params, fake, dns_enabled);
+	push(cfg.inbounds, ...router_inbounds(params, fake, sniffing, dns_enabled));
 	cfg.api = router_api(params);
-	router_rules(cfg, params, fake, direct_ips, own.rules, tags.block_tag, tags.direct_tag);
-	dns_outbound(cfg, params);
-	if (type(cfg.geodata) == 'object') geodata_provider_cron(cfg, params, profile);
+	router_rules(cfg, params, fake, own, direct);
+	check_geodata(cfg);
 	geodata_user_assets(cfg, params, profile);
 	geodata_refs(cfg, profile);
 	let warnings = {};
@@ -1176,10 +1385,20 @@ function generate(text, params, api) {
 	return {config: cfg, profile};
 }
 
+// Before the first successful runtime build there may be no cached profile.
+// Only asked while a subscription is active: hide-config of a hand-entered config is ignored.
+function config_hidden(text, want, api) {
+	let src = load_source(text, api.parse);
+	// Raw reads and edits cover the entire source, not just the running profile.
+	for (let cfg in (want == null ? src.list : [select_profile(src, want, [])]))
+		if (bool_of(cfg?.xraywrt?.['hide-config']) == '1') return true;
+	return false;
+}
+
 // Spec 5.3: `remarks` of the profiles of an array source (object: none).
 function profiles(text, api) {
 	let src = load_source(text, api.parse);
-	if (!src.array || pinned_profile(src)) return [];
+	if (!src.array || profile_named(src, pinned_name(src))) return [];
 	return map(filter(src.list, (c) => type(c) == 'object' && type(c.remarks) == 'string' && c.remarks != ''), (c) => c.remarks);
 }
 
@@ -1200,7 +1419,7 @@ function diff_sections(old, next) {
 	for (let cfg in [old, next]) {
 		let tags = [];
 		for (let ob in cfg.outbounds ?? []) {
-			if (type(ob.tag) != 'string' || ob.tag == '' || index(ob.tag, '\x00') >= 0 || match(ob.tag, /[[:cntrl:]]/) || ob.tag in tags) return 'restart';
+			if (type(ob.tag) != 'string' || ob.tag == '' || has_control(ob.tag) || ob.tag in tags) return 'restart';
 			push(tags, ob.tag);
 		}
 	}
@@ -1222,4 +1441,4 @@ function outbound_delta(old, next) {
 	};
 }
 
-return { generate, profiles, diff_sections, outbound_delta, code_message, geodata_files, rule_targets, check_rules, rule_addresses, rule_urls, rule_routed_urls, rule_packet_addresses };
+return { generate, config_hidden, profiles, refusal, diff_sections, outbound_delta, code_message, geodata_files, check_rules, rule_addresses, rule_urls, rule_routed_urls, rule_packet_addresses };

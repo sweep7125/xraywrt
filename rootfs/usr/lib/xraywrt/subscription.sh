@@ -35,7 +35,7 @@ subscription_decode_metadata_value() {
 subscription_metadata_from_headers() {
 	local file="${FETCH_HDR:-/dev/null}"
 	local title="" announce="" support="" web="" interval=""
-	local upload="" download="" total="" expire=""
+	local upload="" download="" total="" expire="" refill=""
 
 	[ -f "$file" ] || file=/dev/null
 	{
@@ -48,10 +48,11 @@ subscription_metadata_from_headers() {
 		IFS= read -r download || true
 		IFS= read -r total || true
 		IFS= read -r expire || true
+		IFS= read -r refill || true
 	} <<EOF
 $(awk '
 /^HTTP\// {
-	title = ""; announce = ""; support = ""; web = ""; interval = ""; userinfo = ""
+	title = ""; announce = ""; support = ""; web = ""; interval = ""; userinfo = ""; refill = ""
 }
 {
 	line = $0
@@ -70,6 +71,7 @@ $(awk '
 		else if (name == "profile-web-page-url") web = val
 		else if (name == "profile-update-interval") interval = val
 		else if (name == "subscription-userinfo") userinfo = val
+		else if (name == "subscription-refill-date") refill = val ~ /^[0-9]+$/ ? val : ""
 	}
 }
 END {
@@ -100,6 +102,7 @@ END {
 	print download
 	print total
 	print expire
+	print refill
 }' "$file" 2>/dev/null)
 EOF
 
@@ -115,7 +118,38 @@ EOF
 		--arg upload "$upload" \
 		--arg download "$download" \
 		--arg total "$total" \
-		--arg expire "$expire"
+		--arg expire "$expire" \
+		--arg refill "$refill"
+}
+
+# A response with no real server is the provider's refusal: stub profiles or
+# an empty body, often with a Remnawave device header. Nothing is installed;
+# the error names the stub remarks or a neutral reason. A body the generator
+# cannot read passes: its install reports why.
+subscription_refusal() {
+	local candidate="$1" meta="$2" hwid="" announce="" reason=""
+
+	hwid="$(awk '/^HTTP\// { h = "" } { sub(/\r$/, ""); $0 = tolower($0) }
+		/^x-hwid-max-devices-reached:[[:space:]]*true$/ { h = "limit" }
+		/^x-hwid-not-supported:[[:space:]]*true$/ && h == "" { h = "hwid" }
+		END { print h }' "${FETCH_HDR:-/dev/null}" 2>/dev/null)"
+	# Remnawave may send announce with every response; it explains only a device limit.
+	[ "$hwid" != limit ] || announce="$(printf '%s\n' "$meta" | xraywrt-json get announce empty 2>/dev/null)"
+	reason="$(xraywrt-json refusal "$candidate" "$announce" 2>/dev/null)" || return 0
+	[ -n "$reason" ] || return 0
+	reason="${reason#-}"
+	if [ -n "$reason" ]; then
+		err_code subscription_refused "%s" "$reason"
+	elif [ "$hwid" = limit ]; then
+		err_code subscription_device_limit "The device limit has been reached."
+	elif [ "$hwid" = hwid ]; then
+		err_code subscription_hwid "The provider did not accept the device ID."
+	elif [ -s "$candidate" ]; then
+		err_code subscription_no_servers "The provider returned no servers."
+	else
+		err_code subscription_empty "The provider returned an empty response."
+	fi
+	return 1
 }
 
 subscription_stamp_file() {
@@ -144,34 +178,8 @@ subscription_save_usage() {
 	local usage=""
 
 	usage="$(sed -n 's/.*\("upload":[^,]*,"download":[^,]*\),.*/{\1}/p' "$1")"
-	[ -z "$usage" ] || printf '%s\n' "$usage" >"$(subscription_usage_file)" 2>/dev/null
+	[ -z "$usage" ] || atomic_write "$(subscription_usage_file)" "$usage" 2>/dev/null
 	return 0
-}
-
-# Display name: the provider's title, else the host of the link.
-subscription_name() {
-	local title=""
-
-	title="$(xraywrt-json get profile_title empty "$1" 2>/dev/null)"
-	[ -n "$title" ] || title="$(url_host "$2")"
-	printf '%s' "$title"
-}
-
-# JSON array of the saved subscriptions: id, name, updated and their metadata.
-subscription_items() {
-	local id="" active="" file="" meta="" items="" sep=""
-
-	active="$(uci_get subscription)"
-	for id in $(subscription_ids); do
-		if [ "$id" = "$active" ]; then file="$SUBSCRIPTION_META_FILE"; else file="$XRAY_SUBS_DIR/$id/subscription.json"; fi
-		meta=""
-		[ ! -r "$file" ] || meta="$(xraywrt-json object "$file" 2>/dev/null)"
-		[ -n "$meta" ] || meta="{}"
-		items="$items$sep$(xraywrt-json build object --arg id "$id" --arg name "$(subscription_name "$file" "$(subscription_option "$id" url)")" \
-			--arg updated "$(subscription_option "$id" updated)" --argjson meta "$meta")"
-		sep=,
-	done
-	printf '[%s]\n' "$items"
 }
 
 # The link is the credential: the read role gets the host only (https://host/…).
@@ -186,7 +194,7 @@ subscription_url_masked() {
 
 # subscription-json [--mask]
 subscription_json() {
-	local meta="{}" usage="{}" stamp="" backup=false active="" url=""
+	local stamp="" backup=false active="" url="" ids="" id=""
 
 	case "${1:-}" in '' | --mask) ;; *) return 1 ;; esac
 
@@ -194,16 +202,20 @@ subscription_json() {
 	[ ! -f "$XRAY_CONFIG_BACKUP" ] || backup=true
 	active="$(uci_get subscription)"
 	url="$(subscription_option "$active" url)"
+	[ -z "$url" ] || provider_locks_load
 	[ "${1:-}" != --mask ] || url="$(subscription_url_masked "$url")"
 
-	# A damaged file must not break the page: fall back to no metadata.
-	[ -r "$SUBSCRIPTION_META_FILE" ] && meta="$(xraywrt-json object "$SUBSCRIPTION_META_FILE" 2>/dev/null)"
-	[ -n "$meta" ] || meta="{}"
-	[ -r "$(subscription_usage_file)" ] && usage="$(xraywrt-json object "$(subscription_usage_file)" 2>/dev/null)"
-	[ -n "$usage" ] || usage="{}"
-	xraywrt-json build subscription --argjson usage "$usage" --arg url "$url" --arg auto "$(uci_get subscription_auto_update 1)" \
-		--arg effective "$(settings_subscription_interval)" --arg updated "$(date -r "$stamp" +%s 2>/dev/null)" --argjson meta "$meta" \
-		--argjson backup "$backup" --arg active "$active" --argjson subscriptions "$(subscription_items)"
+	# Keep credentials out of the per-subscription arguments, even for inactive rows.
+	ids="$(subscription_ids)" || ids=""
+	set --
+	for id in $ids; do
+		set -- "$@" --arg "host_$id" "$(url_host "$(subscription_option "$id" url)")" \
+			--arg "updated_$id" "$(subscription_option "$id" updated)"
+	done
+	xraywrt-json build subscription "$@" --arg url "$url" --arg auto "$(uci_get subscription_interval provider)" \
+		--arg effective "$(settings_subscription_interval)" --arg updated "$(date -r "$stamp" +%s 2>/dev/null)" \
+		--argjson backup "$backup" --arg active "$active" --arg ids "$ids" --arg dir "$XRAY_SUBS_DIR" \
+		--arg meta "$SUBSCRIPTION_META_FILE" --arg usage "$(subscription_usage_file)"
 }
 
 # Only the auto-update flag changes here; the link is the active subscription's.
@@ -211,7 +223,8 @@ subscription_set() {
 	local url="$1" auto="$2"
 
 	case "$auto" in
-	0 | 1) ;;
+	0) auto=never ;;
+	1) auto=provider ;;
 	*)
 		err "Auto-update must be 0 or 1"
 		return 1
@@ -221,58 +234,104 @@ subscription_set() {
 		err "The link must be the active subscription's; use add-subscription and delete-subscription to change subscriptions"
 		return 1
 	}
-	# "Update now" saves the same values: no UCI commit, cron or DNS work.
-	[ "$auto" = "$(uci_get subscription_auto_update)" ] && return 0
-	uci_set subscription_auto_update "$auto" && uci_commit || return 1
+	# "Update now" saves the same values: no UCI commit or cron work.
+	[ "$auto" = "$(uci_get subscription_interval provider)" ] && return 0
+	uci_set subscription_interval "$auto" && uci_commit || return 1
 	settings_load && cron_update
-	[ -f "$RUNNING_MARKER" ] && dns_apply
 	return 0
 }
 
-# A and AAAA answers for a host from the router resolver (dnsmasq).
-subscription_host_addresses() {
-	{
-		if is_ipv4 "$1" || is_ipv6 "$1"; then
-			echo "$1"
-		else
-			nslookup "$1" 127.0.0.1 2>/dev/null | awk '/^Name:/ { name = 1; next } name && /^Address/ { sub(/^Address[^:]*:[[:space:]]*/, ""); print }'
-		fi
-	} | awk -v range="$FAKEIP_RANGE" '
-	function ipv4(ip, octets) {
-		split(ip, octets, ".")
-		return ((octets[1] * 256 + octets[2]) * 256 + octets[3]) * 256 + octets[4]
+# curl -D includes every response. Only the initial 301/308 run moves the link;
+# a later permanent redirect may belong to a temporary, signed download URL.
+subscription_redirect_url() {
+	local url="$SUBSCRIPTION_URL" location="" origin="" locations=""
+
+	locations="$(awk '
+	/^HTTP\// {
+		sub(/\r$/, "")
+		if ($2 ~ /^1[0-9][0-9]$/) next
+		if (pending) { print "invalid"; exit }
+		if ($2 != 301 && $2 != 308) exit
+		pending = 1
 	}
-	BEGIN { split(range, cidr, "/"); size = 2 ^ (32 - cidr[2]); network = int(ipv4(cidr[1]) / size) }
-	index($0, ":") || int(ipv4($0) / size) != network { print }'
+	pending && tolower($0) ~ /^location:/ {
+		sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t]*\r?$/, "")
+		print ($0 == "" ? "invalid" : $0); pending = 0
+	}' "$1")" || return 0
+	[ -n "$locations" ] || return 0
+
+	while IFS= read -r location; do
+		case "$location" in
+		https://*) url="$location" ;;
+		//*) url="" ;;
+		/*)
+			origin="${url#*://}"
+			origin="${origin%%[/?#]*}"
+			url="${url%%://*}://$origin$location"
+			;;
+		*) url="" ;;
+		esac
+		if ! is_http_url "$url" || [ "${url%%://*}" != https ] || [ -z "$(url_host "${url%%#*}")" ]; then
+			warn 'Ignoring invalid or unsupported permanent subscription redirect'
+			return 0
+		fi
+	done <<EOF_LOCATIONS
+$locations
+EOF_LOCATIONS
+	[ "$url" != "$SUBSCRIPTION_URL" ] || return 0
+	printf '%s' "$url"
 }
 
-# The service may stop during a download or while waiting for the lock.
-subscription_dns_sync() {
-	[ -f "$RUNNING_MARKER" ] || return 0
-	dns_apply
-}
-
-# Restore DNS exceptions from the saved URL after a failed replacement.
-subscription_restore_dns() {
-	settings_load && with_lock subscription_dns_sync
+subscription_log_move() {
+	warn "subscription moved permanently: $(url_host "${SUBSCRIPTION_URL%%#*}") → $(url_host "${1%%#*}")"
 }
 
 # Keep the installed config, metadata and saved URL in one runtime transaction.
 subscription_install() {
-	local candidate="$1" meta="$2" new_url="$3" result="" interval="" auto=0 id="" metadata_file="$PKG_TMP_DIR/subscription.$$.json"
+	local candidate="$1" meta="$2" new_url="$3" moved="" saved="" result="" id="" metadata_file="$PKG_TMP_DIR/subscription.$$.json"
+	local park="${7:-}" url="" owner=""
 
-	subscription_recover || {
-		subscription_repair_error
-		return 1
-	}
-	# The download was made for the subscription that was active then; a switch may have come in between.
-	[ $# -lt 4 ] || [ "$(uci_get subscription)" = "$4" ] || {
-		err_code subscription_changed "The active subscription changed during the download. Nothing was changed; try again."
-		return 1
-	}
+	if [ -n "$park" ]; then
+		subscription_recover || warn "Cannot repair an interrupted subscription switch; the next start tries again"
+	else
+		subscription_recover || {
+			subscription_repair_error
+			return 1
+		}
+		# A concurrent switch or permanent move invalidates the download.
+		id="$(uci_get subscription)"
+		saved="$(subscription_option "$id" url)"
+		[ $# -lt 4 ] || { [ "$id" = "$4" ] && [ "$saved" = "$6" ]; } || {
+			err_code subscription_changed "The active subscription changed during the download. Nothing was changed; try again."
+			return 1
+		}
+	fi
+
+	# Check both the requested link and any move under the lock that saves them.
+	[ -z "${5:-}" ] || moved="$(subscription_redirect_url "$5")"
+	for url in "$new_url" "$moved"; do
+		[ -n "$url" ] && owner="$(subscription_id_of_url "$url")" && [ "$owner" != "$id" ] || continue
+		if [ "$url" = "$moved" ]; then
+			warn 'Ignoring permanent redirect to another saved subscription'
+			moved=""
+		elif [ -n "$park" ]; then
+			xraywrt-json build object --arg action exists --arg id "$owner"
+			return
+		else
+			err_code subscription_exists "This link is already saved as another subscription."
+			return 1
+		fi
+	done
+	if [ -n "$new_url" ] && [ "$new_url" != "$saved" ] && [ -n "$moved" ]; then
+		new_url="$moved"
+	fi
+	if [ -n "$park" ]; then
+		subscription_store "$candidate" "$meta" "$new_url" "$moved"
+		return
+	fi
 	# A first link is saved only after the install: the generator must still treat the config as a provider's.
 	result="$(SUBSCRIPTION_INSTALLING=1 config_install "$candidate")" || return 1
-	ensure_dir "$(dirname "$SUBSCRIPTION_META_FILE")"
+	ensure_dir "${SUBSCRIPTION_META_FILE%/*}"
 	# Written only on change (not counting the usage counters) to spare flash.
 	if [ -n "$meta" ]; then
 		if ! (umask 077 && printf '%s\n' "$meta" >"$metadata_file"); then
@@ -288,20 +347,21 @@ subscription_install() {
 	else
 		warn "Subscription metadata could not be parsed; keeping the previous one"
 	fi
-	id="$(uci_get subscription)"
-	if [ -n "$new_url" ] && [ "$new_url" != "$(subscription_option "$id" url)" ]; then
-		interval="$(printf '%s' "$meta" | xraywrt-json get header_interval 2>/dev/null)"
-		case "$interval" in
-		'' | *[!0-9]*) ;;
-		*) [ "$interval" -lt 1 ] || [ "$interval" -gt 8760 ] || auto=1 ;;
-		esac
+	if [ -n "$new_url" ] && [ "$new_url" != "$saved" ]; then
 		# A new link replaces the active one; the first link creates the first subscription.
 		[ -n "$id" ] || id="$(subscription_new_id)"
 		if ! { uci -q set "$PKG_CONFIG.$id=subscription" && subscription_option_set "$id" url "$new_url" && subscription_option_set "$id" updated "$(date +%s)" &&
-			uci_set subscription "$id" && uci_set subscription_auto_update "$auto" && uci_commit; }; then
+			uci_set subscription "$id" && uci_set subscription_interval provider && uci_commit; }; then
 			warn "Failed to save the subscription defaults"
+			moved=""
+		fi
+	elif [ -n "$moved" ] && [ "$moved" != "$saved" ]; then
+		if ! { subscription_option_set "$id" url "$moved" && uci_commit; }; then
+			warn 'Could not save permanent subscription redirect'
+			moved=""
 		fi
 	fi
+	[ -z "$moved" ] || subscription_log_move "$moved"
 	touch "$PKG_STATE_DIR/subscription.stamp" 2>/dev/null
 	printf '%s\n' "$result"
 }
@@ -311,6 +371,7 @@ subscription_install() {
 subscription_settled() {
 	local result="$1" urls=""
 
+	rm -f "$SUBSCRIPTION_ERROR_FILE"
 	settings_load || return 1
 	if urls="$(lists_urls)" && [ -n "$urls" ] && [ "$(lists_update_remote 0 "$urls")" = changed ]; then
 		if ! with_lock lists_policy_apply; then
@@ -327,21 +388,16 @@ subscription_settled() {
 # typo never replaces the working link. With "park" the download is only
 # saved next to the active subscription (subscription_store).
 subscription_update() {
-	local new_url="${1:-}" park="${2:-}" install=subscription_install candidate="$PKG_TMP_DIR/subscription.$$.json" headers_file="$PKG_TMP_DIR/subscription.$$.headers" meta="" result="" bypass="" rc=0 dns_changed=0 saved_host="" active="" id=""
+	local new_url="${1:-}" park="${2:-}" candidate="$PKG_TMP_DIR/subscription.$$.json" headers_file="$PKG_TMP_DIR/subscription.$$.headers" meta="" result="" rc=0 saved_url="" active=""
 
 	settings_load || return 1
-	saved_host="$(url_host "$SUBSCRIPTION_URL")"
+	saved_url="$SUBSCRIPTION_URL"
 	active="$(uci_get subscription)"
 	if [ -n "$new_url" ]; then
-		is_http_url "$new_url" || {
-			err_code subscription_url "Subscription download failed: invalid_url"
+		is_https_url "$new_url" || {
+			err_code subscription_url "The link must start with https://."
 			return 1
 		}
-		# A saved link belongs to its own subscription: use or update that one.
-		if [ -z "$park" ] && id="$(subscription_id_of_url "$new_url")" && [ "$id" != "$active" ]; then
-			err_code subscription_exists "This link is already saved as another subscription."
-			return 1
-		fi
 		SUBSCRIPTION_URL="$new_url"
 	fi
 	[ -n "$SUBSCRIPTION_URL" ] || {
@@ -353,59 +409,32 @@ subscription_update() {
 		rm -f "$candidate" "$headers_file"
 		return 1
 	}
-	if [ -f "$RUNNING_MARKER" ] && [ "$saved_host" != "$(url_host "$SUBSCRIPTION_URL")" ]; then
-		dns_changed=1
-		with_lock subscription_dns_sync || {
-			rm -f "$candidate" "$headers_file"
-			subscription_restore_dns || warn "Failed to restore subscription DNS"
-			return 1
-		}
-	fi
-	# Download directly (not through Xray) when the toggle is on: the IPs
-	# come from the same resolver curl uses and are removed right after.
-	bypass=""
-	if [ "${BYPASS_SUBSCRIPTION_DNS:-0}" = "1" ] && nft_active; then
-		bypass="$(subscription_host_addresses "$(url_host "$SUBSCRIPTION_URL")")"
-		# shellcheck disable=SC2086
-		[ -z "$bypass" ] || nft_bypass add $bypass
-	fi
-	rc=0
 	http_fetch "$SUBSCRIPTION_URL" "$candidate" "$SUBSCRIPTION_MAX_BYTES" "$SUBSCRIPTION_TIMEOUT" 1 "$headers_file" || rc=$?
-	# shellcheck disable=SC2086
-	[ -z "$bypass" ] || nft_bypass delete $bypass
 	if [ "$rc" -ne 0 ]; then
-		rm -f "$candidate" "$headers_file"
 		case "$FETCH_ERROR" in
 		http_404) err_code subscription_not_found "Subscription download failed: http_404" ;;
 		http_401 | http_403) err_code subscription_access "Subscription download failed: http_%s" "${FETCH_ERROR#http_}" ;;
 		http_*) err_code subscription_http "Subscription download failed: http_%s" "${FETCH_ERROR#http_}" ;;
 		too_large) err_code subscription_large "Subscription download failed: too_large" ;;
-		invalid_url) err_code subscription_url "Subscription download failed: invalid_url" ;;
+		invalid_url) err_code subscription_url "The link must start with https://." ;;
 		*) err_code subscription_network "Subscription download failed: %s" "$FETCH_ERROR" ;;
 		esac
-		[ "$dns_changed" = 0 ] || subscription_restore_dns || warn "Failed to restore subscription DNS"
+		rm -f "$candidate" "$headers_file"
 		return 1
 	fi
-	[ -s "$candidate" ] || {
+	meta="$(subscription_metadata_from_headers)" || meta=""
+	subscription_refusal "$candidate" "$meta" || {
 		rm -f "$candidate" "$headers_file"
-		err_code subscription_empty "Subscription returned an empty config"
-		[ "$dns_changed" = 0 ] || subscription_restore_dns || warn "Failed to restore subscription DNS"
 		return 1
 	}
-	meta="$(subscription_metadata_from_headers)" || meta=""
 	# Download without the lock; only installing needs it. The format
 	# (spec 5.1) is checked by the generator inside config_install.
-	[ -z "$park" ] || install=subscription_store
-	result="$(with_lock "$install" "$candidate" "$meta" "$new_url" "$active")" || {
+	result="$(with_lock subscription_install "$candidate" "$meta" "$new_url" "$active" "$headers_file" "$saved_url" "$park")" || {
 		rm -f "$candidate" "$headers_file"
-		[ "$dns_changed" = 0 ] || subscription_restore_dns || warn "Failed to restore subscription DNS"
 		return 1
 	}
-	rm -f "$candidate"
-	rm -f "$headers_file"
-	# A parked subscription changes nothing that runs; only the typed host's DNS exception goes.
+	rm -f "$candidate" "$headers_file"
 	if [ -n "$park" ]; then
-		[ "$dns_changed" = 0 ] || subscription_restore_dns || warn "Failed to restore subscription DNS"
 		printf '%s\n' "$result"
 		return 0
 	fi
@@ -436,10 +465,9 @@ subscription_due() {
 # $XRAY_SUBS_DIR/<id>/{config.json,subscription.json,share/}, on the same
 # filesystem as share/: its geodata moves by hard link and rename, never by copy.
 
-# Per subscription: the options below (option:default), the lists in
+# Per subscription: the options in SUBSCRIPTION_SETTINGS (settings.sh), the lists in
 # SUBSCRIPTION_SETTING_LISTS and the policy list files. The active subscription
 # keeps them in settings and in LIST_DIR; a parked one in its section and its directory.
-SUBSCRIPTION_SETTINGS="mode:proxy-first discord_voice:0 disable_quic:0 dns_hijack:0 bypass_ntp:0 bypass_subscription_dns:0 block_client_ipv6:0 dns_forward_other_types:1 block_https_svcb:0 lists_interval:0 core_log_level:warning"
 SUBSCRIPTION_SETTING_LISTS="provider_override balancer_override"
 SUBSCRIPTION_LISTS="rules src direct_src"
 
@@ -566,7 +594,7 @@ subscription_provider_geodata() {
 subscription_journal() {
 	local journal="$XRAY_SUBS_DIR/.switch"
 
-	ensure_dir "$XRAY_SUBS_DIR" && printf '%s %s %s\n' "$1" "$2" "${3:-}" >"$journal.tmp" && mv -f "$journal.tmp" "$journal" && sync
+	ensure_dir "$XRAY_SUBS_DIR" && atomic_write "$journal" "$1 $2 ${3:-}" && sync
 }
 
 # Copy the active config, metadata (with the latest usage counters), settings and lists, and link its geodata.
@@ -576,7 +604,8 @@ subscription_park() {
 	rm -rf "$dir" && ensure_dir "$dir/share" || return 1
 	atomic_copy "$XRAY_CONFIG" "$dir/config.json" && chmod 600 "$dir/config.json" || return 1
 	if [ -f "$SUBSCRIPTION_META_FILE" ]; then
-		counters="$(sed -n 's/.*"upload":\([^,]*\),"download":\([^,]*\),.*/--argjson upload \1 --argjson download \2/p' "$(subscription_usage_file)" 2>/dev/null)"
+		local counter='(null|-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?)'
+		counters="$(sed -En '1!d; $!d; s/^[{]"upload":'"$counter"',"download":'"$counter"'[}]$/--argjson upload \1 --argjson download \5/p' "$(subscription_usage_file)" 2>/dev/null)"
 		# shellcheck disable=SC2086 # fixed words
 		xraywrt-json merge object $counters "$SUBSCRIPTION_META_FILE" >"$dir/subscription.json" 2>/dev/null ||
 			cp "$SUBSCRIPTION_META_FILE" "$dir/subscription.json" || return 1
@@ -631,7 +660,7 @@ subscription_switch_finish() {
 	is_uint "$updated" || updated=0
 	ensure_dir "$PKG_STATE_DIR" && subscription_touch "$PKG_STATE_DIR/subscription.stamp" "$updated"
 	[ ! -f "$SUBSCRIPTION_META_FILE" ] || subscription_touch "$SUBSCRIPTION_META_FILE" "$updated"
-	rm -f "$XRAY_SUBS_DIR/.switch"
+	rm -f "$XRAY_SUBS_DIR/.switch" "$SUBSCRIPTION_ERROR_FILE"
 	rm -rf "$dir"
 	subscription_evict_geodata
 }
@@ -738,7 +767,6 @@ subscription_use() {
 	}
 	settings_load || return 1
 	result="$(subscription_settled "$result")" || return 1
-	with_lock subscription_dns_sync || warn "Failed to update the subscription DNS exception"
 	if subscription_due; then
 		ensure_dir "$PKG_TMP_DIR" || return 1
 		if updated="$(subscription_update 2>"$errfile")"; then
@@ -758,9 +786,8 @@ subscription_use() {
 # Save a downloaded subscription next to the active one. Only the format is
 # checked here; the core tests it when the subscription is switched to.
 subscription_store() {
-	local candidate="$1" meta="$2" url="$3" probe="$PKG_TMP_DIR/subscription.$$.probe" id="" dir=""
+	local candidate="$1" meta="$2" url="$3" moved="$4" probe="$PKG_TMP_DIR/subscription.$$.probe" id="" dir=""
 
-	subscription_recover || warn "Cannot repair an interrupted subscription switch; the next start tries again"
 	xray_config_generate "$candidate" "$probe" >/dev/null || {
 		rm -f "$probe" "$probe.profile"
 		return 1
@@ -775,6 +802,7 @@ subscription_store() {
 		err "Cannot save the subscription"
 		return 1
 	fi
+	[ -z "$moved" ] || subscription_log_move "$moved"
 	xraywrt-json build object --arg action added --arg id "$id"
 }
 
@@ -783,8 +811,8 @@ subscription_store() {
 subscription_add() {
 	local url="$1" id=""
 
-	is_http_url "$url" || {
-		err_code subscription_url "Subscription URL must start with http:// or https://"
+	is_https_url "$url" || {
+		err_code subscription_url "The link must start with https://."
 		return 1
 	}
 	if id="$(subscription_id_of_url "$url")"; then
@@ -796,10 +824,10 @@ subscription_add() {
 	fi
 }
 
-# Delete <id>. The active one only when it is the last: the config then stays as
-# a hand-written one. Caller holds the lock.
+# Delete <id>. The active one only when it is the last: its config goes too and
+# the packaged default is installed. Caller holds the lock.
 subscription_delete() {
-	local id="$1" profile="" last=0
+	local id="$1" last=0 result=""
 
 	subscription_id_valid "$id" || {
 		err "Invalid subscription id: $id"
@@ -824,14 +852,29 @@ subscription_delete() {
 			return 1
 		}
 		last=1
-		profile="$(subscription_option "$id" profile)"
 		uci -q delete "$PKG_CONFIG.settings.subscription"
-		[ -z "$profile" ] || uci_set profile "$profile"
 	fi
-	uci -q delete "$PKG_CONFIG.$id" && uci_commit || return 1
-	[ "$last" = 0 ] || rm -f "$SUBSCRIPTION_META_FILE" "$PKG_STATE_DIR/subscription.stamp" "$(subscription_usage_file)"
+	uci -q delete "$PKG_CONFIG.$id" || return 1
+	if [ "$last" = 1 ]; then
+		# Its settings and config go too, back to a fresh install's: staged until the default is installed.
+		if ! { subscription_copy_settings "$id" settings defaults && settings_load &&
+			result="$(config_install "$XRAY_DEFAULT_CONFIG")"; }; then
+			uci -q revert "$PKG_CONFIG"
+			settings_load
+			return 1
+		fi
+		# The backup would bring the deleted config back.
+		rm -f "$XRAY_CONFIG_BACKUP"
+	fi
+	uci_commit || return 1
+	[ "$last" = 0 ] || rm -f "$SUBSCRIPTION_META_FILE" "$PKG_STATE_DIR/subscription.stamp" "$(subscription_usage_file)" "$SUBSCRIPTION_ERROR_FILE"
 	rm -rf "${XRAY_SUBS_DIR:?}/$id"
+	[ "$last" = 0 ] || geodata_prune "$PROFILE_FILE"
 	settings_load && cron_update
-	subscription_dns_sync || warn "Failed to update the subscription DNS exception"
-	printf '{"action":"deleted"}\n'
+	# Only a partial apply has news; "saved" would read as settings waiting for a Start.
+	if [ "$last" = 1 ] && [ "$(printf '%s\n' "$result" | xraywrt-json get apply_status)" = partial ]; then
+		printf '%s\n' "$result" | xraywrt-json merge object --arg action deleted
+	else
+		printf '{"action":"deleted"}\n'
+	fi
 }

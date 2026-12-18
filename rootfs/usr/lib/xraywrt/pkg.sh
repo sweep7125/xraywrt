@@ -16,9 +16,16 @@ pkg_version() {
 	awk -v p="P:$1" '$0 == p { f = 1 } f && /^V:/ { print substr($0, 3); exit } /^$/ { f = 0 }' /lib/apk/db/installed
 }
 
-# pkg_install_file <path>: a downloaded package file (apk needs --allow-untrusted).
+# pkg_install_file <path>...: a downloaded package file (apk needs --allow-untrusted).
 pkg_install_file() {
-	apk add --allow-untrusted "$1"
+	apk add --allow-untrusted "$@"
+}
+
+pkg_space_error() {
+	case "$1" in
+	*'No space left on device'*|*ENOSPC*) return 0 ;;
+	*) return 1 ;;
+	esac
 }
 
 pkg_remove() {
@@ -33,4 +40,11 @@ pkg_file_installed_size() {
 # Unpack only the payload for candidate tests, without installation or scripts.
 pkg_file_extract() {
 	apk extract --allow-untrusted --destination "$2" "$1"
+}
+
+# Check the package name and exact revision, not just the binary version.
+pkg_file_matches() {
+	local meta=""
+	meta="$(apk adbdump "$1" 2>/dev/null | awk '$1 == "name:" { n = $2 } $1 == "version:" { print n, $2; exit }')"
+	[ "$meta" = "$2 $3" ]
 }

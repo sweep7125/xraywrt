@@ -8,7 +8,7 @@ job_id_valid() {
 }
 
 job_usage() {
-	err "Usage: job-start <connect <url>|add-subscription <url>|use-subscription <id>|delete-subscription <id>|update-subscription [url]|update-lists|apply-lists <path|-> <path|-> <path|->|save-config <path>|restore-config|core-check|core-update [--no-rollback]|geodata-update [--force|--file <path> --name <file>]|auto-update|service <start|stop|restart>>"
+	err "Usage: job-start <connect <url>|add-subscription <url>|use-subscription <id>|delete-subscription <id>|update-subscription [url]|update-lists|apply-lists <path|-> <path|-> <path|->|save-config <path>|restore-config|core-update|update-check|update|geodata-update [--force|--file <path> --name <file>]|auto-update|service <start|stop|restart>>"
 	return 1
 }
 
@@ -20,7 +20,7 @@ job_validate() {
 	case "$op" in
 	connect | add-subscription)
 		[ $# -eq 1 ] || { job_usage; return 1; }
-		is_http_url "$1" || { err_code subscription_url "Subscription URL must start with http:// or https://"; return 1; }
+		is_https_url "$1" || { err_code subscription_url "The link must start with https://."; return 1; }
 		;;
 	use-subscription | delete-subscription)
 		[ $# -eq 1 ] || { job_usage; return 1; }
@@ -28,15 +28,12 @@ job_validate() {
 		;;
 	update-subscription)
 		[ $# -le 1 ] || { job_usage; return 1; }
-		[ -z "${1:-}" ] || is_http_url "$1" || { err_code subscription_url "Subscription URL must start with http:// or https://"; return 1; }
-		;;
-	core-update)
-		core_args_valid "$@" || { job_usage; return 1; }
+		[ -z "${1:-}" ] || is_https_url "$1" || { err_code subscription_url "The link must start with https://."; return 1; }
 		;;
 	geodata-update)
 		geodata_args_valid "$@" || { job_usage; return 1; }
 		;;
-	update-lists | restore-config | core-check | auto-update)
+	update-lists | restore-config | core-update | update-check | update | auto-update)
 		[ $# -eq 0 ] || { job_usage; return 1; }
 		;;
 	apply-lists)
@@ -102,12 +99,12 @@ job_reconcile() {
 	local id="$1" pid=""
 
 	job_id_valid "$id" || return 1
+	pid="$(cat "$JOBS_DIR/$id.pid" 2>/dev/null)"
+	job_pid_alive "$pid" && return 0
 	[ "$(xraywrt-json get state "$JOBS_DIR/$id.json" 2>/dev/null)" = running ] || {
 		job_slot_release "$id"
 		return 0
 	}
-	pid="$(cat "$JOBS_DIR/$id.pid" 2>/dev/null)"
-	job_pid_alive "$pid" && return 0
 	job_finish "$id" error null "$(code_message operation_interrupted "Interrupted: the operation was stopped before it finished.")" || return 1
 	job_slot_release "$id"
 }
@@ -125,22 +122,42 @@ job_prune() {
 job_start() {
 	job_validate "$@" || return 1
 	job_dir_prepare || return 1
-	# A job that never starts would leave its browser upload in RAM.
-	job_with_state_lock job_start_locked "$@" || { job_upload_drop "$@"; return 1; }
+	job_with_state_lock job_start_locked "$@"
 }
 
-# Remove browser uploads passed as arguments (up to 64 MB of tmpfs each).
+job_start_locked() {
+	job_start_attempt "$@" && return 0
+	job_upload_drop "$@"
+	return 1
+}
+
+# Under the state lock, drop only uploads the active job does not own.
 job_upload_drop() {
-	local arg=""
+	local arg="" active="" pid="" owned=""
+
+	case "$1" in save-config | apply-lists | geodata-update) ;; *) return 0 ;; esac
+	if [ -L "$JOBS_DIR/active" ]; then
+		active="$(readlink "$JOBS_DIR/active")" && job_id_valid "$active" || return 1
+		IFS= read -r pid <"$JOBS_DIR/$active.pid" && is_uint "$pid" || return 1
+		# Preserve trailing newlines in the final argument across command substitution.
+		owned="$(tr '\000' '\n' <"${JOB_PROC_DIR:-/proc}/$pid/cmdline" && printf .)" || return 1
+		[ "$owned" != . ] || return 1
+	fi
 
 	for arg in "$@"; do
-		case "$arg" in
-		/tmp/xraywrt-geodata.*) rm -f "$arg" ;;
+		case "$1:$arg" in
+		geodata-update:/tmp/xraywrt-geodata.* | save-config:/tmp/xraywrt-config.* | apply-lists:/tmp/xraywrt-policy-list.*)
+			case "$owned" in
+			*"
+$arg
+"*) continue ;;
+			esac
+			rm -f "$arg" ;;
 		esac
 	done
 }
 
-job_start_locked() {
+job_start_attempt() {
 	local op="$1" id="" active="" started="" pid="" busy_op=""
 	started="$(date +%s)"
 	id="$started-$$"
@@ -182,7 +199,7 @@ job_start_locked() {
 # Do not wrap this dispatcher in the runtime lock: init restarts acquire it
 # in a new process. Each operation owns only its documented lock sections.
 job_execute() {
-	local op="$1" out=""
+	local op="$1"
 
 	shift
 	case "$op" in
@@ -193,11 +210,9 @@ job_execute() {
 	update-subscription) subscription_update "${1:-}" ;;
 	update-lists) lists_refresh ;;
 	apply-lists) lists_apply "$@" ;;
-	save-config) config_locked config_save "$1" ;;
-	restore-config) config_locked config_restore ;;
-	core-update) core_update_locked "$@" ;;
-	# A failed check still prints JSON with its own error: that is the result; no output is a real failure.
-	core-check) out="$(core_check_locked)" || [ -n "$out" ] || return 1; printf '%s\n' "$out" ;;
+	save-config) with_lock config_save "$1" ;;
+	restore-config) with_lock config_restore ;;
+	core-update | update-check | update) package_update "$op" "$@" ;;
 	geodata-update) with_lock geodata_update "$@" ;;
 	auto-update) auto_update ;;
 	service) /etc/init.d/xraywrt "$1" 9>&- >/dev/null && printf '{}\n' ;;
@@ -216,6 +231,7 @@ job_log_cap() {
 	rm -f "$tmp"
 }
 
+# Run in the detached CLI itself: job_start records its PID for reconciliation.
 job_run() {
 	local id="${1:-}" op="${2:-}" state=ok result=null error=""
 
@@ -229,6 +245,18 @@ job_run() {
 	elif [ "$(readlink "$JOBS_DIR/active" 2>/dev/null)" != "$id" ] ||
 		[ "$(xraywrt-json get state:op "$JOBS_DIR/$id.json" 2>/dev/null)" != "running:$op" ]; then
 		error="Job is not active: $id"
+	fi
+	# ash already loaded the job functions. Keep their JSON helper through
+	# self-replacement too, including the final status write after apk exits.
+	if [ -z "$error" ] && { [ "$op" = update ] || [ "$op" = auto-update ]; }; then
+		# The CLI's EXIT trap runs after job_run's locals go out of scope.
+		if JOB_HELPER_DIR="$(mktemp -d "$JOBS_DIR/bin.XXXXXX")"; then
+			trap 'rm -rf "$JOB_HELPER_DIR"' EXIT
+			cp /usr/bin/xraywrt-json "$JOB_HELPER_DIR/" || error='Cannot stage the job helper'
+			PATH="$JOB_HELPER_DIR:$PATH"
+		else
+			error='Cannot stage the job helper'
+		fi
 	fi
 	if [ -n "$error" ]; then
 		job_with_state_lock job_fail_owned "$id" "$error"

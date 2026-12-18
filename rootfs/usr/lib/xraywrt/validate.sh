@@ -36,54 +36,6 @@ is_sha256_hex() {
 	[ "${#1}" -eq 64 ]
 }
 
-is_valid_port() {
-	is_uint "$1" && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
-}
-
-# Port spec used in policy lists: 443, 1000-2000 or 80,443,8000-8080.
-is_port_spec() {
-	local spec="$1" item="" old_ifs="$IFS"
-
-	[ -n "$spec" ] || return 1
-	case "$spec" in
-	*[!0-9,-]* | ,* | *, | *,,*) return 1 ;;
-	esac
-	IFS=','
-	for item in $spec; do
-		case "$item" in
-		*-*)
-			is_valid_port "${item%-*}" && is_valid_port "${item#*-}" &&
-				[ "${item%-*}" -le "${item#*-}" ] || {
-				IFS="$old_ifs"
-				return 1
-			}
-			;;
-		*)
-			is_valid_port "$item" || {
-				IFS="$old_ifs"
-				return 1
-			}
-			;;
-		esac
-	done
-	IFS="$old_ifs"
-}
-
-is_valid_uint32_mark() {
-	local value="$1"
-
-	case "$value" in
-	0x* | 0X*)
-		# 1-8 hex digits: a longer value would overflow $(( )).
-		case "${value#0[xX]}" in
-		'' | *[!0-9A-Fa-f]* | ?????????*) return 1 ;;
-		esac
-		value="$((value))"
-		;;
-	esac
-	is_uint "$value" && [ "$value" -gt 0 ] && [ "$value" -le 4294967295 ]
-}
-
 is_valid_iface_name() {
 	case "$1" in
 	'' | *[!A-Za-z0-9_.@-]*) return 1 ;;
@@ -153,10 +105,16 @@ is_http_url() {
 	return 0
 }
 
+# Downloads take only https:// links.
+is_https_url() {
+	case "$1" in https://?*) is_http_url "$1" ;; *) return 1 ;; esac
+}
+
 # Host part of an http(s) URL without userinfo and port.
 url_host() {
 	local rest="${1#*://}"
 
+	rest="${rest%%#*}"
 	rest="${rest%%/*}"
 	rest="${rest%%\?*}"
 	rest="${rest##*@}"

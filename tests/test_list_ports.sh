@@ -8,25 +8,10 @@ upload="/tmp/xraywrt-policy-list.ports.$$"
 trap 'rm -rf "$tmpdir"; rm -f "$upload"' EXIT
 setup_fake_uci "$tmpdir"
 setup_runtime_paths "$tmpdir"
-LIST_DIR="$tmpdir/lists"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/always_proxy_src.txt"
-DIRECT_SRC_LIST_FILE="$LIST_DIR/direct_src.txt"
+setup_list_paths "$tmpdir"
 lists_ensure_files
 settings_load() { :; }
 cron_update() { :; }
-
-for addr in 1.2.3.4 1.2.3.0/24 2001:db8::1 2001:db8::/32; do
- for ports in '' 0 65536 443-80 '80,' '80;;443'; do
-  entry="$addr;$ports"
-  assert_false "shell rejects invalid ports in $entry" is_port_spec "${entry#*;}"
- done
- for ports in 443 80,443 8000-8080; do
-  entry="$addr;$ports"
-  assert_true "shell accepts ports in $entry" is_port_spec "${entry#*;}"
- done
-done
-pass 'shell list port validation'
 
 for awk_impl in default busybox; do
  (

@@ -62,13 +62,10 @@ cleanup_precedence() {
 	if nft list table inet m22_precedence >/dev/null 2>&1; then rc=1; fi
 	for family in 4 6; do
 		# Setup can fail partway; verify absence rather than requiring every delete.
-		ip -"$family" rule del priority 105 lookup main suppress_prefixlength 0 2>/dev/null || true
-		ip -"$family" rule del priority 110 not fwmark 0x1bd00 lookup 20223 2>/dev/null || true
 		ip -"$family" rule del priority 2001 fwmark 0x3f00/0x3f00 lookup 20224 2>/dev/null || true
-		ip -"$family" route del blackhole default table 20223 2>/dev/null || true
 		ip -"$family" route del blackhole default table 20224 2>/dev/null || true
-		if ip -"$family" rule show | grep -Eq '^(105|110|2001):'; then rc=1; fi
-		if ip -"$family" route show table all | grep -Eq ' table (20223|20224)( |$)'; then rc=1; fi
+		if ip -"$family" rule show | grep -Eq '^2001:'; then rc=1; fi
+		if ip -"$family" route show table all | grep -Eq ' table 20224( |$)'; then rc=1; fi
 	done
 	[ "$rc" = 0 ] || return 1
 	rm "$WORK/precedence"
@@ -123,7 +120,6 @@ cleanup() {
 		ip -4 rule del priority 50 fwmark 0x220000/0xff0000 lookup 201 || restore=1
 		ip -4 route del blackhole 198.19.222.0/24 table 200 || restore=1
 	fi
-	nft delete table inet m22_netbird 2>/dev/null
 	nft delete table inet m22_zapret 2>/dev/null
 	nft delete table inet m22_dnskill 2>/dev/null
 	nft delete table inet m22_bootstrap 2>/dev/null
@@ -170,10 +166,10 @@ fi
 mkdir "$WORK/logs" "$WORK/saved" || fatal 'refuse existing guest fixture state'
 : >"$WORK/results.tsv"
 for name in 'nft syntax' 'control reachable' 'client IPv6 rejected' 'local and IPv4 retained' \
-	'core and other ingress retained' 'NetBird synthetic' 'routes and DNS boundaries' 'local names' 'fake-IP direct devices' lifecycle \
+	'core and other ingress retained' 'routes and DNS boundaries' 'local names' 'fake-IP direct devices' lifecycle \
 	'port forward and WAN service replies' 'IPv6 disabled' 'policy rule precedence' 'loopback TPROXY' \
 	'geodata download' 'geosite fake-IP' 'stale fake-IP' 'native DNS paths' 'DNS query types' 'server bootstrap' \
-	'balancer overrides' 'hot subscription TCP' 'routing strategy restart' 'zapret marks' 'guest zone' 'sticky stop' 'DNS path fail-open'; do
+	'balancer overrides' 'hot subscription TCP' 'routing strategy restart' 'zapret marks' 'guest zone' 'sticky stop' 'DNS path fail-closed' 'core down'; do
 	record "$name" 'NOT TESTED' 'not reached'
 done
 trap cleanup EXIT
@@ -181,18 +177,18 @@ trap 'exit 1' INT TERM HUP PIPE
 echo $$ >"$WORK/guest.pid"
 
 # Do not install prerequisites implicitly, and never turn missing tools into PASS.
-for tool in ip nft tcpdump curl dnsmasq uhttpd odhcp6c odhcpd jq hexdump nc socat netstat; do
+for tool in ip nft tcpdump curl dnsmasq uhttpd ucode odhcp6c odhcpd jq hexdump nc socat netstat; do
 	command -v "$tool" >/dev/null || fatal "prerequisite unavailable: $tool"
 done
 [ -x /opt/xraywrt/bin/xray ] || fatal 'prerequisite unavailable: Xray core'
 ip netns list >"$WORK/logs/namespaces.before"
-for name in m22-c m22-p m22-w m22-u m22-d m22-n; do
+for name in m22-c m22-p m22-w m22-u m22-d; do
 	ip netns list | grep -q "^$name\b" && fatal "refuse existing namespace $name"
 done
-for name in m22c m22p m22w m22u m22d wt0 m22nb; do
+for name in m22c m22p m22w m22u m22d; do
 	ip link show "$name" >/dev/null 2>&1 && fatal "refuse existing link $name"
 done
-for name in m22_netbird m22_zapret m22_dnskill m22_bootstrap; do
+for name in m22_zapret m22_dnskill m22_bootstrap; do
 	nft list table inet "$name" >/dev/null 2>&1 && fatal "refuse existing nft table $name"
 done
 grep -q ' /etc/ssl/certs/ca-certificates.crt ' /proc/mounts && fatal 'refuse existing CA bundle mount'
@@ -243,7 +239,6 @@ make_link p m22p 192.0.3 fd22:20
 make_link w m22w 198.20.22 2001:db8:ffff
 make_link u m22u 192.0.4 2001:db8:30
 make_link d m22d 192.0.5 2001:db8:40
-make_link n wt0 192.0.6 2001:db8:50
 ip netns exec m22-c ip link set eth0 address 02:00:00:22:00:02
 ip -6 addr add 2001:db8:10::1/64 dev m22c nodad
 ip netns exec m22-c ip -6 addr add 2001:db8:10::2/64 dev eth0 nodad
@@ -258,16 +253,15 @@ ip -6 route add default via 2001:db8:ffff::2 dev m22w metric 42422
 DEFAULTS=1
 
 # Test-only zones permit controls but explicitly deny client -> denied zone.
-for name in c p w u d n; do
-	case "$name" in n) iface=wt0 ;; *) iface="m22$name" ;; esac
+for name in c p w u d; do
 	uci set "firewall.m22$name=zone"
 	uci set "firewall.m22$name.name=m22$name"
-	uci add_list "firewall.m22$name.device=$iface"
+	uci add_list "firewall.m22$name.device=m22$name"
 	uci set "firewall.m22$name.input=ACCEPT"
 	uci set "firewall.m22$name.output=ACCEPT"
 	uci set "firewall.m22$name.forward=REJECT"
 done
-for name in cw cp uw nw wc; do
+for name in cw cp uw wc; do
 	src="$(printf '%s' "$name" | cut -c1)"
 	dst="$(printf '%s' "$name" | cut -c2)"
 	uci set "firewall.m22$name=forwarding"
@@ -302,10 +296,10 @@ uci set dhcp.m22static=domain
 uci set dhcp.m22static.name=static22.corp22
 uci set dhcp.m22static.ip=192.0.2.9
 uci set dhcp.m22staticproxy=domain
-uci set dhcp.m22staticproxy.name=proxy-first.corp22
+uci set dhcp.m22staticproxy.name=core.corp22
 uci set dhcp.m22staticproxy.ip=192.0.2.9
 uci set dhcp.m22staticdirect=domain
-uci set dhcp.m22staticdirect.name=direct-first.corp22
+uci set dhcp.m22staticdirect.name=fake-ip.corp22
 uci set dhcp.m22staticdirect.ip=192.0.2.9
 uci set dhcp.m22static6=domain
 uci set dhcp.m22static6.name=static22.corp22
@@ -367,30 +361,36 @@ geosite_dat() {
 	}
 }
 geosite_dat >"$WORK/www/geosite.dat"
-# HTTPS for geodata assets: the node's TLS tunnel in front of the WAN web server
-# (HTTP/1.1 only, as uhttpd has no HTTP/2). The CLI drops CURL_CA_BUNDLE, so the
-# test certificate joins the system bundle through a bind mount the cleanup removes.
+# The CLI drops CURL_CA_BUNDLE, so the test certificate (geodata and subscription
+# downloads are https only) joins the system bundle
+# through a bind mount the cleanup removes. The client core cannot serve a WAN redirect inbound.
 # NETWORK_NODE_XRAY (host) puts the node's own Xray here; default: the router core.
 NODE_XRAY="$WORK/node-xray"; [ -x "$NODE_XRAY" ] || NODE_XRAY=/opt/xraywrt/bin/xray
 "$NODE_XRAY" tls cert --ca --domain=geo22.example.net --file="$WORK/node/geo" >/dev/null
 cat /etc/ssl/certs/ca-certificates.crt "$WORK/node/geo.crt" >"$WORK/node/ca-bundle.crt"
 mount -o bind "$WORK/node/ca-bundle.crt" /etc/ssl/certs/ca-certificates.crt
 CA_MOUNT=1
+# uhttpd needs DER, while xray tls cert writes PEM.
+for file in crt key; do
+	sed '/^-----/d' "$WORK/node/geo.$file" | tr -d '\r\n' |
+		ucode -e 'import { stdin } from "fs"; print(b64dec(stdin.read("all")));' >"$WORK/node/$file.der"
+done
+ip netns exec m22-w uhttpd -f -s 0.0.0.0:8443 -s '[::]:8443' -C "$WORK/node/crt.der" -K "$WORK/node/key.der" \
+	-h "$WORK/www" >"$WORK/logs/geodata-https.log" 2>&1 6>&- 7>&- 8>&- 9>&- &
+PIDS="$PIDS $!"
 # Synthetic proxy node: a second Xray with a dual-stack SOCKS5 inbound; the
 # empty access path sends access lines to node.log with the debug log.
 cat >"$WORK/node/node.json" <<EOF
 {
   "log": {"loglevel": "debug", "access": ""},
   "dns": {"servers": ["198.20.22.2"]},
-  "inbounds": [{"tag": "node22", "listen": "::", "port": 1080, "protocol": "socks", "settings": {"auth": "noauth", "udp": true}},
-    {"tag": "geo22", "listen": "::", "port": 8443, "protocol": "tunnel", "settings": {"rewriteAddress": "127.0.0.1", "rewritePort": 8080, "allowedNetwork": "tcp"},
-      "streamSettings": {"security": "tls", "tlsSettings": {"alpn": ["http/1.1"], "certificates": [{"certificateFile": "$WORK/node/geo.crt", "keyFile": "$WORK/node/geo.key"}]}}}],
+  "inbounds": [{"tag": "node22", "listen": "::", "port": 1080, "protocol": "socks", "settings": {"auth": "noauth", "udp": true}}],
   "outbounds": [{"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIP"}}}]
 }
 EOF
 ip netns exec m22-w "$NODE_XRAY" run -c "$WORK/node/node.json" >"$WORK/logs/node.log" 2>&1 6>&- 7>&- 8>&- 9>&- &
 PIDS="$PIDS $!"
-tcpdump -ni m22w -U -w "$WORK/logs/wan.pcap" >"$WORK/logs/wan-capture.log" 2>&1 6>&- 7>&- 8>&- 9>&- &
+tcpdump --immediate-mode -ni m22w -U -w "$WORK/logs/wan.pcap" >"$WORK/logs/wan-capture.log" 2>&1 6>&- 7>&- 8>&- 9>&- &
 PIDS="$PIDS $!"
 sleep 3
 for pid in $PIDS; do kill -0 "$pid" || fatal "fixture process exited: $pid"; done
@@ -411,12 +411,9 @@ profile() {
 	# The router owns the core log level (spec 6.2); rows read per-connection core logs.
 	uci set xraywrt.settings.core_log_level=debug
 	uci set xraywrt.settings.block_client_ipv6=0
-	uci -q delete xraywrt.settings.dns_forward_other_types || true
-	uci -q delete xraywrt.settings.block_https_svcb || true
 	uci -q delete xraywrt.settings.provider_override || true
 	uci -q delete xraywrt.settings.source_network_interfaces || true
 	uci add_list xraywrt.settings.source_network_interfaces=m22c
-	uci add_list xraywrt.settings.source_network_interfaces=wt0
 	uci commit xraywrt
 	cat > /tmp/xraywrt-config.network-fixture <<EOF
 {
@@ -468,8 +465,6 @@ set_lists() {
 	empty) ;;
 	*) fatal "unknown list selector: $selector" ;;
 	esac
-	# The same devices as direct exceptions in blacklist/redir-host must not escape the ban.
-	cp /tmp/xraywrt-policy-list.network-src /tmp/xraywrt-policy-list.network-direct-src
 	/usr/bin/xraywrt apply-lists /tmp/xraywrt-policy-list.network-rules /tmp/xraywrt-policy-list.network-src /tmp/xraywrt-policy-list.network-direct-src
 }
 
@@ -579,7 +574,7 @@ dns_tcp() {
 
 check_nft() {
 	local mode="" dns="" flag="" hijack=""
-	for pair in direct-first:fake-ip proxy-first:fake-ip proxy-first:redir-host; do
+	for pair in fake-ip:fake-ip core:fake-ip core:redir-host; do
 		mode="${pair%:*}"; dns="${pair#*:}"
 		for flag in false true; do
 			for hijack in 0 1; do
@@ -596,25 +591,56 @@ check_nft() {
 }
 
 check_control() {
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
 	http c 198.20.22.2 | grep xraywrt-network-fixture
 	http c '[2001:db8:ffff::2]' | grep xraywrt-network-fixture
 	http c 192.0.3.2 | grep xraywrt-network-fixture
 	http c '[fd22:20::2]' | grep xraywrt-network-fixture
 	dns_udp 198.20.22.2 raw22.test A 198.20.22.2
 	dns_udp 2001:db8:ffff::2 raw22.test AAAA 2001:db8:ffff::2
-	profile direct-first fake-ip false 1
+	profile fake-ip fake-ip false 1
 	# Unique fake-IP answer proves Xray DNS, not raw WAN DNS reachability.
 	dns_udp 2001:db8:ffff::2 public22.example.org A fake-ip
 	if awk '/^Name:/ {answer=1} answer' "$WORK/logs/dns-last.log" | grep -q '198.20.22.2'; then fatal 'raw DNS answer instead of Xray fake-IP'; fi
+	# TCP to the same resolver is ordinary traffic and still gets the WAN answer.
+	dns_tcp 2001:db8:ffff::2 public22.example.org A c6141602
+	hijack_only_queries
+}
+
+# udp_probe <port> <header printf format> <10-char marker>: one datagram from
+# the client to the WAN host; the marker is a DNS question label.
+udp_probe() {
+	# shellcheck disable=SC2059 # octal escapes in fixed headers; NUL survives only in a format
+	{ printf "$2"; printf '\012%s\000\000\001\000\001' "$3"; } >"$WORK/probe.bin"
+	BOUNDED_STDIN="$WORK/probe.bin" bounded ip netns exec m22-c socat - "UDP4-DATAGRAM:198.20.22.2:$1" >/dev/null 2>&1 || true
+}
+
+# The hijack takes only DNS queries on UDP 53 (nft.sh dns_query): other UDP 53
+# payloads and queries to another port leave by WAN to the external host.
+hijack_only_queries() {
+	local cap="$WORK/logs/hijack-probes.pcap" pid="" marker=""
+	tcpdump --immediate-mode -ni m22w -U -w "$cap" 'ip and dst host 198.20.22.2 and udp' >"$WORK/logs/hijack-probes.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
+	pid=$!
+	sleep 1
+	# WireGuard-like handshake: type 1, then a sender index (QDCOUNT 0xaabb).
+	udp_probe 53 '\001\000\000\000\252\273\314\335\000\000\000\000' probewg022
+	udp_probe 53 '\022\064\001\000\000\002\000\000\000\000\000\000' probeqd222
+	udp_probe 53 '\022\064\201\200\000\001\000\000\000\000\000\000' probeqr022
+	udp_probe 5353 '\022\064\001\000\000\001\000\000\000\000\000\000' probe53532
+	sleep 1
+	kill "$pid"; wait "$pid" 2>/dev/null || true
+	tcpdump -nn -A -r "$cap" >"$WORK/logs/hijack-probes.decoded" 2>&1
+	for marker in probewg022 probeqd222 probeqr022 probe53532; do
+		grep -q "$marker" "$WORK/logs/hijack-probes.decoded" || fatal "UDP probe $marker did not reach the WAN host"
+	done
 }
 
 reject_fresh() {
 	local label="$1" cap="$WORK/logs/reject-$1.pcap" pid="" wanpid="" start="" end="" rc=0
-	# Independent capture for each fresh TCP and UDP/NTP flow.
-	tcpdump -ni m22c -U -w "$cap" 'ip6 and (host 2001:db8:ffff::2 or icmp6)' >"$WORK/logs/reject-$label.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
+	# Independent capture for each fresh TCP and UDP flow.
+	tcpdump --immediate-mode -ni m22c -U -w "$cap" 'ip6 and (host 2001:db8:ffff::2 or icmp6)' >"$WORK/logs/reject-$label.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
 	pid=$!
-	tcpdump -ni m22w -U -w "$WORK/logs/reject-$label.wan.pcap" 'ip6 and dst host 2001:db8:ffff::2 and (tcp dst port 8080 or udp dst port 123)' >"$WORK/logs/reject-$label.wan-capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
+	tcpdump --immediate-mode -ni m22w -U -w "$WORK/logs/reject-$label.wan.pcap" 'ip6 and dst host 2001:db8:ffff::2 and (tcp dst port 8080 or udp dst port 8081)' >"$WORK/logs/reject-$label.wan-capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
 	wanpid=$!
 	trap 'kill "$pid" "$wanpid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; wait "$wanpid" 2>/dev/null || true' EXIT
 	sleep 1
@@ -626,8 +652,8 @@ reject_fresh() {
 	awk -v start="$start" -v end="$end" 'BEGIN {print end-start}'
 	# Curl 7 = failed connect. Timeout 28 must never count as rejection.
 	[ "$rc" = 7 ]
-	printf 'unlisted-ntp-probe' >"$WORK/udp-probe"
-	BOUNDED_STDIN="$WORK/udp-probe" bounded ip netns exec m22-c socat - 'UDP6-DATAGRAM:[2001:db8:ffff::2]:123' >"$WORK/logs/reject-$label.udp" 2>&1 || true
+	printf 'unlisted-udp-probe' >"$WORK/udp-probe"
+	BOUNDED_STDIN="$WORK/udp-probe" bounded ip netns exec m22-c socat - 'UDP6-DATAGRAM:[2001:db8:ffff::2]:8081' >"$WORK/logs/reject-$label.udp" 2>&1 || true
 	sleep 1
 	kill "$pid" "$wanpid"; wait "$pid" 2>/dev/null || true; wait "$wanpid" 2>/dev/null || true
 	trap - EXIT
@@ -669,9 +695,9 @@ selected_ipv6() {
 check_reject() {
 	local pair="" hijack="" selector="" flag=""
 	for hijack in 0 1; do
-		profile direct-first fake-ip true "$hijack"
+		profile fake-ip fake-ip true "$hijack"
 		set_lists empty
-		(reject_fresh "direct-first-$hijack-unlisted")
+		(reject_fresh "fake-ip-$hijack-unlisted")
 		if [ "$hijack" = 1 ]; then
 			dns_udp 2001:db8:ffff::2 public22.example.org A fake-ip
 		fi
@@ -680,12 +706,12 @@ check_reject() {
 			selected_ipv6 "$hijack-$selector"
 		done
 	done
-	# Proxy-first's explicit exceptions are not banned by this flag. Compare
+	# Core mode's explicit exceptions are not banned by this flag. Compare
 	# applied transactions as well as fresh successful external IPv6 requests.
-	for pair in proxy-first:fake-ip proxy-first:redir-host; do
+	for pair in core:fake-ip core:redir-host; do
 		for hijack in 0 1; do
 			for flag in false true; do
-				profile proxy-first "${pair#*:}" "$flag" "$hijack"
+				profile core "${pair#*:}" "$flag" "$hijack"
 				set_lists dst
 				absent nft list chain inet xraywrt client_ipv6_egress
 				cp /tmp/xraywrt/nft.applied "$WORK/$flag.nft"
@@ -706,7 +732,7 @@ check_reject() {
 check_local() {
 	local flag="" linklocal="" pid=""
 	for flag in false true; do
-		profile direct-first fake-ip "$flag" 1
+		profile fake-ip fake-ip "$flag" 1
 		http c 198.20.22.2 | grep xraywrt-network-fixture
 		http c '[fd22:20::2]' | grep xraywrt-network-fixture
 		http c '[2001:db8:20::2]' | grep xraywrt-network-fixture
@@ -723,7 +749,7 @@ check_local() {
 		dns_tcp fd22:10::1 static22.corp22 AAAA fd220010000000000000000000000009
 		dns_tcp fd22:10::1 9.2.0.192.in-addr.arpa PTR 7374617469633232
 		# odhcp6c actively solicits RA/DHCPv6 on the selected client link.
-		tcpdump -ni m22c -U -w "$WORK/logs/local-$flag.pcap" 'icmp6 or udp port 546 or udp port 547' >"$WORK/logs/local-$flag.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
+		tcpdump --immediate-mode -ni m22c -U -w "$WORK/logs/local-$flag.pcap" 'icmp6 or udp port 546 or udp port 547' >"$WORK/logs/local-$flag.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
 		pid=$!
 		trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
 		# tcpdump needs a moment to open the capture; a ping sent earlier is invisible to it.
@@ -747,7 +773,7 @@ check_local() {
 
 check_core() {
 	local pid=""
-	profile direct-first fake-ip true 0
+	profile fake-ip fake-ip true 0
 	# The node's IPv4 address is selected into the core while IPv6 to the node is core output.
 	set_lists core
 	pid="$(cat /var/run/xraywrt/xray.pid)"
@@ -763,91 +789,6 @@ check_core() {
 	[ "$pid" = "$(cat /var/run/xraywrt/xray.pid)" ]
 }
 
-netbird_rules() {
-	local base="$1" port="$2" source="$3" mark="$4"
-	nft delete table inet m22_netbird 2>/dev/null || true
-	# Pre-policy producer and post-policy observer: conntrack marks must not be
-	# confused with packet marks. Reply traffic is generated by the root HTTP server.
-	nft -f - <<EOF
-add table inet m22_netbird
-add chain inet m22_netbird producer { type route hook output priority -151; policy accept; }
-add chain inet m22_netbird observer { type route hook output priority -149; policy accept; }
-add rule inet m22_netbird producer tcp dport $port meta mark 0 $source mark set $mark
-add rule inet m22_netbird producer tcp sport 8088 meta mark set $base
-add rule inet m22_netbird observer tcp dport $port meta mark & 0x08000000 == 0x08000000 counter comment "intercepted"
-add rule inet m22_netbird observer tcp dport $port meta mark & 0x08000000 == 0 counter comment "direct"
-add rule inet m22_netbird observer tcp sport 8088 ct direction reply meta mark $base counter comment "reply-direct"
-EOF
-}
-
-check_netbird() {
-	local pair="" iface="" base="" proxy="" path="" mark="" expected="" phase="" ns="m22-n"
-	for pair in wt0:0x1bd00 m22nb:0x2bd00; do
-		iface="${pair%:*}"; base="${pair#*:}"
-		if [ "$iface" = m22nb ]; then
-			ip link set wt0 name m22nb
-			uci -q delete firewall.m22n.device
-			uci add_list firewall.m22n.device=m22nb
-			uci commit firewall
-			/etc/init.d/firewall reload
-		fi
-		uci set "xraywrt.settings.netbird_interface=$iface"
-		uci set "xraywrt.settings.netbird_mark=$base"
-		for proxy in 0 1; do
-			profile proxy-first redir-host true 0
-			uci add_list "xraywrt.settings.source_network_interfaces=$iface"
-			uci set "xraywrt.settings.netbird_proxy=$proxy"
-			uci commit xraywrt
-			for phase in producer-first service-first reconnect fw4-reload; do
-				case "$phase" in
-				producer-first)
-					/etc/init.d/xraywrt stop 6>&- 7>&- 8>&- 9>&-
-					netbird_rules "$base" 8080 meta "$base"
-					/etc/init.d/xraywrt start 6>&- 7>&- 8>&- 9>&-; ready ;;
-				service-first) nft delete table inet m22_netbird; /usr/bin/xraywrt reload ;;
-				reconnect)
-					ip link set "$iface" down; ip link set "$iface" up
-					# Linux drops IPv6 addresses on admin-down; record that, then reconfigure like a reconnecting tunnel.
-					ip -6 addr show dev "$iface" >"$WORK/logs/nb-$iface-$proxy-reconnect.addr6-after-up"
-					ip -6 addr replace 2001:db8:50::1/64 dev "$iface" nodad
-					/usr/bin/xraywrt net-refresh ;;
-				fw4-reload) /etc/init.d/firewall reload; /usr/bin/xraywrt net-refresh ;;
-				esac
-				# Selected NetBird ingress remains direct despite the client ban.
-				ip netns exec "$ns" curl --noproxy '*' -g -fsS --connect-timeout 5 --max-time 5 'http://[2001:db8:ffff::2]:8080/' | grep xraywrt-network-fixture
-				for path in meta ct; do
-					for offset in 0 16 17 32 33 34; do
-						base_dec="$(uint_norm "$(printf '%d' "$base")")"
-						offset="$(uint_norm "$offset")"
-						mark="$(printf '0x%x' "$((base_dec | offset))")"
-						netbird_rules "$base" 8080 "$path" "$mark"
-						curl --noproxy '*' -g -fsS --connect-timeout 5 --max-time 5 'http://[2001:db8:ffff::2]:8080/' | grep xraywrt-network-fixture
-						expected=direct
-						if [ "$path" = ct ] || { [ "$proxy" = 1 ] && [ "$offset" = 0 ]; }; then expected=intercepted; fi
-						nft list table inet m22_netbird >"$WORK/logs/nb-$iface-$proxy-$phase-$path-$offset.nft"
-						grep "comment \"$expected\"" "$WORK/logs/nb-$iface-$proxy-$phase-$path-$offset.nft" | grep -Eq 'counter packets [1-9][0-9]*'
-					done
-				done
-				netbird_rules "$base" 8080 meta "$base"
-				http w 198.20.22.1 8088 | grep xraywrt-network-fixture
-				nft list table inet m22_netbird | grep 'comment "reply-direct"' | grep -Eq 'counter packets [1-9][0-9]*'
-			done
-		done
-		if [ "$iface" = m22nb ]; then
-			ip link set m22nb name wt0
-			uci -q delete firewall.m22n.device
-			uci add_list firewall.m22n.device=wt0
-			uci commit firewall
-			/etc/init.d/firewall reload
-		fi
-	done
-	nft delete table inet m22_netbird
-	uci set xraywrt.settings.netbird_interface=wt0
-	uci set xraywrt.settings.netbird_mark=0x1bd00
-	uci set xraywrt.settings.netbird_proxy=0
-	uci commit xraywrt
-}
-
 has_local6() { nft get element inet xraywrt localv6 "{ $1 }"; }
 
 check_routes_dns() {
@@ -860,11 +801,13 @@ check_routes_dns() {
 	ip -4 route add blackhole 198.19.222.0/24 table 200
 	ip -4 rule add priority 50 fwmark 0x220000/0xff0000 lookup 201
 	: >"$WORK/occupied"
-	profile direct-first fake-ip true 1
+	profile fake-ip fake-ip true 1
 	/etc/init.d/xraywrt start 6>&- 7>&- 8>&- 9>&-; ready
 	table="$(sed -n 's/^TABLE=//p' /var/run/xraywrt/route.state)"
 	priority="$(sed -n 's/^PRIORITY=//p' /var/run/xraywrt/route.state)"
-	[ "$table" != 200 ] && [ "$table" != 201 ] && [ "$priority" != 50 ]
+	[ "$table" != 200 ]
+	[ "$table" != 201 ]
+	[ "$priority" != 50 ]
 	ip -4 route show table 200 | grep 'blackhole 198.19.222.0/24'
 	ip -4 rule show | grep '^50:.*0x220000/0xff0000.*lookup 201'
 	has_local6 2001:db8:10::2
@@ -896,7 +839,8 @@ check_routes_dns() {
 	absent has_local6 2001:db8:dead::1
 	dns_udp 2001:db8:dead::1 static22.corp22 A 192.0.2.9
 	dns_udp 2001:db8:dead::1 static22.corp22 AAAA fd22:10::9
-	dns_tcp 2001:db8:dead::1 static22.corp22 A c0000209
+	# This profile blocks client IPv6, so the external TCP resolver check uses IPv4.
+	dns_tcp 198.20.22.2 public22.example.org A c6141602
 	dns_udp 2001:db8:dead::1 conditional22.test A 198.20.22.2
 	grep -q 'conditional22.test' "$WORK/logs/dns-wan.log"
 	# Restart dnsmasq to clear its cache; an uncached real public DNS control.
@@ -919,7 +863,7 @@ check_local_names() {
 	router="$(uci -q get system.@system[0].hostname)"
 	[ -n "$router" ]
 	router_hex="$(printf '%s' "$router" | hexdump -v -e '1/1 "%02x"')"
-	for pair in direct-first:fake-ip proxy-first:fake-ip proxy-first:redir-host; do
+	for pair in fake-ip:fake-ip core:fake-ip core:redir-host; do
 		profile "${pair%:*}" "${pair#*:}" false 1
 		set_lists empty
 		dns_udp 192.0.2.1 m22host.lan A 192.0.2.10
@@ -935,9 +879,13 @@ check_local_names() {
 	done
 }
 
+last_fakeip() {
+	awk '/^Name:/ {answer=1} answer && /^Address/ {for(i=1;i<=NF;i++) if($i ~ /^198[.]1[89][.]/) {print $i;exit}}' "$WORK/logs/dns-last.log"
+}
+
 check_fakeip_direct() {
 	local address="" direct_pid="" proxy_pid="" pair="" stale_pid=""
-	profile proxy-first fake-ip true 1
+	profile core fake-ip true 1
 	set_lists empty
 	uci add_list xraywrt.settings.source_network_interfaces=m22u
 	uci commit xraywrt
@@ -948,7 +896,7 @@ check_fakeip_direct() {
 	cmp -s /tmp/xraywrt/config.json "$WORK/runtime-before-device-list"
 	jq -e '[.inbounds[] | select(.tag == "xraywrt-tproxy4" or .tag == "xraywrt-fakeip-direct") | .sniffing | .enabled == true and .routeOnly == true and .destOverride == ["fakedns"]] == [true, true]' /tmp/xraywrt/config.json
 	dns_udp 192.0.2.1 fake22.example.net A fake-ip
-	address="$(awk '/^Name:/ {answer=1} answer && /^Address/ {for(i=1;i<=NF;i++) if($i ~ /^198[.]1[89][.]/) {print $i;exit}}' "$WORK/logs/dns-last.log")"
+	address="$(last_fakeip)"
 	[ -n "$address" ]
 	ip netns exec m22-c curl --noproxy '*' -fsS --max-time 20 --resolve "fake22.example.net:8080:$address" http://fake22.example.net:8080/cgi-bin/hold >"$WORK/logs/fake-direct.http" 2>&1 6>&- 7>&- 8>&- 9>&- &
 	direct_pid=$!; PIDS="$PIDS $direct_pid"
@@ -959,7 +907,7 @@ check_fakeip_direct() {
 	grep -q xraywrt-network-fixture "$WORK/logs/fake-direct.http"
 	grep -q xraywrt-network-fixture "$WORK/logs/fake-proxy.http"
 	# Rule 6.5.4 is the only route from a fake-IP domain to a freedom outbound (the
-	# provider rule sends it to proxy, an unrestored fake-IP goes to xraywrt-block):
+	# provider rule sends it to proxy, an unrestored fake-IP goes to xraywrt-direct):
 	# the WAN server sees the listed device from the router, the unlisted one from the node.
 	peer_is "$WORK/logs/fake-direct.http" 198.20.22.1 2001:db8:ffff::1
 	peer_is "$WORK/logs/fake-proxy.http" 198.20.22.2 2001:db8:ffff::2
@@ -968,7 +916,7 @@ check_fakeip_direct() {
 	http c 198.20.22.2 | grep xraywrt-network-fixture
 	http c '[2001:db8:ffff::2]' | grep xraywrt-network-fixture
 	# The direct device wins over both a destination and a device capture selector.
-	for pair in direct-first:fake-ip direct-first:redir-host proxy-first:fake-ip proxy-first:redir-host; do
+	for pair in fake-ip:fake-ip core:fake-ip core:redir-host; do
 		profile "${pair%:*}" "${pair#*:}" true 1
 		uci add_list xraywrt.settings.source_network_interfaces=m22u
 		uci commit xraywrt
@@ -981,14 +929,14 @@ check_fakeip_direct() {
 		peer_is "$WORK/logs/conflict-direct.http" 192.0.2.2
 		http u 198.20.22.2 8081 /cgi-bin/peer >"$WORK/logs/conflict-other.http"
 		peer_is "$WORK/logs/conflict-other.http" 198.20.22.2
-		if [ "${pair%:*}" = direct-first ]; then (reject_fresh "conflict-${pair#*:}"); fi
+		if [ "${pair%:*}" = fake-ip ]; then (reject_fresh "conflict-${pair#*:}"); fi
 		if [ "${pair#*:}" = fake-ip ]; then
 			dns_udp 192.0.2.1 fake22.example.net A fake-ip
-			address="$(awk '/^Name:/ {answer=1} answer && /^Address/ {for(i=1;i<=NF;i++) if($i ~ /^198[.]1[89][.]/) {print $i;exit}}' "$WORK/logs/dns-last.log")"
+			address="$(last_fakeip)"
 			[ -n "$address" ]
 			ip netns exec m22-c curl --noproxy '*' -fsS --max-time 20 --resolve "fake22.example.net:8080:$address" http://fake22.example.net:8080/cgi-bin/hold >"$WORK/logs/conflict-fake.http"
 			peer_is "$WORK/logs/conflict-fake.http" 198.20.22.1 2001:db8:ffff::1
-			profile "${pair%:*}" redir-host true 1
+			profile core redir-host true 1
 			printf '198.20.22.2 core\n' > /tmp/xraywrt-policy-list.network-rules
 			printf '02:00:00:22:00:02\n' > /tmp/xraywrt-policy-list.network-src
 			cp /tmp/xraywrt-policy-list.network-src /tmp/xraywrt-policy-list.network-direct-src
@@ -1019,8 +967,8 @@ check_fakeip_direct() {
 }
 
 check_lifecycle() {
-	local pid="" old="" i="" opened=0
-	profile direct-first fake-ip true 0
+	local pid="" old="" i=""
+	profile fake-ip fake-ip true 0
 	set_lists empty
 	pid="$(cat /var/run/xraywrt/xray.pid)"
 	nft list chain inet xraywrt client_ipv6_egress
@@ -1065,17 +1013,15 @@ check_lifecycle() {
 	(reject_fresh restart)
 	old="$(cat /var/run/xraywrt/xray.pid)"
 	kill -STOP "$old"
-	# Three failed DNS probes (spec 9.2) fail open: the policy is removed.
 	for i in $(seq 1 150); do
-		if ! nft list table inet xraywrt >/dev/null 2>&1; then opened=1; break; fi
+		nft list table inet xraywrt >/dev/null
+		pid="$(cat /var/run/xraywrt/xray.pid 2>/dev/null || :)"
+		if [ -n "$pid" ] && [ "$pid" != "$old" ]; then break; fi
 		sleep 1
 	done
-	[ "$opened" = 1 ]
-	http c '[2001:db8:ffff::2]' | grep xraywrt-network-fixture
-	# A hung core is not restarted: three good probes restore the policy in place.
-	kill -CONT "$old"
+	[ -n "$pid" ] && [ "$pid" != "$old" ]
+	old="$pid"
 	ready
-	[ "$old" = "$(cat /var/run/xraywrt/xray.pid)" ]
 	(reject_fresh watchdog-recovered)
 	# A dead core is respawned by procd with a new pid.
 	kill -KILL "$old"
@@ -1102,8 +1048,19 @@ stop_reply_listeners() {
 	done
 }
 
+# Matching conntrack lines into OUT; a /proc dump can omit a live entry during concurrent table changes, so re-read.
+conntrack_match() {
+	local pattern="$1" out="$2" attempt=""
+	for attempt in 1 2 3 4 5; do
+		cat /proc/net/nf_conntrack >"$out-all"
+		grep -E "$pattern" "$out-all" >"$out" && return 0
+		sleep 1
+	done
+	return 1
+}
+
 udp_echo() (
-	local label="$1" address="$2" port="$3" ns="$4" listen_port="$5" pid="" reply_src="" attempt=""
+	local label="$1" address="$2" port="$3" ns="$4" listen_port="$5" pid="" reply_src=""
 	# One bounded foreground echo per probe: no untracked forked listeners.
 	if [ "$ns" = router ]; then
 		socat -T 4 "UDP4-RECVFROM:$listen_port" PIPE >"$WORK/logs/a1-$label.listener" 2>&1 6>&- 7>&- 8>&- 9>&- &
@@ -1119,17 +1076,9 @@ udp_echo() (
 	(BOUNDED_STDIN="$WORK/udp-probe" bounded ip netns exec m22-w socat -t 2 -T 3 - "UDP4:$address:$port") >"$WORK/logs/a1-$label.udp" 2>"$WORK/logs/a1-$label.stderr" || true
 	cmp "$WORK/udp-probe" "$WORK/logs/a1-$label.udp"
 	# Observe this tuple before teardown/later probes can retire the UDP flow.
-	# A /proc dump can omit a live entry during concurrent table changes.
 	case "$ns" in router) reply_src='198[.]20[.]22[.]1' ;; *) reply_src='192[.]0[.]2[.]2' ;; esac
-	for attempt in 1 2 3 4 5; do
-		cat /proc/net/nf_conntrack >"$WORK/logs/a1-$label.conntrack-all"
-		if grep -E "udp .*src=198[.]20[.]22[.]2 dst=198[.]20[.]22[.]1 sport=[0-9]+ dport=$port .*src=$reply_src dst=198[.]20[.]22[.]2 sport=$listen_port dport=" "$WORK/logs/a1-$label.conntrack-all" >"$WORK/logs/a1-$label.conntrack"; then
-			absent grep -q UNREPLIED "$WORK/logs/a1-$label.conntrack"
-			return 0
-		fi
-		sleep 1
-	done
-	return 1
+	conntrack_match "udp .*src=198[.]20[.]22[.]2 dst=198[.]20[.]22[.]1 sport=[0-9]+ dport=$port .*src=$reply_src dst=198[.]20[.]22[.]2 sport=$listen_port dport=" "$WORK/logs/a1-$label.conntrack"
+	absent grep -q UNREPLIED "$WORK/logs/a1-$label.conntrack"
 )
 
 # Handle of the nth rule of an xraywrt chain.
@@ -1162,7 +1111,7 @@ check_forward_replies() {
 	pids="$!"
 	sleep 2
 	for pid in $pids; do kill -0 "$pid" || fatal "listener exited: $pid"; done
-	for pair in proxy-first:empty direct-first:wanclient; do
+	for pair in core:empty fake-ip:wanclient; do
 		mode="${pair%:*}"
 		profile "$mode" fake-ip false 0
 		set_lists "${pair#*:}"
@@ -1180,12 +1129,9 @@ check_forward_replies() {
 		grep 'comment "a1-reply"' "$WORK/logs/a1-$mode.nft" | grep -q 'counter packets 0 '
 		grep 'comment "a1-control"' "$WORK/logs/a1-$mode.nft" | grep -Eq 'counter packets [1-9]'
 		# Conntrack accounting may insert packet/byte fields between the tuples.
-		cat /proc/net/nf_conntrack >"$WORK/logs/a1-$mode.conntrack-all"
-		{
-			grep -E 'tcp .*dport=18091 .*src=192\.0\.2\.2 dst=198\.20\.22\.2 sport=8091 ' "$WORK/logs/a1-$mode.conntrack-all"
-			grep -E 'tcp .*dport=8088 .*src=198\.20\.22\.1 dst=198\.20\.22\.2 sport=8088 ' "$WORK/logs/a1-$mode.conntrack-all"
-			cat "$WORK/logs/a1-$mode-forward.conntrack" "$WORK/logs/a1-$mode-router.conntrack"
-		} >"$WORK/logs/a1-$mode.conntrack"
+		conntrack_match 'tcp .*dport=18091 .*src=192\.0\.2\.2 dst=198\.20\.22\.2 sport=8091 ' "$WORK/logs/a1-$mode-forward-tcp.conntrack"
+		conntrack_match 'tcp .*dport=8088 .*src=198\.20\.22\.1 dst=198\.20\.22\.2 sport=8088 ' "$WORK/logs/a1-$mode-router-tcp.conntrack"
+		cat "$WORK/logs/a1-$mode-forward-tcp.conntrack" "$WORK/logs/a1-$mode-router-tcp.conntrack" "$WORK/logs/a1-$mode-forward.conntrack" "$WORK/logs/a1-$mode-router.conntrack" >"$WORK/logs/a1-$mode.conntrack"
 		absent grep -q UNREPLIED "$WORK/logs/a1-$mode.conntrack"
 		# Fixture sensitivity: without the reply rule the same flows break and the counter moves.
 		nft list chain inet xraywrt prerouting_policy >"$WORK/logs/a1-$mode.prerouting.before"
@@ -1225,7 +1171,7 @@ selected_ipv4() {
 
 check_ipv6_disabled() {
 	local path="" chain="" table="" priority=""
-	profile direct-first fake-ip true 0
+	profile fake-ip fake-ip true 0
 	set_lists wanclient
 	/etc/init.d/xraywrt stop 6>&- 7>&- 8>&- 9>&-
 	[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 0 ]
@@ -1267,21 +1213,18 @@ check_ipv6_disabled() {
 
 check_rule_precedence() {
 	local family="" table="" priority=""
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
 	set_lists wanclient
 	/etc/init.d/xraywrt stop 6>&- 7>&- 8>&- 9>&-
 	nft list table inet m22_precedence >/dev/null 2>&1 && fatal 'refuse existing precedence nft fixture'
 	for family in 4 6; do
-		if ip -"$family" rule show | grep -Eq '^(105|110|1000|2001):| lookup (20223|20224|20225)( |$)'; then fatal 'refuse occupied precedence rule fixture'; fi
-		if ip -"$family" route show table all | grep -Eq ' table (20223|20224|20225)( |$)'; then fatal 'refuse occupied precedence route fixture'; fi
+		if ip -"$family" rule show | grep -Eq '^(1000|2001):| lookup (20224|20225)( |$)'; then fatal 'refuse occupied precedence rule fixture'; fi
+		if ip -"$family" route show table all | grep -Eq ' table (20224|20225)( |$)'; then fatal 'refuse occupied precedence route fixture'; fi
 	done
 	: >"$WORK/precedence"
 	printf 'TABLE=20225\nPRIORITY=1000\n' >/var/run/xraywrt/route.state
 	for family in 4 6; do
-		ip -"$family" route add blackhole default table 20223
 		ip -"$family" route add blackhole default table 20224
-		ip -"$family" rule add priority 105 lookup main suppress_prefixlength 0
-		ip -"$family" rule add priority 110 not fwmark 0x1bd00 lookup 20223
 		ip -"$family" rule add priority 2001 fwmark 0x3f00/0x3f00 lookup 20224
 		ip -"$family" route add local default dev lo table 20225
 		ip -"$family" rule add priority 1000 fwmark 0x08000000/0x08000000 lookup 20225
@@ -1297,8 +1240,8 @@ check_rule_precedence() {
 		absent grep '^1000:' "$WORK/logs/a3-after.rules$family"
 		ip -"$family" route show table all >"$WORK/logs/a3-after.routes$family"
 		absent grep ' table 20225 ' "$WORK/logs/a3-after.routes$family"
-		grep -E '^(105|110|2001):' "$WORK/logs/a3-before.rules$family" >"$WORK/rules.before"
-		grep -E '^(105|110|2001):' "$WORK/logs/a3-after.rules$family" >"$WORK/rules.after"
+		grep -E '^2001:' "$WORK/logs/a3-before.rules$family" >"$WORK/rules.before"
+		grep -E '^2001:' "$WORK/logs/a3-after.rules$family" >"$WORK/rules.after"
 		cmp "$WORK/rules.before" "$WORK/rules.after"
 	done
 	# Both intercept and mwan3 bits must survive, yet the TPROXY rule wins first.
@@ -1340,7 +1283,7 @@ udp_via_core() (
 
 check_loopback_tproxy() {
 	local proto=""
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
 	set_lists loopback
 	# Listeners on loopback only, and the nft targets point at them.
 	netstat -lntu >"$WORK/logs/loopback-listeners"
@@ -1396,31 +1339,33 @@ wan_dns() {
 
 # Spec 10: a missing asset is fetched from its https url before the config is used.
 check_geodata_download() {
-	local before=""
+	local filter='src host 198.20.22.1 and dst host 198.20.22.2 and tcp dst port 8443' before=""
 	wan_dns 198.20.22.2
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
+	# wan.pcap spans the whole run: count only packets sent after this point.
+	tcpdump -nn -r "$WORK/logs/wan.pcap" "$filter" >"$WORK/logs/geodata-wan.before"
+	before="$(wc -l <"$WORK/logs/geodata-wan.before")"
 	rm -f /opt/xraywrt/share/geosite.dat /opt/xraywrt/share/geosite.dat.old
-	before="$(wc -l <"$WORK/logs/node.log")"
-	profile direct-first geosite false 0
+	profile fake-ip geosite false 0
 	cmp "$WORK/www/geosite.dat" /opt/xraywrt/share/geosite.dat
 	jq -e '[.dns.servers[] | objects | select(.address == "fakedns") | .domains[]] | index("geosite:m22") != null' /tmp/xraywrt/config.json
-	tail -n +"$((before + 1))" "$WORK/logs/node.log" >"$WORK/logs/geodata-node.log"
-	grep -Eq 'from (tcp:)?198[.]20[.]22[.]1:[0-9]+ accepted tcp:127[.]0[.]0[.]1:8080 \[geo22 (->|>>) direct\]' "$WORK/logs/geodata-node.log"
+	tcpdump -nn -r "$WORK/logs/wan.pcap" "$filter" >"$WORK/logs/geodata-wan.log"
+	[ "$(wc -l <"$WORK/logs/geodata-wan.log")" -gt "$before" ]
 	# The asset host resolves through WAN DNS, never through the core (spec 7.1).
 	grep -qx 'server=/geo22.example.net/198.20.22.2' /tmp/dnsmasq.*.d/xraywrt.conf
 	wan_dns dhcp
 }
 
-# Spec 7.2, 8: direct-first fake-IP only for the geosite list; the rest is real and bypasses Xray.
+# Spec 7.2, 8: Fake-IP only for the geosite list; the rest is real and bypasses Xray.
 check_geosite_fakeip() {
 	local address=""
-	profile direct-first geosite false 0
+	profile fake-ip geosite false 0
 	set_lists empty
 	uci add_list xraywrt.settings.source_network_interfaces=m22u
 	uci commit xraywrt
 	/usr/bin/xraywrt reload
 	dns_udp 192.0.2.1 fake22.example.net A fake-ip
-	address="$(awk '/^Name:/ {answer=1} answer && /^Address/ {for(i=1;i<=NF;i++) if($i ~ /^198[.]1[89][.]/) {print $i;exit}}' "$WORK/logs/dns-last.log")"
+	address="$(last_fakeip)"
 	[ -n "$address" ]
 	ip netns exec m22-c curl --noproxy '*' -fsS --max-time 10 --resolve "fake22.example.net:8080:$address" http://fake22.example.net:8080/cgi-bin/peer | tee "$WORK/logs/geosite-proxy.http" | grep xraywrt-network-fixture
 	peer_is "$WORK/logs/geosite-proxy.http" 198.20.22.2 2001:db8:ffff::2
@@ -1433,12 +1378,12 @@ check_geosite_fakeip() {
 	nft list chain inet xraywrt proxy_redirect | grep 'comment "geosite-real"' | grep -q 'counter packets 0 '
 	# The WAN server sees the client itself: no core socket carried the request.
 	peer_is "$WORK/logs/geosite-real.http" 192.0.2.2
-	# A direct device keeps fake-IP but leaves through xraywrt-direct; others still use the list rule.
+	# A direct device keeps fake-IP but leaves through provider direct; others still use the list rule.
 	printf '02:00:00:22:00:02\n' >/tmp/xraywrt-policy-list.network-direct-src
 	/usr/bin/xraywrt apply-lists - - /tmp/xraywrt-policy-list.network-direct-src
 	ip netns exec m22-c curl --noproxy '*' -fsS --max-time 10 --resolve "fake22.example.net:8080:$address" http://fake22.example.net:8080/cgi-bin/peer | tee "$WORK/logs/geosite-direct.http" | grep xraywrt-network-fixture
 	ip netns exec m22-u curl --noproxy '*' -fsS --max-time 10 --resolve "fake22.example.net:8080:$address" http://fake22.example.net:8080/cgi-bin/peer | tee "$WORK/logs/geosite-unlisted.http" | grep xraywrt-network-fixture
-	# As in fake-IP direct devices: router = xraywrt-direct (rule 6.5.4), node = the list rule.
+	# As in fake-IP direct devices: router = provider direct (rule 6.5.4), node = the list rule.
 	peer_is "$WORK/logs/geosite-direct.http" 198.20.22.1 2001:db8:ffff::1
 	peer_is "$WORK/logs/geosite-unlisted.http" 198.20.22.2 2001:db8:ffff::2
 }
@@ -1447,14 +1392,14 @@ check_geosite_fakeip() {
 # a fresh DNS answer works again.
 check_stale_fakeip() {
 	local address="" old="" pid="" rc=0
-	profile direct-first geosite false 0
+	profile fake-ip geosite false 0
 	set_lists empty
 	/usr/bin/xraywrt read-config | jq -r .content | jq '.outbounds += [{"tag":"BlOcK","protocol":"blackhole","settings":{"response":{"type":"http"}}}]' > /tmp/xraywrt-config.network-fixture
 	/usr/bin/xraywrt save-config /tmp/xraywrt-config.network-fixture
 	/usr/bin/xraywrt reload
-	jq -e '.routing.rules[2].outboundTag == "BlOcK"' /tmp/xraywrt/config.json
+	jq -e '.routing.rules[1].outboundTag == "xraywrt-direct" and (.outbounds[] | select(.tag == "xraywrt-direct") | .settings.firewall[-1] == {action:"block",reply:{type:"reject"}})' /tmp/xraywrt/config.json
 	dns_udp 192.0.2.1 fake22.example.net A fake-ip
-	address="$(awk '/^Name:/ {answer=1} answer && /^Address/ {for(i=1;i<=NF;i++) if($i ~ /^198[.]1[89][.]/) {print $i;exit}}' "$WORK/logs/dns-last.log")"
+	address="$(last_fakeip)"
 	[ -n "$address" ]
 	ip netns exec m22-c curl --noproxy '*' -fsS --max-time 10 --resolve "fake22.example.net:8080:$address" http://fake22.example.net:8080/ | grep xraywrt-network-fixture
 	old="$(cat /var/run/xraywrt/xray.pid)"
@@ -1472,16 +1417,16 @@ check_stale_fakeip() {
 	kill "$pid"; wait "$pid" 2>/dev/null || true
 	trap - EXIT
 	tcpdump -nn -r "$WORK/logs/stale.pcap" >"$WORK/logs/stale.decoded" 2>&1
-	# The provider blackhole's HTTP response proves the exact mixed-case tag was reached.
-	[ "$rc" = 0 ]
-	[ "$(cat "$WORK/logs/stale.status")" = 403 ]
+	# A closed or reset connection, never the provider blackhole's HTTP reply or a timeout.
+	[ "$rc" = 52 ] || [ "$rc" = 56 ]
+	[ "$(cat "$WORK/logs/stale.status")" = 000 ]
 	grep -Eq "IP 192[.]0[.]2[.]2[.][0-9]+ > $(printf '%s' "$address" | sed 's/[.]/[.]/g')[.]8080: Flags \[S\]," "$WORK/logs/stale.decoded"
 	foreign_syns "$WORK/logs/stale.decoded" 192.0.2.2 >"$WORK/logs/stale.foreign-syns"
 	[ ! -s "$WORK/logs/stale.foreign-syns" ]
 	# FakeDNS answers carry TTL 1: let dnsmasq's copy expire, then ask again.
 	sleep 2
 	dns_udp 192.0.2.1 fake22.example.net A fake-ip
-	address="$(awk '/^Name:/ {answer=1} answer && /^Address/ {for(i=1;i<=NF;i++) if($i ~ /^198[.]1[89][.]/) {print $i;exit}}' "$WORK/logs/dns-last.log")"
+	address="$(last_fakeip)"
 	ip netns exec m22-c curl --noproxy '*' -fsS --max-time 10 --resolve "fake22.example.net:8080:$address" http://fake22.example.net:8080/ | grep xraywrt-network-fixture
 }
 
@@ -1497,26 +1442,27 @@ check_native_dns_paths() {
 		--user=root >"$WORK/logs/dns-original.log" 2>&1 6>&- 7>&- 8>&- 9>&- &
 	original_pid=$!
 	trap 'kill "$original_pid" 2>/dev/null || true; wait "$original_pid" 2>/dev/null || true' EXIT
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
 	set_lists empty
 	dns_udp 198.20.22.3 control.native22.example.net A 203.0.113.77
 	original_before="$(grep -c 'query\[' "$WORK/logs/dns-original.log")"
-	for mode in proxy-first direct-first; do
+	for mode in core fake-ip; do
 		profile "$mode" fake-ip false 0
 		set_lists empty
 		printf '198.20.22.3;53 core\n' > /tmp/xraywrt-policy-list.network-rules
 		/usr/bin/xraywrt apply-lists /tmp/xraywrt-policy-list.network-rules - -
-		/usr/bin/xraywrt read-config | jq -r .content | jq '.dns.servers = [{"address":"fakedns","domains":["full:fake22.example.net","domain:fake22.example.net"],"skipFallback":true}] | .outbounds += [{"tag":"provider-dns","protocol":"dns"}] | .routing.rules = [{"inboundTag":["xraywrt-tproxy4"],"port":"53","network":"tcp,udp","outboundTag":"provider-dns"}] + .routing.rules' > /tmp/xraywrt-config.network-fixture
+		/usr/bin/xraywrt read-config | jq -r .content | jq '.dns.servers = [{"address":"fakedns","domains":["full:fake22.example.net","domain:fake22.example.net"],"skipFallback":true},"198.20.22.2"] | .outbounds += [{"tag":"provider-dns","protocol":"dns"}] | .routing.rules = [{"inboundTag":["xraywrt-tproxy4"],"port":"53","network":"tcp,udp","outboundTag":"provider-dns"}] + .routing.rules' > /tmp/xraywrt-config.network-fixture
 		/usr/bin/xraywrt save-config /tmp/xraywrt-config.network-fixture
 		/usr/bin/xraywrt reload
-		jq -e '[.routing.rules[] | select(.outboundTag == "provider-dns")] | length == 1' /tmp/xraywrt/config.json
-		tcpdump -ni any -U -w "$WORK/logs/native-$mode.pcap" 'port 53 or port 7874' >"$WORK/logs/native-$mode.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
+		jq -e '[.routing.rules[] | select(.outboundTag == "provider-dns")] | length == 2' /tmp/xraywrt/config.json
+		tcpdump --immediate-mode -ni any -U -w "$WORK/logs/native-$mode.pcap" 'port 53 or port 7874' >"$WORK/logs/native-$mode.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
 		pid=$!
 		trap 'kill "$pid" "$original_pid" 2>/dev/null || true; wait "$pid" "$original_pid" 2>/dev/null || true' EXIT
 		sleep 2
 		for transport in udp tcp; do
 			for type in A AAAA; do
-				name="$mode-$transport-$(printf %s "$type" | tr '[:upper:]' '[:lower:]').native22.example.net"
+				# shellcheck disable=SC2018,SC2019 # OpenWrt BusyBox tr lacks character classes.
+				name="$mode-$transport-$(printf %s "$type" | tr A-Z a-z).native22.example.net"
 				before="$(grep -c "query\[$type\] $name from 198.20.22.1" "$WORK/logs/dns-wan.log" || true)"
 				if [ "$transport" = udp ]; then
 					case "$type" in A) dns_udp 198.20.22.3 "$name" "$type" 198.20.22.2 ;; AAAA) dns_udp 198.20.22.3 "$name" "$type" 2606:4700:4700::1111 ;; esac
@@ -1534,14 +1480,15 @@ check_native_dns_paths() {
 		[ "$(grep -c 'query\[' "$WORK/logs/dns-original.log")" = "$original_before" ]
 		for transport in udp tcp; do
 			for type in A AAAA; do
-				name="$mode-$transport-$(printf %s "$type" | tr '[:upper:]' '[:lower:]').native22.example.net"
+				# shellcheck disable=SC2018,SC2019 # OpenWrt BusyBox tr lacks character classes.
+				name="$mode-$transport-$(printf %s "$type" | tr A-Z a-z).native22.example.net"
 				[ "$(grep -cE "m22w  Out IP 198[.]20[.]22[.]1[.][0-9]+ > 198[.]20[.]22[.]2[.]53: .* ${type}[?] ${name}[.] " "$WORK/logs/native-$mode.decoded")" = 1 ]
 			done
 		done
 		# Separate names and captures prevent cached or earlier queries hiding a leak.
 		/etc/init.d/dnsmasq restart
 		before="$(wc -l <"$WORK/logs/dns-wan.log")"
-		tcpdump -ni any -U -w "$WORK/logs/lan-dns-$mode.pcap" 'port 53 or port 7874' >"$WORK/logs/lan-dns-$mode.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
+		tcpdump --immediate-mode -ni any -U -w "$WORK/logs/lan-dns-$mode.pcap" 'port 53 or port 7874' >"$WORK/logs/lan-dns-$mode.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
 		pid=$!
 		trap 'kill "$pid" "$original_pid" 2>/dev/null || true; wait "$pid" "$original_pid" 2>/dev/null || true' EXIT
 		sleep 2
@@ -1571,23 +1518,20 @@ check_native_dns_paths() {
 	wan_dns dhcp
 }
 
-# DNS forwarding defaults on and follows the core resolver; it can be disabled.
+# Without a provider DNS outbound, only A and AAAA are resolved.
 check_dns_types() {
 	local before=""
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
 	set_lists empty
+	dns_tcp_query router 127.0.0.1 7874 txt22.example.net TXT
+	[ "$(dns_tcp_rcode)" = 0 ]
+	[ "$(dns_tcp_answers)" = 0000 ]
+	/usr/bin/xraywrt read-config | jq -r .content | jq '.outbounds += [{"tag":"provider-dns","protocol":"dns","settings":{"rules":[{"action":"resolve"}]}}]' > /tmp/xraywrt-config.network-fixture
+	/usr/bin/xraywrt save-config /tmp/xraywrt-config.network-fixture
+	/usr/bin/xraywrt reload
 	dns_tcp_query c 192.0.2.1 53 txt22.example.net TXT
 	[ "$(dns_tcp_rcode)" = 0 ]
 	[ "$(dns_tcp_answers)" = 0001 ]
-	uci set xraywrt.settings.dns_forward_other_types=0
-	uci commit xraywrt
-	/usr/bin/xraywrt reload
-	dns_tcp_query c 192.0.2.1 53 txt22.example.net TXT
-	[ "$(dns_tcp_rcode)" = 0 ]
-	[ "$(dns_tcp_answers)" = 0000 ]
-	uci set xraywrt.settings.dns_forward_other_types=1
-	uci commit xraywrt
-	/usr/bin/xraywrt reload
 	# FakeDNS itself blocks HTTPS/SVCB for its domains, despite upstream records.
 	for type in SVCB HTTPS; do
 		dns_tcp_query c 198.20.22.2 53 public22.example.org "$type"
@@ -1603,8 +1547,8 @@ check_dns_types() {
 		[ "$(dns_tcp_rcode)" = 0 ]
 		[ "$(dns_tcp_answers)" = 0001 ]
 	done
-	uci set xraywrt.settings.block_https_svcb=1
-	uci commit xraywrt
+	/usr/bin/xraywrt read-config | jq -r .content | jq '.outbounds[-1].settings.rules |= [{"qType":"65,64","action":"return"}] + .' > /tmp/xraywrt-config.network-fixture
+	/usr/bin/xraywrt save-config /tmp/xraywrt-config.network-fixture
 	/usr/bin/xraywrt reload
 	for type in SVCB HTTPS; do
 		dns_tcp_query router 127.0.0.1 7874 raw22.example.net "$type"
@@ -1637,10 +1581,6 @@ check_dns_types() {
 	[ "$(dns_tcp_rcode)" = 0 ]
 	[ "$(dns_tcp_answers)" = 0001 ]
 	grep -q 20010db8ffff00000000000000000003 "$WORK/logs/dns-tcp-last.hex"
-	uci -q delete xraywrt.settings.block_https_svcb
-	uci -q delete xraywrt.settings.dns_forward_other_types
-	uci commit xraywrt
-	/usr/bin/xraywrt reload
 }
 
 # Spec 7.4: a proxy server given by name resolves through the dnsmasq bypass to
@@ -1654,7 +1594,7 @@ check_server_bootstrap() {
 		NODE_SOCKOPT='' NODE_DNS=''
 		[ "$strategy" = AsIs ] || { NODE_SOCKOPT=', "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4"}}'; NODE_DNS="$boot,"; }
 		NODE_ADDRESS=node22.example.net
-		profile direct-first fake-ip false 0
+		profile fake-ip fake-ip false 0
 		set_lists core
 		grep -qx 'server=/node22.example.net/198.20.22.2' /tmp/dnsmasq.*.d/xraywrt.conf
 		# The router adds no server of its own for proxy hosts.
@@ -1668,10 +1608,9 @@ check_server_bootstrap() {
 		nft -f - <<EOF
 add table inet m22_bootstrap
 add chain inet m22_bootstrap output { type filter hook output priority 0; policy accept; }
-add rule inet m22_bootstrap output ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 53 meta mark & 0x000000ff == $XRAY_ROUTING_MARK counter comment "core-dns"
-add rule inet m22_bootstrap output ip6 daddr ::1 meta l4proto { tcp, udp } th dport 53 meta mark & 0x000000ff == $XRAY_ROUTING_MARK counter comment "core-dns"
+add rule inet m22_bootstrap output ip daddr 198.20.22.2 meta l4proto { tcp, udp } th dport 53 meta mark & $XRAY_ROUTING_MARK == $XRAY_ROUTING_MARK counter comment "core-dns"
 EOF
-		tcpdump -ni lo -U -w "$WORK/logs/bootstrap-$strategy.pcap" 'port 53 or port 7874' >"$WORK/logs/bootstrap-$strategy.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
+		tcpdump --immediate-mode -ni any -U -w "$WORK/logs/bootstrap-$strategy.pcap" 'port 53 or port 7874' >"$WORK/logs/bootstrap-$strategy.capture" 2>&1 6>&- 7>&- 8>&- 9>&- &
 		pid=$!
 		trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
 		sleep 2
@@ -1684,13 +1623,13 @@ EOF
 		[ "$(grep -c 'accepted tcp:198[.]20[.]22[.]2:8081 ' "$WORK/logs/node.log")" -gt "$node_before" ]
 		nft list table inet m22_bootstrap >"$WORK/logs/bootstrap-$strategy.nft"
 		nft delete table inet m22_bootstrap
-		[ "$(grep -c 'comment "core-dns"' "$WORK/logs/bootstrap-$strategy.nft")" = 2 ]
-		tcpdump -nn -r "$WORK/logs/bootstrap-$strategy.pcap" >"$WORK/logs/bootstrap-$strategy.decoded" 2>&1
+		[ "$(grep -c 'comment "core-dns"' "$WORK/logs/bootstrap-$strategy.nft")" = 1 ]
+		tcpdump -nn -T domain -r "$WORK/logs/bootstrap-$strategy.pcap" >"$WORK/logs/bootstrap-$strategy.decoded" 2>&1
 		# Never back through the core's DNS inbound: no loop.
 		[ "$(dns_asked "$WORK/logs/bootstrap-$strategy.decoded" 7874 A node22.example.net)" = 0 ]
 		[ "$(dns_asked "$WORK/logs/bootstrap-$strategy.decoded" 7874 AAAA node22.example.net)" = 0 ]
 		# ForceIPv4: exactly one lookup by the core (marked, A only), answered by the
-		# provider's loopback server (dnsmasq); AsIs: none by the core.
+		# WAN replacement for the provider's loopback server; AsIs: none by the core.
 		if [ "$strategy" = ForceIPv4 ]; then
 			[ "$(dns_asked "$WORK/logs/bootstrap-$strategy.decoded" 53 A node22.example.net)" = 1 ]
 			[ "$(dns_asked "$WORK/logs/bootstrap-$strategy.decoded" 53 AAAA node22.example.net)" = 0 ]
@@ -1698,7 +1637,7 @@ EOF
 			grep 'comment "core-dns"' "$WORK/logs/bootstrap-$strategy.nft" | grep -Eq 'counter packets [1-9]'
 		else
 			[ "$(dns_asked "$WORK/logs/bootstrap-$strategy.decoded" 53 A node22.example.net)" -ge 1 ]
-			[ "$(grep 'comment "core-dns"' "$WORK/logs/bootstrap-$strategy.nft" | grep -c 'counter packets 0 ')" = 2 ]
+			[ "$(grep 'comment "core-dns"' "$WORK/logs/bootstrap-$strategy.nft" | grep -c 'counter packets 0 ')" = 1 ]
 		fi
 	done
 	NODE_SOCKOPT='' NODE_ADDRESS='' NODE_DNS=''
@@ -1708,7 +1647,7 @@ EOF
 # Spec 16: two runtime balancers, live override without restart and persistence.
 check_balancer_overrides() {
 	local old="" phase="" before=""
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
 	set_lists core
 	/usr/bin/xraywrt read-config | jq -r .content | jq '
 		.routing.balancers = [{tag:"main",selector:["proxy","direct"],strategy:{type:"random"}},
@@ -1743,7 +1682,7 @@ check_balancer_overrides() {
 
 # Both C3 rows begin with a known core/cache state and an unused second handler.
 hot_subscription_fixture() {
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
 	set_lists core
 	/usr/bin/xraywrt read-config | jq -r .content | jq '
 		.routing.domainStrategy = "AsIs" |
@@ -1787,7 +1726,7 @@ EOF
 	peer_is "$WORK/logs/hot-tcp.stream" 198.20.22.2
 	/usr/bin/xraywrt read-config | jq -r .content | jq '
 		(.outbounds[] | select(.tag == "hot-idle")) = {tag:"hot-idle",protocol:"blackhole"}' >"$WORK/www/hot-subscription.json"
-	/usr/bin/xraywrt update-subscription http://198.20.22.2:8080/hot-subscription.json >"$WORK/logs/hot-subscription.result.json"
+	/usr/bin/xraywrt update-subscription https://geo22.example.net:8443/hot-subscription.json >"$WORK/logs/hot-subscription.result.json"
 	jq -e '.action == "hot_reloaded"' "$WORK/logs/hot-subscription.result.json"
 	cat /var/run/xraywrt/xray.pid >"$WORK/logs/hot-tcp.pid-after"
 	[ "$old" = "$(cat "$WORK/logs/hot-tcp.pid-after")" ]
@@ -1806,7 +1745,7 @@ check_routing_strategy_restart() {
 	old="$(cat /var/run/xraywrt/xray.pid)"
 	printf '%s\n' "$old" >"$WORK/logs/strategy.pid-before"
 	/usr/bin/xraywrt read-config | jq -r .content | jq '.routing.domainStrategy = "IPIfNonMatch"' >"$WORK/www/hot-subscription.json"
-	/usr/bin/xraywrt update-subscription http://198.20.22.2:8080/hot-subscription.json >"$WORK/logs/strategy.result.json"
+	/usr/bin/xraywrt update-subscription https://geo22.example.net:8443/hot-subscription.json >"$WORK/logs/strategy.result.json"
 	jq -e '.action == "restarted"' "$WORK/logs/strategy.result.json"
 	ready
 	cat /var/run/xraywrt/xray.pid >"$WORK/logs/strategy.pid-after"
@@ -1832,7 +1771,7 @@ EOF
 # Spec 8 (MihoWRT nft kept): zapret desync marks leave router output uninterceptable.
 check_zapret() {
 	local mark="" expected=""
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
 	set_lists wanclient
 	for mark in none 0x40000000 0x20000000; do
 		zapret_rules "$mark"
@@ -1849,7 +1788,7 @@ check_zapret() {
 # TPROXY and hijacked DNS working; other router services stay rejected.
 check_guest() {
 	local handle=""
-	profile direct-first fake-ip false 1
+	profile fake-ip fake-ip false 1
 	set_lists wanclient
 	uci set firewall.m22c.input=REJECT
 	uci commit firewall
@@ -1875,7 +1814,7 @@ check_guest() {
 check_sticky_stop() {
 	local i="" started=0
 	/etc/init.d/xraywrt enabled || fatal 'prerequisite: xraywrt must be enabled'
-	profile direct-first fake-ip false 0
+	profile fake-ip fake-ip false 0
 	set_lists empty
 	/etc/init.d/xraywrt stop 6>&- 7>&- 8>&- 9>&-
 	[ -f /var/run/xraywrt/stopped ]
@@ -1899,11 +1838,9 @@ check_sticky_stop() {
 	ready
 }
 
-# Spec 9.2: a live core whose DNS path is dead fails open (policy and dnsmasq
-# redirect removed) and recovers in place once DNS answers again.
-check_dns_fail_open() {
-	local pid="" i="" opened=0
-	profile direct-first fake-ip false 0
+check_dns_fail_closed() {
+	local pid="" i=""
+	profile fake-ip fake-ip false 0
 	set_lists wanclient
 	ready
 	pid="$(cat /var/run/xraywrt/xray.pid)"
@@ -1914,21 +1851,49 @@ add rule inet m22_dnskill output ip daddr != 127.0.0.0/8 meta l4proto { tcp, udp
 add rule inet m22_dnskill output ip6 daddr != ::1 meta l4proto { tcp, udp } th dport 53 counter drop
 EOF
 	for i in $(seq 1 200); do
-		# The degraded marker is written just before the policy cleanup.
-		if /usr/bin/xraywrt status-json | jq -e '.state == "degraded"' >/dev/null &&
-			! nft list table inet xraywrt >/dev/null 2>&1; then opened=1; break; fi
+		/usr/bin/xraywrt status-json | jq -e '.state == "degraded" and .policy_active' >/dev/null && break
 		sleep 1
 	done
-	[ "$opened" = 1 ]
-	absent nft list table inet xraywrt
-	absent ls /tmp/dnsmasq.*.d/xraywrt.conf
+	/usr/bin/xraywrt status-json | jq -e '.state == "degraded" and .policy_active' >/dev/null
+	nft list table inet xraywrt >/dev/null
+	ls /tmp/dnsmasq.*.d/xraywrt.conf
 	[ "$pid" = "$(cat /var/run/xraywrt/xray.pid)" ]
-	http c 198.20.22.2 | grep xraywrt-network-fixture
 	nft list table inet m22_dnskill | grep -Eq 'counter packets [1-9]'
 	nft delete table inet m22_dnskill
-	ready
+	# Recovered means degraded is cleared, not only DNS answering: later rows' changes wait until then.
+	for i in $(seq 1 200); do
+		/usr/bin/xraywrt status-json | jq -e '.state == "running" and .policy_active and .dns_ok' >/dev/null && break
+		sleep 1
+	done
+	/usr/bin/xraywrt status-json | jq -e '.state == "running" and .policy_active and .dns_ok' >/dev/null
 	[ "$pid" = "$(cat /var/run/xraywrt/xray.pid)" ]
 	nft list table inet xraywrt >/dev/null
+}
+
+# R1: a dead core must not leave intercepted traffic to the router's own services.
+check_core_down() {
+	local supervisor="" address=""
+	profile fake-ip fake-ip false 0
+	set_lists loopback
+	ready
+	http c 198.20.22.2 | grep xraywrt-network-fixture
+	supervisor="$(cat /var/run/xraywrt/supervisor.pid)"
+	kill -STOP "$supervisor"
+	# shellcheck disable=SC2064 # resume this supervisor on any exit
+	trap "kill -CONT $supervisor" EXIT
+	kill -KILL "$(cat /var/run/xraywrt/xray.pid)"
+	sleep 1
+	# The synthetic WAN has no 80/443/22: any answer comes from the router's LuCI or dropbear.
+	# It does listen on 8080: an answer there means the flow was forwarded to the WAN.
+	for address in 198.20.22.2 '[2001:db8:ffff::2]'; do
+		[ "$(ip netns exec m22-c curl --noproxy '*' -g -sS --connect-timeout 5 --max-time 5 -o /dev/null -w '%{http_code}' "http://$address:8080/" || :)" = 000 ]
+		[ "$(ip netns exec m22-c curl --noproxy '*' -g -sS --connect-timeout 5 --max-time 5 -o /dev/null -w '%{http_code}' "http://$address/" || :)" = 000 ]
+		[ "$(ip netns exec m22-c curl --noproxy '*' -g -ksS --connect-timeout 5 --max-time 5 -o /dev/null -w '%{http_code}' "https://$address/" || :)" = 000 ]
+		[ -z "$(ip netns exec m22-c socat -T3 - "TCP:$address:22" </dev/null || :)" ]
+	done
+	kill -CONT "$supervisor"
+	trap - EXIT
+	ready
 }
 
 row() {
@@ -1953,29 +1918,28 @@ row() {
 	snap "$name"
 }
 
-profile direct-first fake-ip false 0
+profile fake-ip fake-ip false 0
 set_lists empty
 /etc/init.d/xraywrt start 6>&- 7>&- 8>&- 9>&-
 ready
 row 'nft syntax' '12 live kernel syntax checks' check_nft
-row 'control reachable' 'dual-stack raw controls and separate Xray DNS path' check_control
-row 'client IPv6 rejected' 'direct-first unlisted REJECT, selected IPv6 TPROXY, IPv6 DNS redirected; proxy-first flag unchanged' check_reject
+row 'control reachable' 'dual-stack raw controls, separate Xray DNS path, hijack only for UDP 53 DNS queries' check_control
+row 'client IPv6 rejected' 'fake-ip unlisted REJECT, selected IPv6 TPROXY, IPv6 DNS redirected; core flag unchanged' check_reject
 row 'local and IPv4 retained' 'IPv4, local DNS UDP/TCP, local IPv6, ND/RA/DHCPv6 and fw4 denial unchanged' check_local
 row 'core and other ingress retained' 'IPv4 via IPv6 SOCKS5 node, router output and unselected ingress succeed' check_core
-row 'NetBird synthetic' '2 interfaces/bases, 2 proxy settings, packet/ct original/reply paths, start orders/reconnect/fw4' check_netbird
 row 'routes and DNS boundaries' 'occupied slots preserved, live prefix updates and DNS ownership/conditional boundaries' check_routes_dns
 row 'local names' 'fixture host and router names resolve to LAN addresses over UDP/TCP, with local reverse answers in fake-ip/redir-host' check_local_names
 row 'fake-IP direct devices' 'direct devices beat conflicting selectors in both modes and DNS styles; fake-IP uses direct listener and stale IP does not reach WAN' check_fakeip_direct
 row lifecycle 'provider/override, no-op, failed transaction, stop/watchdog/restart fresh flows' check_lifecycle
-row 'port forward and WAN service replies' 'DNAT forward and router WAN service, TCP+UDP, proxy-first and direct-first: replies unmarked, rule-less control breaks' check_forward_replies
+row 'port forward and WAN service replies' 'DNAT forward and router WAN service, TCP+UDP, core and fake-ip: replies unmarked, rule-less control breaks' check_forward_replies
 row 'IPv6 disabled' 'disabled stack starts with IPv4 TPROXY only, no IPv6 policy changes; re-enable restores IPv6 interception' check_ipv6_disabled
-row 'policy rule precedence' 'priority 50-99 precedes NetBird 105/110 and mwan3 2001, preserves marks and foreign rules, cleans stale 1000 state' check_rule_precedence
+row 'policy rule precedence' 'priority 50-99 precedes mwan3 2001, preserves marks and foreign rules, cleans stale 1000 state' check_rule_precedence
 row 'loopback TPROXY' 'TCP and UDP over IPv4 and IPv6 reach the core on 127.0.0.1/::1 only and leave through the SOCKS node' check_loopback_tproxy
 row 'geodata download' 'missing geosite.dat fetched from the asset https url via WAN DNS bypass before the config is used' check_geodata_download
-row 'geosite fake-IP' 'direct-first: geosite domain gets fake-IP and the proxy, others real IP past Xray; direct device fake-IP via xraywrt-direct' check_geosite_fakeip
-row 'stale fake-IP' 'stale fake-IP reaches mixed-case provider blackhole without WAN egress; a fresh DNS answer works' check_stale_fakeip
+row 'geosite fake-IP' 'fake-ip: geosite domain gets fake-IP and the proxy, others real IP past Xray; direct device fake-IP via provider direct' check_geosite_fakeip
+row 'stale fake-IP' 'stale fake-IP rejected by xraywrt-direct without WAN egress; a fresh DNS answer works' check_stale_fakeip
 row 'native DNS paths' 'native external TCP/UDP and LAN dnsmasq use controlled DNS without hijack' check_native_dns_paths
-row 'DNS query types' 'SVCB/HTTPS opt-in blocks positive raw controls; TXT forwards; A/AAAA use internal DNS; whitelist remains protected' check_dns_types
+row 'DNS query types' 'provider SVCB/HTTPS rule blocks positive raw controls; TXT forwards; A/AAAA use internal DNS; whitelist remains protected' check_dns_types
 row 'server bootstrap' 'proxy server by name resolves via dnsmasq bypass to WAN DNS without a loop, AsIs and ForceIPv4' check_server_bootstrap
 row 'balancer overrides' 'two balancers listed; live pin reaches selected proxy, survives restart, empty target restores auto' check_balancer_overrides
 row 'hot subscription TCP' 'subscription changes only hot-idle; proxy TCP delivers before/after bytes without reconnect or core restart' check_hot_subscription
@@ -1983,5 +1947,6 @@ row 'routing strategy restart' 'subscription changes only domainStrategy; action
 row 'zapret marks' 'router output with zapret desync marks 0x40000000/0x20000000 stays direct; unmarked control is intercepted' check_zapret
 row 'guest zone' 'fw4 input REJECT: TPROXY and hijacked DNS accepted by the include, router service rejected, rule-less control breaks' check_guest
 row 'sticky stop' 'Stop survives hotplug ifup, UCI reload trigger and reload; without the marker hotplug starts it' check_sticky_stop
-row 'DNS path fail-open' 'dead upstream DNS: degraded, policy removed, client direct, same core recovers in place' check_dns_fail_open
+row 'DNS path fail-closed' 'dead upstream DNS: degraded, policy retained, same core recovers in place' check_dns_fail_closed
+row 'core down' 'with the core down, intercepted IPv4/IPv6 connections to an external address on 80, 443 and 22 are not answered by the router' check_core_down
 CURRENT=complete

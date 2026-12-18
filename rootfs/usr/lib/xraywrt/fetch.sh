@@ -1,6 +1,6 @@
 #!/bin/ash
 
-# HTTP fetch with size/time limits, device headers and GitHub tags.
+# HTTP fetch with size/time limits, device headers and update routes.
 
 # --- device identity (stable across upgrades: the stored value wins) -------
 
@@ -44,7 +44,7 @@ device_hwid() {
 	if [ -n "$material" ]; then
 		hwid="$(printf 'xraywrt-hwid-v1\n%s\n' "$material" | sha256sum | cut -c1-16)"
 	else
-		hwid="$(hexdump -n 8 -v -e '/1 "%02x"' /dev/urandom)"
+		hwid="$(random_hex 8)"
 	fi
 	ensure_dir "$PKG_PERSIST_DIR" && (umask 077 && echo "$hwid" >"$file")
 	echo "$hwid"
@@ -68,100 +68,150 @@ device_os_version() {
 
 # --- HTTP ------------------------------------------------------------------
 
+# curl --compressed fails (exit 4) when libcurl has no zlib/brotli/zstd, so ask once per process.
+# --max-filesize counts wire bytes only (cw_download runs in CURL_CW_PROTOCOL, before the
+# content decoder), so a gzip bomb passes it: http_fetch also caps the decoded file with ulimit -f.
+FETCH_CURL_ENCODING=""
+fetch_curl_encoding() {
+	[ -n "$FETCH_CURL_ENCODING" ] || if curl -V 2>/dev/null | grep -Eq '^Features:.* (libz|brotli|zstd)( |$)'; then
+		FETCH_CURL_ENCODING=1
+	else
+		FETCH_CURL_ENCODING=0
+	fi
+	[ "$FETCH_CURL_ENCODING" = 1 ]
+}
+
 # http_fetch <url> <out> <max_bytes> <timeout_seconds|core|geodata> <device_headers 0|1> [headers_file]
 # Sets FETCH_ERROR (network|too_large|http_<code>|invalid_url), FETCH_HTTP_STATUS
 # and FETCH_HDR (the explicit headers_file, otherwise empty).
 http_fetch() {
-	local url="$1" out="$2" max="$3" timeout="$4" device="${5:-0}" headers="${6:-}" size="" rc=0
+	local url="$1" out="$2" max="$3" timeout="$4" device="${5:-0}" headers="${6:-}" size="" rc=0 fsize="" direct="" agent="xraywrt/$PKG_VERSION" core=""
 
 	FETCH_ERROR=""
 	FETCH_HTTP_STATUS=""
 	# Per process: downloads run without the lock and may overlap.
 	FETCH_HDR="$headers"
 	[ -n "$headers" ] || headers="$PKG_TMP_DIR/fetch.headers.$$"
-	is_http_url "$url" || {
+	is_https_url "$url" || {
 		FETCH_ERROR=invalid_url
 		return 1
 	}
 	ensure_dir "$PKG_TMP_DIR" || return 1
 	: >"$headers"
-	set -- -fsSLg --proto '=https,http' --proto-redir '=https' --max-redirs 5 \
+	# The installed package version from the apk database: no Xray run per download.
+	core="$(pkg_version "$CORE_PACKAGE" 2>/dev/null)" || core=""
+	[ -z "$core" ] || agent="$agent core/$core"
+	set -- -fsSLg --proto '=https' --proto-redir '=https' --max-redirs 5 \
 		--max-filesize "$max" --connect-timeout 15 \
-		-A "xraywrt/$PKG_VERSION"
+		-A "$agent"
 	case "$timeout" in
-	core) set -- "$@" --speed-limit 2048 --speed-time 60 --retry 2 ;;
+	# A trickling server must not hold the core lock for ever.
+	core) set -- "$@" --speed-limit 2048 --speed-time 60 --retry 2 --max-time 1800 ;;
 	# Geodata runs under the runtime lock: a slow server must not hold it for ever.
 	# No --retry: the cap is per attempt and the caller already tries every route.
 	geodata) set -- "$@" --speed-limit 2048 --speed-time 60 --max-time 1800 ;;
 	*) set -- "$@" --max-time "$timeout" ;;
 	esac
-	# Subscriptions ask for Xray JSON (spec 5.3).
-	[ "$device" != 1 ] || set -- "$@" -H "Accept: application/json"
-	# Device headers identify the router to the provider; only over HTTPS.
-	case "$device:$url" in
-	1:https://*)
-		set -- "$@" -H "x-hwid: $(device_hwid)" -H "x-device-os: OpenWrt" \
-			-H "x-ver-os: $(device_os_version)" -H "x-device-model: $(device_model)"
-		;;
-	esac
-	curl "$@" -D "$headers" -o "$out" "$url" 2>/dev/null || rc=$?
-	FETCH_HTTP_STATUS="$(awk '/^HTTP\// { s = $2 } END { print s }' "$headers" 2>/dev/null)"
-	[ -n "$FETCH_HDR" ] || rm -f "$headers"
-	size=""
-	[ -f "$out" ] && size="$(wc -c <"$out" | tr -d ' ')"
-	if [ "$rc" -eq 63 ] || { is_uint "$size" && [ "$size" -gt "$max" ]; }; then
-		FETCH_ERROR=too_large
-	elif [ "$rc" -eq 22 ]; then
-		FETCH_ERROR="http_$FETCH_HTTP_STATUS"
-	elif [ "$rc" -ne 0 ]; then
-		FETCH_ERROR=network
+	# ulimit -f counts 512-byte blocks in ash; +2 leaves slack, the size check below is exact.
+	if fetch_curl_encoding; then
+		set -- "$@" --compressed
+		fsize=$((max / 512 + 2))
 	fi
+	# Subscriptions ask for Xray JSON (spec 5.3).
+	[ "$device" != 1 ] || set -- "$@" --suppress-connect-headers -H "Accept: application/json"
+	# Device headers identify the router to the provider.
+	[ "$device" != 1 ] || set -- "$@" -H "x-hwid: $(device_hwid)" -H "x-device-os: OpenWrt" \
+		-H "x-ver-os: $(device_os_version)" -H "x-device-model: $(device_model)"
+	while :; do
+		rc=0
+		# Ignored SIGXFSZ: curl stops with a write error, leaving a file over max for the size check.
+		( [ -z "$fsize" ] || { ulimit -f "$fsize"; trap '' XFSZ; }; curl "$@" -D "$headers" -o "$out" "$url" ) 2>/dev/null || rc=$?
+		FETCH_HTTP_STATUS="$(awk '/^HTTP\// { s = $2 } END { print s }' "$headers" 2>/dev/null)"
+		size=""
+		[ -f "$out" ] && size="$(wc -c <"$out" | tr -d ' ')"
+		FETCH_ERROR=""
+		if [ "$rc" -eq 63 ] || { is_uint "$size" && [ "$size" -gt "$max" ]; }; then
+			FETCH_ERROR=too_large
+		elif [ "$rc" -eq 22 ]; then
+			FETCH_ERROR="http_$FETCH_HTTP_STATUS"
+		# The URL is https (checked above), so curl's unsupported protocol is a redirect to another scheme.
+		elif [ "$rc" -eq 1 ]; then
+			FETCH_ERROR=invalid_url
+		elif [ "$rc" -ne 0 ]; then
+			FETCH_ERROR=network
+		fi
+		# The core may be down or its route broken: retry once outside Xray so
+		# updates can still repair the router. Without our nft table nothing is
+		# intercepted and a retry cannot help.
+		if [ "$FETCH_ERROR" != network ] || [ -n "$direct" ] || ! nft_active ||
+			! direct="$(fetch_direct_resolve "$url")"; then
+			break
+		fi
+		log "Download from $(url_host "$url") failed; retrying directly"
+		set -- "$@" --local-port "$ROUTER_DIRECT_PORTS"
+		[ "$direct" = literal ] || set -- "$@" --resolve "$direct"
+	done
+	[ -n "$FETCH_HDR" ] || rm -f "$headers"
 	[ -z "$FETCH_ERROR" ] && return 0
 	rm -f "$out"
 	return 1
 }
 
-# check-ip: the router's own exit address (the browser may use another VPN).
-# Prints {"ip": ..., "country": ...} or fails with a coded error.
-check_ip_json() {
-	local body="$PKG_TMP_DIR/check-ip.$$" ip="" country=""
+# fetch_direct_resolve <url>: curl --resolve value from the WAN DNS servers (router
+# dport 53 is never sent to Xray), or "literal" for an address URL.
+# shortcut: a redirect to another host resolves via dnsmasq (works for dns_bypass_hosts only),
+# upgrade if a fallback download must follow redirects across hosts.
+fetch_direct_resolve() {
+	local host="" port="" rest="${1#*://}" server="" addr=""
 
-	ensure_dir "$PKG_TMP_DIR" || return 1
-	if http_fetch https://ipinfo.io/json "$body" 4096 10 0; then
-		ip="$(xraywrt-json get ip empty "$body" 2>/dev/null)"
-		country="$(xraywrt-json get country empty "$body" 2>/dev/null)"
+	host="$(url_host "$1")"
+	if is_ipv4 "$host" || is_ipv6 "$host"; then
+		echo literal
+		return 0
 	fi
-	rm -f "$body"
-	case "$ip" in '' | *[!0-9A-Fa-f:.]*) ip="" ;; esac
-	case "$country" in [A-Za-z][A-Za-z]) ;; *) country="" ;; esac
-	[ -n "$ip" ] && [ -n "$country" ] || {
-		err_code check_ip 'Could not check: the check site is unavailable.'
-		return 1
-	}
-	xraywrt-json build object --arg ip "$ip" --arg country "$country"
+	rest="${rest%%[/?#]*}"
+	rest="${rest##*@}"
+	case "$rest" in
+	\[*\]:*) port="${rest##*\]:}" ;;
+	\[*) ;;
+	*:*) port="${rest##*:}" ;;
+	esac
+	[ -n "$port" ] || port=443
+	for server in $(dns_wan_servers); do
+		addr="$(nslookup "$host" "$server" 2>/dev/null | awk '
+			/^Name:/ { name = 1; next }
+			name && /^Address/ { sub(/^Address[^:]*:[[:space:]]*/, ""); if (index($0, ":")) { if (v6 == "") v6 = "[" $0 "]" } else if (v4 == "") v4 = $0 }
+			END { print (v4 != "" ? v4 : v6) }')"
+		[ -z "$addr" ] || {
+			echo "$host:$port:$addr"
+			return 0
+		}
+	done
+	return 1
 }
 
-# github_routes <url>: <url>, then a https://github.com/ URL behind each
-# GITHUB_PROXIES host (spec 4.1). Only for bodies checked against a hash.
+# All publisher URLs precede proxies; mirrors serve the first URL's filename.
 github_routes() {
-	local proxy=""
+	local proxy="" url="" first="${1%%
+*}"
 
 	printf '%s\n' "$1"
-	case "$1" in https://github.com/*) ;; *) return 0 ;; esac
-	for proxy in $GITHUB_PROXIES; do
-		printf 'https://%s/%s\n' "$proxy" "$1"
-	done
+	while IFS= read -r url; do
+		case "$url" in https://github.com/*) ;; *) continue ;; esac
+		for proxy in $GITHUB_PROXIES; do
+			printf 'https://%s/%s\n' "$proxy" "$url"
+		done
+	done <<EOF
+$1
+EOF
+	update_mirror_routes "${first##*/}"
 }
 
-# Latest release tag without the GitHub API (blocked or rate-limited):
-# github.com redirects /releases/latest to /releases/tag/<tag>.
-github_latest_tag() {
-	local url=""
-
-	url="$(curl -fsS -o /dev/null --connect-timeout 15 --max-time 30 \
-		-w '%{redirect_url}' "https://github.com/$1/releases/latest" 2>/dev/null)" || return 1
-	case "$url" in
-	*/releases/tag/?*) echo "${url##*/releases/tag/}" ;;
-	*) return 1 ;;
-	esac
+update_mirror_routes() {
+	local base=""
+	while IFS= read -r base; do
+		[ -z "$base" ] || printf '%s/%s\n' "$base" "$1"
+	done <<EOF
+${UPDATE_MIRRORS:-}
+EOF
 }

@@ -36,7 +36,7 @@ geodata_journal_stage() { [ "$1" != committed ] || return 1; real_journal_stage 
 assert_false 'commit-record failure is not success' geodata_install_file "$upload" unused.dat >"$tmpdir/result" 2>"$tmpdir/error"
 assert_file_contains "$tmpdir/error" '[E:geodata_finalize]' 'finalization failure explains the recovery action'
 assert_file_contains "$tmpdir/error" 'may restore the previous files' 'finalization failure warns that publication may be undone'
-assert_eq published "$(head -n1 "$XRAY_SHARE_DIR/.geodata-transaction")" 'failed commit keeps recovery journal'
+assert_eq prepare "$(head -n1 "$XRAY_SHARE_DIR/.geodata-transaction")" 'failed commit keeps recovery journal'
 assert_eq old "$(cat "$XRAY_SHARE_DIR/unused.dat.old")" 'failed commit keeps distinct old bytes'
 assert_eq new "$(cat "$XRAY_SHARE_DIR/unused.dat")" 'error does not pretend publication was rejected'
 assert_false 'finalization failure releases candidate RAM' test -e "$GEODATA_TMP_DIR/assets"

@@ -34,16 +34,8 @@
 set -euo pipefail
 
 # SDK metadata
-# shellcheck disable=SC2034
-SDK_TARGET="x86"
-# shellcheck disable=SC2034
-SDK_SUBTARGET="64"
-# shellcheck disable=SC2034
-SDK_ARCH="x86-64"
 SDK_VERSION="25.12.6"
 SDK_GCC="14.3.0"
-# shellcheck disable=SC2034
-SDK_ARCHIVE_SIZE=285832189
 SDK_SHA256="1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc"
 PKG_EXT="apk"
 SDK_DIR_NAME="openwrt-sdk-${SDK_VERSION}-x86-64_gcc-${SDK_GCC}_musl.Linux-x86_64"
@@ -152,9 +144,6 @@ ensure_docker_image() {
 		log_info "Building Linux SDK Docker image (${DOCKER_IMAGE})..."
 		local dockerfile="${REPO_ROOT}/Dockerfile.sdk"
 		if [[ ! -f "$dockerfile" ]]; then
-			dockerfile="${SCRIPT_DIR}/Dockerfile.sdk"
-		fi
-		if [[ ! -f "$dockerfile" ]]; then
 			log_err "Dockerfile.sdk not found at ${dockerfile}"
 			exit 1
 		fi
@@ -252,16 +241,13 @@ run_build_docker() {
 		# The core recipe needs its build variables; only `core` builds it.
 		rm -rf package/xraywrt-core
 		mkdir -p package/luci-app-xraywrt/tools
-		rsync -a --delete /workspace/Makefile package/luci-app-xraywrt/
-		rsync -a --delete /workspace/tools/harden.sed package/luci-app-xraywrt/tools/
+		rsync -a --delete --chmod=Dgo+rx,Fgo+r /workspace/Makefile package/luci-app-xraywrt/
+		rsync -a --delete --chmod=Dgo+rx,Fgo+r /workspace/tools/harden.sed package/luci-app-xraywrt/tools/
 		if [ -d /workspace/rootfs ]; then
-			rsync -a --delete /workspace/rootfs package/luci-app-xraywrt/
-			# Ensure removed Ace assets do not persist in SDK build tree
-			rm -rf package/luci-app-xraywrt/rootfs/www/luci-static/resources/xraywrt/ace.js \
-			       package/luci-app-xraywrt/rootfs/www/luci-static/resources/view/xraywrt/ace
+			rsync -a --delete --chmod=Dgo+rx,Fgo+r /workspace/rootfs package/luci-app-xraywrt/
 		fi
 		if [ -d /workspace/po ]; then
-			rsync -a --delete /workspace/po package/luci-app-xraywrt/
+			rsync -a --delete --chmod=Dgo+rx,Fgo+r /workspace/po package/luci-app-xraywrt/
 		else
 			rm -rf package/luci-app-xraywrt/po
 		fi
@@ -335,9 +321,13 @@ run_build_core_docker() {
 		log_err "usage: ./tools/build-sdk.sh core <binary> <version> <license-file>..."
 		exit 1
 	fi
-	local input="${REPO_ROOT}/.build/core-input" version="${CORE_ARGS[1]}" file="" arch="" apk=""
+	local input="${REPO_ROOT}/.build/core-input" version="${CORE_ARGS[1]}" release=1 file="" arch="" apk=""
 	local -a archs=()
 	read -r -a archs <<<"$CORE_ARCH"
+	# A packaging fix of the same core is <version>-r2.
+	if [[ "$version" =~ ^(.+)-r([1-9][0-9]*)$ ]]; then
+		version="${BASH_REMATCH[1]}" release="${BASH_REMATCH[2]}"
+	fi
 	if [[ ! "$version" =~ ^[0-9][A-Za-z0-9._+~]*$ ]]; then
 		log_err "invalid core version: ${version}"
 		exit 1
@@ -362,6 +352,8 @@ run_build_core_docker() {
 	# shellcheck disable=SC2016
 	run_in_docker_container '
 		set -euo pipefail
+		release="$1"
+		shift
 		cd "${CONTAINER_SDK_DIR}"
 		rm -rf package/xraywrt-core
 		mkdir -p package/xraywrt-core
@@ -382,7 +374,7 @@ EOF
 		for arch in "$@"; do
 			find bin/packages/ -type f -name "xraywrt-core-$0-r*.apk" -delete 2>/dev/null || true
 			make -C package/xraywrt-core clean TOPDIR="$PWD" CORE_VERSION="$0" CORE_ARCH="$arch"
-			make -C package/xraywrt-core compile TOPDIR="$PWD" CORE_VERSION="$0" CORE_ARCH="$arch" \
+			make -C package/xraywrt-core compile TOPDIR="$PWD" CORE_VERSION="$0" PKG_RELEASE="$release" CORE_ARCH="$arch" \
 				CORE_BIN=/workspace/.build/core-input/xray CORE_LICENSES="$licenses"
 			pkg="$(find bin/packages/ -type f -name "xraywrt-core-$0-r*.apk" | head -n 1)"
 			[ -n "$pkg" ] || { echo "Error: xraywrt-core package for $arch not found in bin/packages/" >&2; exit 1; }
@@ -392,7 +384,7 @@ EOF
 			echo "Copied: $(basename "$pkg") -> dist/xraywrt-core_${version}_${arch}.apk"
 		done
 		rm -rf package/xraywrt-core
-	' "$version" "${archs[@]}"
+	' "$version" "$release" "${archs[@]}"
 
 	for arch in "${archs[@]}"; do
 		apk=""
@@ -429,7 +421,7 @@ run_test() {
 		-v "${REPO_ROOT}:/workspace:ro" \
 		-w /workspace \
 		"${TEST_IMAGE}" \
-		bash tests/run.sh "$@"
+		bash tests/run.sh
 }
 
 run_clean() {
@@ -459,12 +451,12 @@ Usage:
 
 Commands:
   build          Build luci-app-xraywrt and luci-i18n-xraywrt-ru packages (default)
-  core <binary> <version> <license-file>...
+  core <binary> <version>[-r<release>] <license-file>...
                  Package a prebuilt core binary as xraywrt-core for each apk
                  architecture in CORE_ARCH (default: aarch64_generic
                  aarch64_cortex-a53 aarch64_cortex-a72 aarch64_cortex-a76;
                  x86_64 only for the VM); dist/ gets
-                 xraywrt-core_<version>-r1_<arch>.apk per architecture and
+                 xraywrt-core_<version>-r<release>_<arch>.apk (default -r1) per architecture and
                  their lines in dist/SHA256SUMS-core (upload all to the release)
   test           Run full Linux test suite (bash tests/run.sh) in native test container
   prepare        Ensure archive, Docker image, Docker volume, and feeds cache
@@ -550,7 +542,7 @@ case "$COMMAND" in
 		run_build_core_docker
 		;;
 	test)
-		run_test "$@"
+		run_test
 		;;
 	clean)
 		run_clean

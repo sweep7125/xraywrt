@@ -5,62 +5,80 @@
 ## Configuration and subscriptions
 
 XrayWRT needs native Xray JSON with outbounds. YAML and share links are not
-supported. On **Subscription**, enter a JSON subscription URL and press
+supported. On **Subscriptions**, enter a JSON subscription URL and press
 **Connect**. You can save several subscriptions and select **Use** to switch;
 only one is active and configurations are not merged. Each subscription keeps
 its own rules and server choice. Automatic updates cover the active subscription.
+After a successful update, XrayWRT saves the last link in the initial sequence
+of permanent redirects (301 or 308). Temporary redirects do not change the link.
 
-Alternatively, enter your own JSON under **Advanced → Xray config**.
+Alternatively, enter your own JSON under **Advanced → Xray configuration → Open editor**.
 Subscription updates replace the current `config.json`; its previous version is
 kept as `config.json.bak` and can be restored in the editor. Review your config
-before switching or updating. Subscription safety filtering restricts listeners;
-manual configurations are your responsibility. Deleting the last subscription
-keeps its configuration as manual config, without subscription-only filtering.
+before switching or updating. Subscriptions keep loopback listeners, but network and file listeners, TUN,
+non-local metrics and log file paths are removed. The provider's log level stays
+in effect unless you override it in **Advanced**. Manual configurations
+are your responsibility. Deleting the last subscription
+removes its configuration and its settings return to defaults: the router gets
+the default configuration of a fresh install, which sends all traffic direct.
+A provider can set `xraywrt.hide-config` to `true` to hide the JSON, its editor and the configuration part of reports in LuCI; it is ignored while no subscription is active. Logs and error text from the core are not filtered. This is UI privacy only, and root can still read the files. If any profile requests this or the privacy check fails, the entire source is protected from viewing and editing.
 Treat subscription links as secrets: a LuCI read-only user may read stored links.
+Subscriptions, URL lists and rule databases download only over `https://`. A saved `http://` link keeps its installed configuration or list, but updating it fails until you replace the link.
+A subscription response without servers (only stub addresses such as `0.0.0.0` or `127.0.0.1`) is refused and the current configuration is kept.
 
-If a subscription contains multiple profiles, select one on Home. The provider's
+If a subscription contains multiple profiles, select one on Home. A provider-pinned
+profile is read-only. When available, **Choose server** appears below the profile. The provider's
 routing and balancers decide where traffic goes; XrayWRT does not create its own
 server selector. Home can show a dropdown to pin an available provider balancer
-to a server. A pinned server has no automatic fallback if it fails; choose Auto
+to a server. A pinned server has no automatic fallback if it fails; choose **Automatic**
 to return control to the balancer.
 
 ## Traffic and rules
 
-On **What goes via VPN**, choose a traffic mode and save it:
+On **Rules**, select **From subscription: …** to follow the subscription or choose a mode. Press **Save & Apply** to save changes:
 
-- **proxy-first** sends client traffic to the core except direct rules and devices.
-- **direct-first** sends selected traffic and devices to the core; other traffic
-  goes direct. Provider rules still determine the core's outbound.
+- **Core** (`core`) sends client traffic to the core except direct rules and devices.
+- **Fake-IP** (`fake-ip`) sends fake addresses, selected addresses and selected devices
+  to Xray. Other traffic goes direct. This mode requires both a FakeDNS server and
+  a regular DNS server in the configuration. Without them, applying it fails.
 
-**My rules** is an ordered list of sites and addresses. Put one entry per line,
-followed by a target:
+Saved modes are migrated on upgrade. Subscriptions may still use `proxy-first`
+for Core and `direct-first` for Fake-IP.
+
+**Sites and IP addresses** is an ordered list of sites and addresses. Put one entry per line,
+optionally followed by a target. In both modes, omitting the target is the same as
+writing `core`: the subscription rules decide. This applies to sites, IP addresses,
+subnets and address list URLs. In **Core**, traffic already follows the
+subscription rules, so these entries usually change little. Use `direct` for exceptions:
 
 ```text
 example.com direct
+geosite:youtube
 example.org core
 203.0.113.0/24 my-server
 ```
 
 IP and subnet `direct` rules bypass the core for real-IP traffic, regardless of DNS mode.
-Intercepted client traffic matching a site `direct` rule can be handled by Xray
-and use the provider's unique `DIRECT` outbound when available. That outbound may
-itself chain through a proxy, including for Fake-IP.
-Otherwise XrayWRT uses its own direct outbound.
-`core` lets the configuration choose, and a server or balancer tag selects that target. Available tags appear under the list. The first
+The direct exit is chosen as described in [Provider standard](#provider-standard).
+That outbound may itself chain through a proxy. Without a direct exit,
+both modes still work, but XrayWRT skips `direct` lines in **Sites and IP addresses**.
+Direct devices then use normal VPN routing for Fake-IP sites. XrayWRT
+reserves socket mark `0x10000000` to keep core traffic out of interception.
+`core` lets the configuration choose, and a server or balancer tag selects that target. Available tags appear under the list unless the provider hides the configuration. In that case, ask the provider for the tags and type them as usual. The first
 matching emitted Xray site route wins. An unqualified site `core` rule does not
 stop later overlapping rules with different site matchers; avoid that overlap
 when the provider should decide. Bare address lists keep direct bypasses ahead of
 overlapping addresses. With address selectors, the first matching personal
 address rule wins. Provider direct and device bypasses still apply. If a tag
-disappears, affected rules are skipped
-and Home warns. Domain recognition can depend on provider sniffing; encrypted DNS
+disappears, affected rules are skipped. Home warns unless the provider hides
+the configuration. Domain recognition can depend on provider sniffing; encrypted DNS
 or handshakes can limit it. Remote list URLs contain addresses, not site names.
 
 Append `;ports`, `;ports;tcp`, or `;ports;udp` to a site, IP address, subnet, or list
-URL to match destination ports and transport. Qualified sites use `direct` or a
+URL to match destination ports and transport. Qualified sites require an explicit `direct` or
 named target, not `core`. They apply only to traffic already intercepted and
 recognized by Xray; they do not add FakeDNS or capture traffic themselves. In
-direct-first mode use an address or subnet for exact capture. The `regexp:` form
+fake-ip mode use an address or subnet for exact capture. The `regexp:` form
 does not support qualifiers: semicolons remain part of the expression. For example,
 `203.0.113.0/24;443;udp direct` bypasses only UDP destination port 443.
 Use `;80,443,8000-8080` for several ports or ranges, and `;;udp` for UDP on any
@@ -68,45 +86,158 @@ port. Without a protocol, a port selector matches TCP and UDP. A remote row
 inherits missing qualifiers from the URL, keeps its explicit ports, and is
 skipped if its explicit protocol conflicts with the URL's protocol.
 
-Device lists accept IP or MAC addresses. A changing private Wi-Fi MAC may stop
+Choose the address type before selecting a device: selecting it adds the address to the editable list. If a MAC is unavailable, the picker adds the IP instead. Choosing IP when none is available adds nothing. A changing private Wi-Fi MAC may stop
 matching; keep it fixed for this network. MAC matching requires the same local
 network segment. IPv4 entries do not cover IPv6. Direct devices bypass the core for real-IP traffic regardless of DNS mode.
-Their Fake-IP traffic uses the selected `DIRECT` outbound.
+Their Fake-IP traffic uses the direct exit when available.
+Like provider domains, Sites and IP addresses rules allow real internal DNS lookups.
+Their FakeDNS copy answers only the address families of the provider's FakeDNS server; other lookups
+get real addresses, so with an IPv4-only FakeDNS keep client IPv6 blocking enabled (the fake-ip default).
+
+On **Advanced**, **Router** and **Connection settings** share one **Save & Apply** button.
+Under **Connection settings**, client IPv6 blocking (on by default) and Discord calls via VPN
+appear only in fake-ip. **Block QUIC for VPN traffic** rejects UDP/443 sent
+into Xray before Sites and IP addresses and provider rules. It defaults on. The subscription can set these defaults and
+you can override them. On the first upgrade, previously saved off values for QUIC and IPv6 blocking
+are treated as old defaults and cleared, even if chosen manually. Reapply off
+if needed. Saved on values and subsequent explicit choices are retained.
 
 ## DNS
 
-**Hijack DNS** in **Advanced → DNS** is off by default.
-Clients using the router as their DNS server still use its DNS path; encrypted DNS
-(DoH/DoT) can bypass redirection. Fake-IP uses IPv4 and mappings are lost when the core restarts.
+**Hijack DNS** in **Advanced** is on by default. The first upgrade clears stored off values, including manual choices. You can turn it off again afterward.
+Only packets that look like DNS queries on UDP port 53 are redirected to dnsmasq.
+TCP port 53, other UDP traffic and encrypted DNS (DoH/DoT) follow the normal
+traffic policy. Clients querying the router directly can still use TCP or UDP.
 
-Other query types such as TXT, SRV and MX are resolved through the configured DNS
-servers by default. **Forward other DNS queries** can disable this, or follow the
-subscription setting. A previously saved disabled setting stays disabled after an upgrade unless the subscription supplies a value that takes precedence. **Block HTTPS/SVCB queries** is off by default and can also
-follow the subscription setting. The core chooses the resolver. FakeDNS can return an empty answer for TXT and
-other queries when `disableFallbackIfMatch` is enabled; otherwise fallback may
-reach another DNS server. HTTPS/SVCB queries are blocked when FakeDNS is selected first.
+Without provider DNS, dnsmasq keeps its normal upstreams, even with site rules.
+Which DNS servers sites from Sites and IP addresses use is described in [Provider standard](#provider-standard).
+Provider pools are preserved in both modes. Without explicit pools, Ferrum uses
+`198.18.0.0/15` for `UseIPv4`, `2001:2::/48` for `UseIPv6`, or both for the
+default global `dns.queryStrategy`. A core restart loses the mappings.
+
+To avoid loops, localhost and 127.x resolvers use the first IPv4 WAN DNS server,
+and `::1` uses the first IPv6 server, on port 53. If necessary XrayWRT uses the
+other family. With neither available, configuration generation fails.
+
+For Xray DNS, the first provider routing rule that references a `dns` outbound
+selects it, regardless of port. Otherwise XrayWRT uses the first DNS outbound
+or adds a minimal one if none exists.
+
+When dnsmasq forwards to Xray, a service restart keeps forwarding in place.
+Queries may pause while Xray starts. Only Stop or uninstall restores normal DNS.
 
 A conflicting DNS server or global dnsmasq forward can prevent startup. Stop the
 other server or remove global forwards, and configure resolvers on WAN or in the
-Xray configuration. The watchdog can restore direct traffic after repeated DNS
-failures; XrayWRT is not a kill switch.
+Xray configuration. Interception stays in place through failures and restarts. The watchdog
+restarts a crashed or hung core; upstream outages can recover in place. Use Stop for direct access.
+After boot, or a Start following Stop, traffic stays direct until the configuration can be built; once it is built,
+traffic stays blocked even if Xray never becomes ready.
+The router's own downloads (subscription, updates, geodata, lists) go through Xray first; after a
+network error they retry once directly, resolved through the WAN DNS, so an update can still repair it.
+
+## Provider standard
+
+A provider configuration can name its parts for XrayWRT with standard tags (any letter case):
+
+- outbound `xwrt-direct`: the direct exit used for `direct` rules and direct devices;
+- DNS server `xwrt-dns-to-direct`: the local DNS server, reached without the proxy;
+- DNS server `xwrt-dns-to-proxy`: the DNS server reached through the proxy.
+
+A standard tag decides its part; XrayWRT does not guess it then. Without one:
+
+- the direct exit is the outbound tagged `direct` (any case and protocol), otherwise the first
+  tagged `freedom` that does not block all traffic with its `firewall` (or `finalRules`);
+- a DNS server is local DNS or DNS through the proxy by the first provider routing rule whose
+  `inboundTag` names the server's tag (or `dns.tag` for a server without one): the direct exit
+  makes it local DNS; an outbound that can be a proxy (not `freedom`, `blackhole`, `dns` or
+  `loopback`) or a balancer makes it DNS through the proxy. The first such server in the list is used.
+
+Without a direct exit, `direct` lines are skipped. The `xraywrt` block of the configuration
+sets XrayWRT options: `mode`, `dns-hijack`, `disable-quic`, `block-client-ipv6`, `discord-voice`,
+`lists-interval`, `proxy-ips`, `direct-ips`, `update-mirrors`, `hide-config`, `min-version` and `locked`
+(see [Provider locks](#provider-locks)). `_` may be written instead of `-` in these keys.
+`min-version` (a version such as `"0.3.0"`) is the oldest XrayWRT the subscription is made for:
+with an older app, **Home** shows a notice that links to **Updates**. The configuration is still
+installed and used, and the notice goes away once the app is updated.
+
+For each group of adjacent sites in Sites and IP addresses with the same target and no `;ports` or protocol, XrayWRT
+puts DNS servers in front of the provider's. They are copies of the provider's servers
+limited to these sites; the provider's own servers are not changed:
+
+- **Fake-IP**: `direct` sites use local DNS; a server or balancer tag uses FakeDNS, then DNS
+  through the proxy for the router's own lookups; `core` uses FakeDNS.
+- **Core** with a provider FakeDNS server and FakeDNS sniffing: `direct` sites use FakeDNS,
+  then local DNS; a tag uses FakeDNS, then DNS through the proxy; `core` adds nothing.
+- **Core** otherwise: `direct` uses local DNS, a tag uses DNS through the proxy, `core` adds nothing.
+
+The FakeDNS copy takes the first FakeDNS server of the configuration. If a needed server is not
+found, no copy is added; only `direct` sites in Fake-IP fall back to the first regular server without
+`domains` (or the first regular server). The copied server is the last one asked for these sites:
+if it is down, the name does not resolve instead of leaking to another server.
+IP addresses and qualified sites get routing rules only.
 
 ## Start, stop and update
 
-Use **Home** for Start, Stop and status. Stop lasts until reboot. Set **Advanced →
-Service → Start on boot** or use `service xraywrt enable` / `service xraywrt disable`
-to control autostart. Core updates are manual: choose **Updates → Update the core**
-or run `xraywrt core-update`. Subscriptions and remote lists have separate update
-controls. Core updates need free flash and RAM; check the Updates page first.
+Use **Home** for Start, Stop and status. Stop lasts until reboot. Set **Advanced → Router → Start on boot** or use `service xraywrt enable` / `service xraywrt disable`
+to control autostart.
+
+Choose **Updates → Check for updates → Install update** or run `xraywrt update-check`
+then `xraywrt update`. For background operations use `xraywrt job-start update-check`
+or `xraywrt job-start update`, then `xraywrt job-status <id>`. Only a newer or
+explicitly revoked version is replaced. The signed stable manifest pairs the app
+(including Russian if installed) with the packaged core. `xraywrt core-update` remains for installing a missing core. Check free
+flash and RAM. A stopped service stays stopped.
+
+**Updates** has a section for each kind of update, with its schedule, the last update and an
+update button. XrayWRT's own updates (app with core; **Check for updates**, **Install update**) come
+first, then the subscription and URL lists (**Update now**) and the rule databases (geodata; **Update rule
+databases** once the settings use such files). The subscription has only the checkbox
+**Update automatically**: on means the interval the subscription asks for (shown beside it); a
+subscription without an interval is not updated automatically. URL lists and rule databases
+default to **From subscription** (the provider's `lists-interval` and `geodata.cron`, router time; none means
+never; your own rule-database choice writes the cron at the router's cron minute). A changed router time zone reaches Xray after XrayWRT is restarted, because the core reads the zone when it starts. You can choose
+**Never**, **Daily**, **Every 3 days** or **Weekly** instead. App and core are set by
+you only (default **Never**; a provider cannot change it). An install runs in the 04:00 hour
+(router time, set the time zone) when the chosen interval has passed. A nightly check without
+installing always runs; **Home** then shows "XrayWRT update available". A router that is off
+at night catches up in any hour: an install once twice the interval has passed since the last
+one, a check once two days have passed since the last successful check. Outside the 04:00 hour,
+these catch-ups and the repair of a missing core run at most once a day. A provider may supply
+`xraywrt.update-mirrors` (one HTTPS base URL or an array of up to four, used only for the active
+subscription after the official sources). Every source is checked and the newest signed
+manifest is used, so a stale mirror cannot hold back updates.
+Old checkboxes migrate: subscription on is **From subscription**, off is **Never**; app and core
+on is **Daily**.
+
+### Provider locks
+
+A subscription may list `"locked": [...]` in its `xraywrt` block. Locked settings disappear from
+LuCI and your own values are ignored while that subscription is active; your own configuration
+has no locks. Values (locked only if the provider also sets them): `mode`, `dns_hijack`,
+`disable_quic`, `block_client_ipv6`, `discord_voice`, `core_log_level`, `subscription_interval`,
+`lists_interval` (`-` may be written instead of `_`). Rights: `geodata` hides the geodata schedule and your own rule databases;
+`rules` allows only `direct` Sites and IP addresses rules, direct URL lists and direct devices. Other rules stay saved
+but are not applied until you use an unlocked subscription. Start on boot, interfaces, Stop,
+the update buttons and the app and core schedule are never locked. Unknown keys are ignored with a warning.
+Mirrors cannot authorize packages: usign verifies the manifest and SHA-256
+verifies each APK. Older manifests are rejected.
+
+If a running service fails readiness, the updater tries to restore the previous
+package and skips that failed version in later automatic updates; a manual
+update tries it again. Network errors can be retried next night. App rollback needs a previously accepted manifest for the
+installed app; the first update without one reports a warning. Core rollback
+needs the recorded package in `/etc/xraywrt/core.json`; `xraywrt core-update --no-rollback`
+explicitly accepts that risk. When the rollback package cannot be downloaded, automatic
+updates wait; a manual update, or an update replacing a revoked version, continues without it.
 
 Before installing the app APK directly, update any existing core to
-`xraywrt-core` `0.27.1-r1` or newer. The installer checks a manually installed
-core before updating the app; update an older one first. The app uses the core
+`xraywrt-core` `0.29.0-r1` or newer. Only the packaged core is supported. The app uses the core
 API through a private Unix socket.
 
 Geodata is supplied by the configuration or by you, not bundled. Add a rule
 database on Updates if a configuration requires one. Downloaded geodata has no
-checksum; use a source you trust. After sysupgrade, reinstall the app and core;
+checksum; use a source you trust. When GitHub is unreachable, public GitHub proxies
+(gh-proxy.com, ghproxy.net) may serve rule databases hosted on GitHub. After sysupgrade, reinstall the app and core;
 configuration and lists are retained by the package backup settings.
 
 ## Install from local files
@@ -123,39 +254,27 @@ authenticate their source.
 Copy files to `/tmp`, for example using `scp -O`, then run on the router:
 
 ```sh
-apk update && apk add luci-base cgi-io ucode ucode-mod-fs nftables kmod-nft-tproxy curl ca-bundle
+apk update && apk add luci-base cgi-io ucode ucode-mod-fs nftables kmod-nft-tproxy curl ca-bundle usign
 apk add --allow-untrusted /tmp/luci-app-xraywrt*.apk /tmp/xraywrt-core_*.apk
 # Optional Russian UI:
 apk add --allow-untrusted /tmp/luci-i18n-xraywrt-ru*.apk
 apk add luci-i18n-base-ru
 ```
 
-Remove transferred APKs from `/tmp` afterward to free RAM. A manually installed
-core may lack a verified rollback package; the updater asks before continuing
-without a backup. Confirm only if you accept the recovery risk.
+Remove transferred APKs from `/tmp` afterward to free RAM. A locally installed
+core APK may lack a verified rollback package; automatic updates stop rather than continue
+without a backup. Use the explicit CLI option above only if you accept the recovery risk.
 
 ## NetBird
 
-On a Cudy WR3000S v1, starting NetBird 0.81.4 with its default routing set
-`net.ipv4.conf.all.src_valid_mark=1`. HTTPS through Xray using FakeIP timed out,
-while direct HTTPS and DNS still worked. Both direct-first and proxy-first use
-the same IPv4 traffic interception, so either mode can be affected. The LuCI
-option to route outgoing NetBird traffic through VPN controls NetBird's own
-connections. The conflict can occur even with that option off.
-
-`NB_USE_LEGACY_ROUTING=true` in the NetBird service environment is a possible
-workaround. In NetBird 0.81.4 it skips setting `src_valid_mark` and changes
-how NetBird routes traffic. We have yet to verify remote access or exit nodes
-with this setting on OpenWrt.
-[NetBird settings](https://docs.netbird.io/client/environment-variables#networking-and-routing)
-· [NetBird 0.81.4 source](https://github.com/netbirdio/netbird/blob/v0.81.4/client/internal/routemanager/systemops/systemops_linux.go#L91)
+Running NetBird on the same router as XrayWRT is not supported.
 
 ## If internet is lost
 
 1. Open LuCI at your router address and choose **Services → XrayWRT → Home → Stop**,
    or run `service xraywrt stop` over SSH.
 2. Stop removes XrayWRT DNS redirection and routing policy, restoring direct access.
-3. Check **Help** or run `logread -e xraywrt`. **Copy summary** leaves out all
+3. Check **Help → Technical details → System log** or run `logread -e xraywrt`. **Copy summary** leaves out all
    lists, configuration and raw log lines. **Download detailed report** saves a
    local text file with settings, personal rules, the current runtime config if
    available, and up to 1,000 recent XrayWRT and Xray log lines at any recorded
@@ -172,14 +291,13 @@ stops the service and clears its network policy. Configuration, lists and UCI
 settings remain for reinstall. `xraywrt uninstall` performs cleanup but does not
 remove the packages.
 
-### Discord Voice
+### Discord calls via VPN
 
-Advanced → Routing offers Discord Voice, off by default. When a subscription
+Advanced offers Discord calls via VPN, off by default. When a subscription
 sets `xraywrt.discord-voice`, the menu offers **From subscription**, **Enabled**
-and **Disabled**. With the flag absent, it shows a checkbox. **Block HTTPS/SVCB
-queries** works the same way with `xraywrt.block-https-svcb`.
+and **Disabled**. With the flag absent, it shows a checkbox.
 
-Discord Voice applies only in direct-first mode. It sends detected IPv4 discovery
+Discord calls via VPN applies only in **Fake-IP** mode. It sends detected IPv4 discovery
 traffic from selected client interfaces to Xray, which picks the route. Device
 and address rules still apply. Detection requires conntrack accounting
 (`net.netfilter.nf_conntrack_acct=1`) and may miss some calls.

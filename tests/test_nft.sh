@@ -167,10 +167,7 @@ ROUTES
 sed -i '1i default via 10.0.2.2 dev eth1' "$tmpdir/routes.4"
 
 
-LIST_DIR="$tmpdir/lst"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src.txt"
-POLICY_CACHE_DIR="$tmpdir/cache"
+setup_list_paths "$tmpdir"
 lists_ensure_files
 (
  unset SETTINGS_LOADED
@@ -182,7 +179,7 @@ lists_ensure_files
 )
 fake_uci_reset
 settings_load
-POLICY_MODE=direct-first
+POLICY_MODE=fake-ip
 out="$tmpdir/ruleset.nft"
 
 # Legacy bare personal rules and port selectors in the provider list.
@@ -197,7 +194,7 @@ render() {
 
 # A single apply must hash the same accounting snapshot that it renders.
 (
- DISCORD_VOICE=1 POLICY_MODE=direct-first
+ DISCORD_VOICE=1 POLICY_MODE=fake-ip
  mkdir -p "$ROUTE_PROC_ROOT/sys/net/netfilter"
  echo 0 >"$ROUTE_PROC_ROOT/sys/net/netfilter/nf_conntrack_acct"
  before="$(nft_input_hash)"
@@ -210,6 +207,17 @@ render() {
  assert_file_not_contains "$out" 'ct original packets 1' 'renderer uses same captured accounting state'
 )
 pass 'Discord Voice readiness is fingerprinted consistently'
+
+(
+ PROFILE_FILE="$tmpdir/source-profile"
+ printf 'mode core\nsource aaa\n' >"$PROFILE_FILE"
+ before="$(nft_input_hash)"
+ printf 'mode core\nsource bbb\n' >"$PROFILE_FILE"
+ assert_eq "$before" "$(nft_input_hash)" 'profile source digest is not an nft input'
+ printf 'mode fake-ip\nsource bbb\n' >"$PROFILE_FILE"
+ [ "$before" != "$(nft_input_hash)" ] || fail 'profile policy change must change nft input fingerprint'
+)
+pass 'nft fingerprint ignores the profile source record'
 
 # The classifier is default-off and follows explicit policy decisions.
 (
@@ -237,10 +245,10 @@ pass 'Discord Voice readiness is fingerprinted consistently'
  echo 0 >"$ROUTE_PROC_ROOT/sys/net/netfilter/nf_conntrack_acct"
  render
  assert_file_not_contains "$out" 'ct original packets 1' 'missing accounting skips only detector'
- POLICY_MODE=proxy-first
+ POLICY_MODE=core
  render
- assert_file_not_contains "$out" 'ct original packets 1' 'proxy-first is unchanged'
- assert_file_not_contains "$out" 'ct mark & 0x01000000' 'proxy-first excludes continuation'
+ assert_file_not_contains "$out" 'ct original packets 1' 'core is unchanged'
+ assert_file_not_contains "$out" 'ct mark & 0x01000000' 'core excludes continuation'
 )
 pass 'Discord Voice scope, ordering, accounting and off state'
 
@@ -250,16 +258,16 @@ pass 'Discord Voice scope, ordering, accounting and off state'
  RULES_FILE="$tmpdir/selector-rules"
  : >"$RULES_FILE"
  printf 'profile-schema 1\nhas proxy-ips\nhas direct-ips\nproxy-ip 203.0.113.41;4567;udp\nproxy-ip 2001:db8::41;;tcp\ndirect-ip 203.0.113.42;4567;udp\ndirect-ip 2001:db8::42;;tcp\n' >"$PROFILE_FILE"
- for POLICY_MODE in direct-first proxy-first; do
+ for POLICY_MODE in fake-ip core; do
   render
-  if [ "$POLICY_MODE" = direct-first ]; then
-   assert_file_contains "$out" 'ip daddr { 203.0.113.41 } meta l4proto udp th dport { 4567 }' 'direct-first IPv4 UDP mark'
-   assert_file_contains "$out" 'ip6 daddr { 2001:db8::41 } meta l4proto tcp' 'direct-first IPv6 TCP mark'
-   assert_file_not_contains "$out" '203.0.113.42 } meta l4proto' 'direct-first ignores provider direct selector'
+  if [ "$POLICY_MODE" = fake-ip ]; then
+   assert_file_contains "$out" 'ip daddr { 203.0.113.41 } meta l4proto udp th dport { 4567 }' 'fake-ip IPv4 UDP mark'
+   assert_file_contains "$out" 'ip6 daddr { 2001:db8::41 } meta l4proto tcp' 'fake-ip IPv6 TCP mark'
+   assert_file_not_contains "$out" '203.0.113.42 } meta l4proto' 'fake-ip ignores provider direct selector'
   else
-   assert_file_contains "$out" 'ip daddr { 203.0.113.42 } meta l4proto udp th dport { 4567 } return' 'proxy-first IPv4 UDP bypass'
-   assert_file_contains "$out" 'ip6 daddr { 2001:db8::42 } meta l4proto tcp return' 'proxy-first IPv6 TCP bypass'
-   assert_file_not_contains "$out" '203.0.113.41 } meta l4proto' 'proxy-first ignores provider proxy selector'
+   assert_file_contains "$out" 'ip daddr { 203.0.113.42 } meta l4proto udp th dport { 4567 } return' 'core IPv4 UDP bypass'
+   assert_file_contains "$out" 'ip6 daddr { 2001:db8::42 } meta l4proto tcp return' 'core IPv6 TCP bypass'
+   assert_file_not_contains "$out" '203.0.113.41 } meta l4proto' 'core ignores provider proxy selector'
   fi
  done
  pass 'full ruleset preserves selector families and mode applicability'
@@ -275,31 +283,64 @@ test_ordered_personal_addresses() {
  mkdir -p "$POLICY_CACHE_DIR"
  printf '198.51.100.1;;udp\n2001:db8::43;;tcp\n' >"$(lists_cache_file https://lists.example/selectors)"
  printf 'fd00::10\n' >"$DIRECT_SRC_LIST_FILE"
- for POLICY_MODE in direct-first proxy-first; do
+ for POLICY_MODE in fake-ip core; do
   render
   action='return'
-  [ "$POLICY_MODE" != direct-first ] || action="meta mark set meta mark | $NFT_INTERCEPT_MARK return"
+  [ "$POLICY_MODE" != fake-ip ] || action="meta mark set meta mark | $NFT_INTERCEPT_MARK return"
   assert_eq "$(printf '%s\n' "ip daddr { 192.0.2.1/32 } meta l4proto udp th dport { 443 } $action" 'ip daddr { 192.0.2.1 } accept' 'ip6 daddr { 2001:db8::42 } meta l4proto tcp th dport { 80-90 } accept' "ip6 daddr { 2001:db8::42 } meta l4proto { tcp, udp } $action" 'ip daddr { 198.51.100.1 } accept' "ip daddr { 198.51.100.1 } meta l4proto udp th dport { 4567 } $action")" \
    "$(sed -n 's/^add rule inet xraywrt personal_addresses //p' "$out")" "$POLICY_MODE ordered IPv4/IPv6 selector actions"
   for chain in prerouting_policy mangle_output; do
    assert_file_contains "$out" "$chain jump personal_addresses" "$POLICY_MODE/$chain executes personal policy"
-   if [ "$POLICY_MODE" = proxy-first ]; then
+   if [ "$POLICY_MODE" = core ]; then
     assert_true "$chain provider bypass remains first" awk -v chain="$chain" '
      $5 == chain && /ip daddr @direct_dst return/ { bypass = NR }
      $5 == chain && /jump personal_addresses/ { own = NR }
      END { exit !(bypass && own > bypass) }' "$out"
    fi
   done
-  if [ "$POLICY_MODE" = proxy-first ]; then
+  if [ "$POLICY_MODE" = core ]; then
    assert_true 'direct-device bypass precedes personal rules' awk '
     $5 == "prerouting_policy" && /jump personal_addresses/ { own = NR }
     $5 == "prerouting_policy" && /ip6 saddr @direct_src6 goto direct_device_policy/ { dev = NR }
     END { exit !(own && dev && dev < own) }' "$out"
   fi
  done
+ printf 'skip-direct 1\n' >>"$PROFILE_FILE"
+ render
+ assert_file_not_contains "$out" 'personal_addresses ip daddr { 192.0.2.1 } accept' 'ordered personal direct skipped'
+ assert_file_contains "$out" 'personal_addresses ip daddr { 192.0.2.1/32 } meta l4proto udp' 'named rule remains'
+ printf '198.51.100.1 direct\n' >"$RULES_FILE"
+ render
+ assert_file_not_contains "$out" '198.51.100.1' 'plain personal direct skipped'
+ assert_file_contains "$out" '192.0.2.0/24' 'provider direct list remains'
 }
 test_ordered_personal_addresses
 pass 'personal selectors run in file order in both modes and chains'
+test_fakeip_direct_overlap() {
+ local DNS_MODE=fake-ip DISABLE_QUIC=1 POLICY_MODE chain pool
+ local RULES_FILE="$tmpdir/overlap-rules" PROFILE_FILE="$tmpdir/overlap-profile"
+ printf '198.0.0.0/8 direct\nfc00::/7 direct\n192.0.2.1;80 tagged\n' >"$RULES_FILE"
+ printf 'profile-schema 1\nhas direct-ips\ndirect-ip fc00::/7\nrules-target tagged\n' >"$PROFILE_FILE"
+ for POLICY_MODE in fake-ip core; do
+  render
+  for chain in prerouting_policy mangle_output; do
+   for pool in 198.18.0.0/15 2001:2::/48; do
+    assert_true "$POLICY_MODE $chain $pool wins over overlapping direct rules" awk -v chain="$chain" -v pool="$pool" -v ports="$ROUTER_DIRECT_PORTS" '
+     $5 == chain && $8 == pool && /udp dport 443 reject/ { quic = NR }
+     $5 == chain && $8 == pool && /meta mark set .* accept/ { mark = NR }
+     $5 == chain && /jump personal_addresses/ { own = NR }
+     $5 == chain && /ip6 daddr @direct_dst6 return/ { bypass = NR }
+     $5 == chain && /tcp sport/ && $8 == ports && /counter return$/ { router_direct = NR }
+     END {
+      # The router fallback ports skip every intercept except fake IPs.
+      if (chain == "mangle_output" && !(mark < router_direct && router_direct < own)) exit 1
+      exit !(quic && quic < mark && mark < own && (!bypass || mark < bypass))
+     }' "$out"
+   done
+  done
+ done
+}
+test_fakeip_direct_overlap
 
 # Disabled IPv6 must never receive an intercept mark without a local route.
 (
@@ -307,7 +348,7 @@ pass 'personal selectors run in file order in both modes and chains'
  mkdir -p "$ROUTE_PROC_ROOT/net" "$ROUTE_PROC_ROOT/sys/net/ipv6/conf/all"
  : >"$ROUTE_PROC_ROOT/net/if_inet6"
  echo 1 >"$ROUTE_PROC_ROOT/sys/net/ipv6/conf/all/disable_ipv6"
- for POLICY_MODE in direct-first proxy-first; do
+ for POLICY_MODE in fake-ip core; do
   render
   assert_file_not_contains "$out" 'tproxy ip6' "$POLICY_MODE has no IPv6 TPROXY without route"
   for chain in prerouting_policy mangle_output; do
@@ -325,10 +366,10 @@ pass 'personal selectors run in file order in both modes and chains'
 # Replies must leave every policy path before marks or IPv6 rejection.
 (
  BLOCK_CLIENT_IPV6=1
- for POLICY_MODE in direct-first proxy-first; do
+ for POLICY_MODE in fake-ip core; do
   render
   for chain in prerouting_policy mangle_output client_ipv6_egress; do
-   [ "$chain:$POLICY_MODE" != client_ipv6_egress:proxy-first ] || continue
+   [ "$chain:$POLICY_MODE" != client_ipv6_egress:core ] || continue
    assert_file_contains "$out" "$chain ct direction reply return" "$POLICY_MODE/$chain reply guard"
    assert_true "$POLICY_MODE/$chain reply guard before action" awk -v chain="$chain" '
     $5 != chain { next }
@@ -342,7 +383,7 @@ pass 'personal selectors run in file order in both modes and chains'
 
 (
  render
- assert_file_contains "$out" "mangle_output meta mark & 0x000000ff == $XRAY_ROUTING_MARK return" 'Xray self-bypass ignores foreign mark bits'
+ assert_file_contains "$out" "mangle_output meta mark & $XRAY_ROUTING_MARK == $XRAY_ROUTING_MARK return" 'Xray self-bypass ignores foreign mark bits'
  pass 'masked Xray self-bypass'
 )
 
@@ -350,7 +391,7 @@ pass 'personal selectors run in file order in both modes and chains'
 (
  DISABLE_QUIC=1
  for test_intercept_mark in 0x08000000 0x10000000; do
-  for POLICY_MODE in direct-first proxy-first; do
+  for POLICY_MODE in fake-ip core; do
    for DNS_MODE in redir-host fake-ip; do
     NFT_INTERCEPT_MARK="$test_intercept_mark" render
     for chain in prerouting_policy mangle_output; do
@@ -364,22 +405,22 @@ pass 'personal selectors run in file order in both modes and chains'
 )
 
 # Only newly intercepted traffic reaches the terminal QUIC reject. Earlier
-# returns/goto and NetBird's accept keep their existing bypass semantics.
+# returns/goto keep their existing bypass semantics.
 (
  DISABLE_QUIC=1
- NETBIRD_PROXY=1
  DIRECT_LISTENER=1
  printf '192.168.1.50\n' >"$DIRECT_SRC_LIST_FILE"
- for POLICY_MODE in direct-first proxy-first; do
+ for POLICY_MODE in fake-ip core; do
   for DNS_MODE in redir-host fake-ip; do
    render
    for chain in prerouting_policy mangle_output; do
     expected="add rule inet xraywrt $chain meta mark & $NFT_INTERCEPT_MARK == $NFT_INTERCEPT_MARK udp dport 443 meta mark set meta mark ^ $NFT_INTERCEPT_MARK reject"
     assert_eq "$expected" "$(grep "^add rule inet xraywrt $chain " "$out" | tail -n1)" "$POLICY_MODE/$DNS_MODE/$chain terminal QUIC reject"
-    assert_eq 1 "$(grep -c "^add rule inet xraywrt $chain .*udp dport 443 .*reject$" "$out")" 'one QUIC reject per intercept chain'
+    count=1
+    [ "$DNS_MODE" != fake-ip ] || count=3
+    assert_eq "$count" "$(grep -c "^add rule inet xraywrt $chain .*udp dport 443 .*reject$" "$out")" 'terminal and active fake pool QUIC rejects'
    done
-   assert_file_contains "$out" 'ct direction original meta mark 0x1bd00 meta l4proto { tcp, udp } meta mark set meta mark | 0x08000000 accept' 'NetBird control-plane accept still bypasses QUIC rejection'
-   if [ "$POLICY_MODE:$DNS_MODE" = proxy-first:fake-ip ]; then
+   if [ "$POLICY_MODE:$DNS_MODE" = core:fake-ip ]; then
     assert_file_contains "$out" 'direct_device_policy ip daddr 198.18.0.0/15 udp dport 443 reject' 'direct-device QUIC reject retained before accept'
     assert_file_contains "$out" 'prerouting_policy ip saddr @direct_src goto direct_device_policy' 'goto bypasses terminal policy reject'
    fi
@@ -391,12 +432,22 @@ pass 'personal selectors run in file order in both modes and chains'
  pass 'terminal QUIC rejects preserve bypass and direct-device paths'
 )
 
+(
+ DNS_MODE=fake-ip DNS_HIJACK=1 PROFILE_FILE="$tmpdir/private-pools"
+ printf 'profile-schema 1\nfake-ip 10.23.0.0/18\nfake-ip6 fd23::/64\n' >"$PROFILE_FILE"
+ render
+ for chain in dns_hijack prerouting_policy; do
+  assert_file_contains "$out" "$chain ip daddr != 10.23.0.0/18 ip daddr @localv4 return" "$chain keeps private IPv4 fake pool eligible for DNS"
+  assert_file_contains "$out" "$chain ip6 daddr != fd23::/64 ip6 daddr @localv6 return" "$chain keeps private IPv6 fake pool eligible for DNS"
+ done
+)
+
 # Router-owned DNS must stay at dnsmasq even outside the discovered local sets.
 # 2a00:1::1 is the router's WAN GUA in this fixture; its eth1 prefix is
 # deliberately excluded by connected-prefix discovery (unlike RFC1918 LAN IPs).
 (
  router_gua=2a00:1::1
- for POLICY_MODE in direct-first proxy-first; do
+ for POLICY_MODE in fake-ip core; do
   for DNS_MODE in fake-ip redir-host; do
    for DNS_HIJACK in 0 1; do
     for BLOCK_CLIENT_IPV6 in 0 1; do
@@ -405,18 +456,21 @@ pass 'personal selectors run in file order in both modes and chains'
      assert_file_not_contains "$out" 'localv6 { 2a00:1::/64 }' "$label WAN prefix excluded from localv6"
      assert_file_not_contains "$out" "localv6 { $router_gua }" "$label router WAN GUA not statically excluded"
      grep '^add rule inet xraywrt dns_hijack ' "$out" >"$tmpdir/dns-chain.nft"
-     expected="add rule inet xraywrt dns_hijack iifname \"$NETBIRD_INTERFACE\" return
-add rule inet xraywrt dns_hijack fib daddr type local return"
-     assert_eq "$expected" "$(head -n2 "$tmpdir/dns-chain.nft")" "$label router DNS guard follows NetBird before redirects"
+     expected="add rule inet xraywrt dns_hijack fib daddr type local return"
      assert_true "$label router DNS guard precedes every redirect" awk '
       $0 == "add rule inet xraywrt dns_hijack fib daddr type local return" { guarded = 1 }
       / redirect to / && !guarded { exit 1 }
      ' "$tmpdir/dns-chain.nft"
      if [ "$DNS_HIJACK" = 1 ]; then
+      exclude4='' exclude6=''
+      if [ "$DNS_MODE" = fake-ip ]; then
+       exclude4='ip daddr != 198.18.0.0/15 '
+       exclude6='ip6 daddr != 2001:2::/48 '
+      fi
       expected="$expected
-add rule inet xraywrt dns_hijack iifname @source_ifaces ip daddr != @localv4 meta l4proto { tcp, udp } th dport 53 redirect to :53"
-       expected="$expected
-add rule inet xraywrt dns_hijack iifname @source_ifaces ip6 daddr != @localv6 meta l4proto { tcp, udp } th dport 53 redirect to :53"
+add rule inet xraywrt dns_hijack ${exclude4}ip daddr @localv4 return
+add rule inet xraywrt dns_hijack ${exclude6}ip6 daddr @localv6 return
+add rule inet xraywrt dns_hijack iifname @source_ifaces udp dport 53 udp length >= 20 @th,80,7 0 @th,96,16 1 @th,112,32 0 @th,144,16 < 4 redirect to :53"
      fi
      assert_eq "$expected" "$(cat "$tmpdir/dns-chain.nft")" "$label DNS redirects otherwise unchanged"
     done
@@ -429,20 +483,20 @@ add rule inet xraywrt dns_hijack iifname @source_ifaces ip6 daddr != @localv6 me
 # Resolve only the selected mode's list kinds, even with fake-IP DNS.
 (
  lists_resolve() { printf '%s\n' "$1" >>"$tmpdir/resolved-kinds"; }
- for POLICY_MODE in proxy-first direct-first; do
+ for POLICY_MODE in core fake-ip; do
   for DNS_MODE in redir-host fake-ip; do
    : >"$tmpdir/resolved-kinds"
    work="$tmpdir/resolve-$POLICY_MODE-$DNS_MODE"
    mkdir -p "$work"
    nft_render "$tmpdir/resolve.nft" "$work"
    case "$POLICY_MODE" in
-    proxy-first) expected=$'direct\ndirect_src' ;;
-    direct-first) expected=$'dst\nsrc\ndirect\ndirect_src' ;;
+    core) expected=$'direct\ndirect_src' ;;
+    fake-ip) expected=$'dst\nsrc\ndirect\ndirect_src' ;;
    esac
    assert_eq "$expected" "$(cat "$tmpdir/resolved-kinds")" "$POLICY_MODE skips inactive lists ($DNS_MODE)"
   done
  done
- pass 'proxy-first skips dst src; direct-first resolves direct devices'
+ pass 'core skips dst src; fake-ip resolves direct devices'
 )
 
 # Goldens captured before selective resolution, with inactive lists empty.
@@ -450,7 +504,7 @@ add rule inet xraywrt dns_hijack iifname @source_ifaces ip6 daddr != @localv6 me
 (
  printf '192.168.1.50\nfd00::50\n' >"$DIRECT_SRC_LIST_FILE"
  DNS_MODE=redir-host
- for POLICY_MODE in direct-first proxy-first; do
+ for POLICY_MODE in fake-ip core; do
   work="$tmpdir/golden-$POLICY_MODE"
   mkdir -p "$work"
   nft_render "$tmpdir/golden.nft" "$work"
@@ -464,7 +518,7 @@ add rule inet xraywrt dns_hijack iifname @source_ifaces ip6 daddr != @localv6 me
  done
  # Fake-IP (fakedns in the provider DNS): /15 intercepted, direct listener on.
  DNS_MODE=fake-ip DIRECT_LISTENER=1
- for POLICY_MODE in direct-first proxy-first; do
+ for POLICY_MODE in fake-ip core; do
   work="$tmpdir/golden-fake-$POLICY_MODE"
   mkdir -p "$work"
   nft_render "$tmpdir/golden.nft" "$work"
@@ -475,7 +529,7 @@ add rule inet xraywrt dns_hijack iifname @source_ifaces ip6 daddr != @localv6 me
  : >"$DIRECT_SRC_LIST_FILE"
 )
 
-DISABLE_QUIC=1 DNS_HIJACK=1 BYPASS_NTP=1 BYPASS_SUBSCRIPTION_DNS=1
+DISABLE_QUIC=1 DNS_HIJACK=1
 render
 assert_file_contains "$out" 'localv4 { 203.0.113.0/24 }' 'sets filled: connected v4'
 for prefix in 2001:db8:1::/48 2001:db8:1:10::/64 2001:db8:1:20::/64; do
@@ -491,96 +545,41 @@ assert_file_contains "$out" "ip daddr { 9.9.9.9 } meta l4proto { tcp, udp } th d
 assert_file_contains "$out" "ip6 daddr { 2606:4700::1 } meta l4proto { tcp, udp } th dport { 80-90 } meta mark set" "v6 port rule"
 assert_file_contains "$out" "meta nfproto ipv6 meta l4proto { tcp, udp } th dport { 53 }" "port-only v6 rule"
 assert_file_contains "$out" "prerouting_policy meta mark & 0x08000000 == 0x08000000 udp dport 443 meta mark set meta mark ^ 0x08000000 reject" "QUIC reject after port entry marking"
-assert_file_contains "$out" "tproxy ip6 to [::1]:7894" "IPv6 TPROXY"
+assert_file_contains "$out" "tproxy ip6 to [::1]:7894 accept" "IPv6 TPROXY"
+# A packet TPROXY did not take (core down) must not reach the router's own sockets.
+# TCP gets a reset (ICMP leaves an open connection hanging), everything else ICMP.
+assert_eq 'add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta l4proto tcp meta mark set meta mark ^ 0x08000000 reject with tcp reset
+add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta mark set meta mark ^ 0x08000000 reject' \
+ "$(grep '^add rule inet xraywrt proxy_redirect ' "$out" | tail -n 2)" 'untaken intercept rejected last'
+assert_false 'every TPROXY rule ends the chain' grep -E 'tproxy .*[0-9]$' "$out"
 assert_file_contains "$out" "fib daddr type local return" "local addresses excluded"
-assert_file_contains "$out" "ip6 daddr != @localv6 meta l4proto { tcp, udp } th dport 53 redirect to :53" "IPv6 DNS hijack"
+assert_file_contains "$out" "dns_hijack iifname @source_ifaces udp dport 53 udp length >= 20 @th,80,7 0 @th,96,16 1 @th,112,32 0 @th,144,16 < 4 redirect to :53" "IPv6 DNS hijack"
 assert_file_contains "$out" "add rule inet xraywrt mangle_output meta l4proto { tcp, udp } th dport 53 return" "router DNS never intercepted"
-# Own addresses that go direct bypass in direct-first too, before the lists that go to the core.
-assert_file_contains "$out" "ip6 daddr @direct_dst6 return" "own direct addresses bypass in direct-first"
+# Own addresses that go direct bypass in fake-ip too, before the lists that go to the core.
+assert_file_contains "$out" "ip6 daddr @direct_dst6 return" "own direct addresses bypass in fake-ip"
 assert_true 'direct return precedes the core marks (prerouting_policy and mangle_output)' awk '
  /prerouting_policy ip daddr @direct_dst return/ { pre = NR } /prerouting_policy ip daddr @proxy_dst / { if (!pre) exit 1; pol = 1 }
  /mangle_output ip daddr @direct_dst return/ { outp = NR } /mangle_output ip daddr @proxy_dst / { if (!outp) exit 1; out = 1 }
  END { exit !(pol && out) }' "$out"
 pass "ruleset v4 and v6"
 
-assert_file_contains "$out" "udp dport 123 return" "NTP bypass on by default"
-BYPASS_NTP=0
-render
-assert_file_not_contains "$out" "udp dport 123 return" "NTP bypass off"
-pass "ntp bypass toggle"
-
-POLICY_MODE=proxy-first
+POLICY_MODE=core
 render
 assert_file_contains "$out" "ip6 daddr @direct_dst6 return" "v6 direct returns"
 assert_file_contains "$out" "add rule inet xraywrt prerouting_policy meta l4proto { tcp, udp } meta mark set meta mark | 0x08000000" "catch-all covers both families"
 assert_file_not_contains "$out" "meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set" "no IPv4-only catch-all"
-pass "proxy-first both families"
+pass "core both families"
 
-NETBIRD_PROXY=1
-render
-assert_file_contains "$out" "ct direction original meta mark 0x1bd00 meta l4proto { tcp, udp } meta mark set meta mark | 0x08000000 accept" "NetBird capture"
-assert_file_contains "$out" "meta mark { 0x1bd10, 0x1bd11, 0x1bd20, 0x1bd21, 0x1bd22 } return" "NetBird dataplane bypass"
-pass "netbird rules kept"
-
-# NetBird bypass must not send fake-IP destinations to WAN.
-(
- NETBIRD_PROXY=0
- marks='0x1bd00, 0x1bd10, 0x1bd11, 0x1bd20, 0x1bd21, 0x1bd22'
- for POLICY_MODE in direct-first proxy-first; do
-  for DNS_MODE in fake-ip redir-host; do
-   render
-   if [ "$DNS_MODE" = fake-ip ]; then
-    assert_file_not_contains "$out" "mangle_output meta mark { $marks } return" "$POLICY_MODE fake-IP has no unconditional NetBird return"
-    assert_file_contains "$out" "mangle_output meta nfproto ipv6 meta mark { $marks } return" "$POLICY_MODE IPv6 NetBird bypass"
-    assert_file_contains "$out" "mangle_output ip daddr != $FAKEIP_RANGE meta mark { $marks } return" "$POLICY_MODE real-IP NetBird bypass"
-    assert_true "$POLICY_MODE fake-IP reaches interception after NetBird guards" awk '
-     $5 != "mangle_output" { next }
-     /ip daddr != .* meta mark \{/ { guarded = 1 }
-     /meta mark set/ { if (!guarded) exit 1; seen = 1 }
-     END { if (!seen) exit 1 }
-    ' "$out"
-   else
-    assert_file_contains "$out" "mangle_output meta mark { $marks } return" "$POLICY_MODE redir-host keeps NetBird bypass"
-   fi
-  done
- done
- pass 'NetBird bypass preserves fake-IP interception in both policy modes'
-)
-
-(
- for POLICY_MODE in direct-first proxy-first; do
-  for NETBIRD_PROXY in 0 1; do
-   render
-   assert_file_not_contains "$out" 'ct direction reply meta mark' 'NetBird has no redundant reply guard'
-   assert_true "$POLICY_MODE/$NETBIRD_PROXY reply return precedes NetBird output rules" awk '
-    $5 != "mangle_output" { next }
-    /ct direction reply return$/ { guarded = 1 }
-    /meta mark (\{|0x1bd00)/ { seen = 1; if (!guarded) exit 1 }
-    END { if (!seen) exit 1 }
-   ' "$out"
-  done
- done
- pass 'shared output reply return precedes every NetBird path'
-)
-
-if command -v nft >/dev/null 2>&1 && nft -c -f "$out" 2>/dev/null; then
+if type -P nft >/dev/null 2>&1; then
+	command nft -c -f "$out"
 	pass "nft accepts ruleset"
 else
 	printf 'skip - nft syntax check (needs nft with kernel support)\n'
 fi
 
-# Temporary subscription bypass: router traffic only, sets with timeouts.
-render
-assert_file_contains "$out" "add set inet xraywrt bypass_dst { type ipv4_addr; flags timeout; }" "v4 bypass set"
-assert_file_contains "$out" "add set inet xraywrt bypass_dst6 { type ipv6_addr; flags timeout; }" "v6 bypass set"
-assert_file_contains "$out" "add rule inet xraywrt mangle_output ip daddr @bypass_dst return" "router traffic bypass v4"
-assert_file_contains "$out" "add rule inet xraywrt mangle_output ip6 daddr @bypass_dst6 return" "router traffic bypass v6"
-assert_file_not_contains "$out" "prerouting_policy ip daddr @bypass_dst" "LAN clients are not affected"
-pass "bypass sets for router traffic only"
-
-# The router's own DHCP/DHCPv6 client must not be marked by the proxy-first catch-all.
+# The router's own DHCP/DHCPv6 client must not be marked by the core catch-all.
 (
- POLICY_MODE=proxy-first
+ POLICY_MODE=core
  render
  dhcp="$(grep -n 'mangle_output udp dport { 67, 547 } return' "$out" | cut -d: -f1 || :)"
  catch="$(grep -n 'mangle_output meta l4proto { tcp, udp } meta mark set' "$out" | cut -d: -f1 || :)"
@@ -588,15 +587,11 @@ pass "bypass sets for router traffic only"
 )
 pass "router DHCP stays out of the proxy"
 
-BYPASS_NTP=1
 DNS_MODE=redir-host
-POLICY_MODE=proxy-first
+POLICY_MODE=core
 printf '192.168.1.50\nfd00::50\n' >"$DIRECT_SRC_LIST_FILE"
 render
 assert_eq $'add table inet xraywrt\ndelete table inet xraywrt\nadd table inet xraywrt' "$(head -n3 "$out")" "atomic table replacement"
-assert_file_contains "$out" 'meta nfproto ipv6 udp dport 123 return' "IPv6 NTP bypass"
-assert_file_contains "$out" 'ip daddr != 198.18.0.0/15 udp dport 123 return' "fake-IP NTP intercepted"
-assert_false "no unconditional NTP bypass" grep -Eq '^add rule .* (prerouting_policy|mangle_output) udp dport 123 return$' "$out"
 assert_file_contains "$out" 'ip saddr @direct_src goto direct_device_policy' "direct devices bypass"
 assert_file_contains "$out" 'ip6 saddr @direct_src6 goto direct_device_policy' "IPv6 direct devices bypass"
 a=$(grep -n 'prerouting_policy ip saddr @direct_src goto direct_device_policy' "$out" | cut -d: -f1)
@@ -620,9 +615,9 @@ table_present=1
 printf '8.8.8.8 direct\n' >>"$RULES_FILE"
 nft_apply
 assert_eq 3 "$(wc -l <"$tmpdir/nft.calls" | tr -d ' ')" "changed list reapplied"
-pass "NTP, direct devices, atomic and no-op nft apply"
+pass "direct devices, atomic and no-op nft apply"
 
-POLICY_MODE=direct-first
+POLICY_MODE=fake-ip
 DISABLE_QUIC=1
 printf 'AA:BB:CC:DD:EE:FF\n' >"$SRC_LIST_FILE"
 render
@@ -636,7 +631,7 @@ assert_file_not_contains "$out" 'mangle_output ether saddr' 'no Ethernet source 
 DISABLE_QUIC=0
 render
 assert_file_not_contains "$out" 'ether saddr @proxy_src_mac udp dport 443 reject' 'MAC QUIC reject disabled'
-POLICY_MODE=proxy-first
+POLICY_MODE=core
 DNS_MODE=redir-host
 printf 'aa:bb:cc:dd:ee:ff\n' >"$DIRECT_SRC_LIST_FILE"
 render
@@ -655,21 +650,21 @@ render
 assert_file_contains "$out" 'ether saddr @direct_src_mac goto direct_device_policy' 'fake-IP handles direct MAC devices'
 pass 'MAC device nft rules'
 
-# Spec 8: the direct listener serves fake-IP direct devices in direct-first too.
+# Spec 8: the direct listener serves fake-IP direct devices in fake-ip too.
 # Device bypass precedes proxy and personal rules in both DNS styles.
 (
- POLICY_MODE=direct-first
+ POLICY_MODE=fake-ip
  DNS_MODE=fake-ip
  DIRECT_LISTENER=1
  printf '192.168.1.60\naa:bb:cc:dd:ee:ff\n' >"$DIRECT_SRC_LIST_FILE"
  printf '192.168.1.70\n' >"$SRC_LIST_FILE"
  render
- assert_file_contains "$out" 'add element inet xraywrt direct_src_mac { aa:bb:cc:dd:ee:ff }' 'direct-first direct MAC element'
- assert_file_contains "$out" 'add element inet xraywrt direct_src { 192.168.1.60 }' 'direct-first direct IPv4 element'
- assert_file_contains "$out" 'prerouting_policy ether saddr @direct_src_mac goto direct_device_policy' 'direct-first direct MAC device fake-IP split'
- assert_file_contains "$out" 'prerouting_policy ip saddr @direct_src goto direct_device_policy' 'direct-first direct IPv4 device fake-IP split'
- assert_file_contains "$out" 'direct_device_policy ip daddr 198.18.0.0/15 meta l4proto { tcp, udp } meta mark set meta mark | 0x08000000 | 0x04000000 accept' 'direct-first fake-IP direct mark'
- assert_file_contains "$out" 'proxy_redirect meta mark & 0x04000000 == 0x04000000 meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:7895 accept' 'direct-first direct listener TPROXY'
+ assert_file_contains "$out" 'add element inet xraywrt direct_src_mac { aa:bb:cc:dd:ee:ff }' 'fake-ip direct MAC element'
+ assert_file_contains "$out" 'add element inet xraywrt direct_src { 192.168.1.60 }' 'fake-ip direct IPv4 element'
+ assert_file_contains "$out" 'prerouting_policy ether saddr @direct_src_mac goto direct_device_policy' 'fake-ip direct MAC device fake-IP split'
+ assert_file_contains "$out" 'prerouting_policy ip saddr @direct_src goto direct_device_policy' 'fake-ip direct IPv4 device fake-IP split'
+ assert_file_contains "$out" 'direct_device_policy ip daddr 198.18.0.0/15 meta l4proto { tcp, udp } meta mark set meta mark | 0x08000000 | 0x04000000 accept' 'fake-ip fake-IP direct mark'
+ assert_file_contains "$out" 'proxy_redirect meta mark & 0x04000000 == 0x04000000 meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:7895 accept' 'fake-ip direct listener TPROXY'
  a=$(grep -n 'prerouting_policy ether saddr @direct_src_mac goto direct_device_policy' "$out" | cut -d: -f1)
  b=$(grep -n 'prerouting_policy ip saddr @proxy_src ' "$out" | head -n1 | cut -d: -f1)
  c=$(grep -n 'prerouting_policy ip daddr 198.18.0.0/15 meta l4proto' "$out" | cut -d: -f1)
@@ -678,16 +673,16 @@ pass 'MAC device nft rules'
  DNS_MODE=redir-host
  DIRECT_LISTENER=0
  render
- assert_file_contains "$out" 'direct_device_policy ip daddr 198.18.0.0/15 reject' 'direct-first redir-host rejects stale fake-IP'
- assert_file_contains "$out" 'prerouting_policy ip saddr @direct_src goto direct_device_policy' 'direct-first real-IP devices bypass proxy lists'
+ assert_file_contains "$out" 'direct_device_policy ip daddr 198.18.0.0/15 reject' 'fake-ip redir-host rejects stale fake-IP'
+ assert_file_contains "$out" 'prerouting_policy ip saddr @direct_src goto direct_device_policy' 'fake-ip real-IP devices bypass proxy lists'
 )
-pass 'direct-first fake-IP direct devices'
+pass 'fake-ip fake-IP direct devices'
 
 (
  : >"$SRC_LIST_FILE"
  : >"$DIRECT_SRC_LIST_FILE"
  DISABLE_QUIC=1
- for POLICY_MODE in direct-first proxy-first; do
+ for POLICY_MODE in fake-ip core; do
   for DNS_MODE in fake-ip redir-host; do
    render
    assert_file_not_contains "$out" 'ether saddr' "$POLICY_MODE/$DNS_MODE empty MAC lists emit no Ethernet source rule"
@@ -705,7 +700,7 @@ pass 'empty MAC lists emit no ether saddr rules'
  nft_active() { return 0; }
  rm -f "$NFT_APPLIED_FILE"
  : >"$tmpdir/boundary-apply.calls"
- POLICY_MODE=direct-first
+ POLICY_MODE=fake-ip
  for BLOCK_CLIENT_IPV6 in 0 1 0; do
   nft_apply
   assert_eq $'add table inet xraywrt\ndelete table inet xraywrt\nadd table inet xraywrt' "$(head -n3 "$tmpdir/boundary-transaction.nft")" 'toggle stays atomic'
@@ -746,35 +741,13 @@ pass 'nft apply re-checks the stop request before loading'
 (
  mkdir -p "$PKG_TMP_DIR/nft"
  printf '9.9.9.9\n' >"$PKG_TMP_DIR/nft/dst.4"
- POLICY_MODE=proxy-first
+ POLICY_MODE=core
  nft() { cp "$2" "$tmpdir/stale.nft"; }
  nft_active() { return 1; }
  nft_apply || fail 'apply with a stale work directory'
  assert_file_not_contains "$tmpdir/stale.nft" 9.9.9.9 'stale list file is not loaded'
 )
 pass 'nft work directory is cleared before rendering'
-
-# A subscription download's bypass elements survive a concurrent re-render.
-(
- nft() { printf '%s\n' "$*" >>"$tmpdir/bypass.calls"; }
- nft_active() { return 1; }
- POLICY_MODE=proxy-first
- : >"$tmpdir/bypass.calls"
- nft_bypass add 192.0.2.7 2001:db8::7
- nft_apply || fail 'apply during a download'
- assert_eq $'add element inet xraywrt bypass_dst { 192.0.2.7 timeout 2m }\nadd element inet xraywrt bypass_dst6 { 2001:db8::7 timeout 2m }\n-f '"$PKG_TMP_DIR"$'/nft/ruleset.nft\nadd element inet xraywrt bypass_dst { 192.0.2.7 timeout 2m }\nadd element inet xraywrt bypass_dst6 { 2001:db8::7 timeout 2m }' \
-  "$(cat "$tmpdir/bypass.calls")" 'bypass elements re-added after the table is replaced'
- nft_bypass delete 192.0.2.7 2001:db8::7
- : >"$tmpdir/bypass.calls"
- nft_apply || fail 'apply after the download'
- assert_eq "-f $PKG_TMP_DIR/nft/ruleset.nft" "$(cat "$tmpdir/bypass.calls")" 'finished download leaves nothing to restore'
- nft_bypass add 192.0.2.8
- touch -d '10 minutes ago' "$PKG_TMP_DIR/bypass.list" 2>/dev/null || touch -t 200001010000 "$PKG_TMP_DIR/bypass.list"
- : >"$tmpdir/bypass.calls"
- nft_apply || fail 'apply with an abandoned marker'
- assert_eq "-f $PKG_TMP_DIR/nft/ruleset.nft" "$(cat "$tmpdir/bypass.calls")" 'abandoned marker is not restored'
-)
-pass 'nft bypass elements survive a re-render'
 
 # A missing include must not invoke cmp (BusyBox emits errors even with -s).
 (

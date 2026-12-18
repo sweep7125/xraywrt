@@ -1,0 +1,5 @@
+#!/bin/sh
+# Test clock: `date +%H` is always 12, outside the 04 nightly window, so no test depends on when the suite runs.
+# A test of the window itself defines its own date() (see tests/test_update.sh). Everything else is the real date.
+[ "$1" = +%H ] && { echo 12; exit; }
+exec /bin/date "$@"

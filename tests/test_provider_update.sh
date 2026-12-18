@@ -25,11 +25,7 @@ RUNTIME_LOCK_FILE="$PKG_STATE_DIR/lock"
 NFT_APPLIED_FILE="$tmpdir/nft.applied"
 SUBSCRIPTION_META_FILE="$tmpdir/subscription.json"
 CRON_FILE="$tmpdir/crontab"
-LIST_DIR="$tmpdir/lists"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src"
-DIRECT_SRC_LIST_FILE="$LIST_DIR/direct_src"
-POLICY_CACHE_DIR="$tmpdir/cache"
+setup_list_paths "$tmpdir"
 mkdir -p "$PKG_TMP_DIR" "$PKG_STATE_DIR" "$XRAY_DIR"
 echo "$$" >"$SUPERVISOR_PID_FILE"
 lists_ensure_files
@@ -39,8 +35,7 @@ mkdir -p "$XRAY_SHARE_DIR" && touch "$XRAY_SHARE_DIR/geoip.dat" "$XRAY_SHARE_DIR
 printf '#!/bin/sh\nexit 0\n' >"$XRAY_BIN"
 chmod +x "$XRAY_BIN"
 set_active_subscription https://p.example/sub
-fake_uci_set xraywrt.settings.bypass_subscription_dns 0
-fake_uci_set xraywrt.settings.subscription_auto_update 1
+fake_uci_set xraywrt.settings.subscription_interval provider
 service_running() { return 0; }
 service_ready() { return 0; }
 core_restart() { echo restart >>"$tmpdir/events"; }
@@ -50,7 +45,6 @@ policy_apply() { echo "policy:$POLICY_MODE" >>"$tmpdir/events"; nft_apply; }
 dns_restart_dnsmasq() { echo dns-restart >>"$tmpdir/events"; }
 http_fetch() {
  FETCH_HDR="$6"
- assert_eq "$PKG_TMP_DIR/subscription.$$.headers" "$FETCH_HDR" "subscription requests explicit headers"
  assert_eq 0 "${LOCK_DEPTH:-0}" "download outside lock"
  assert_false "download leaves runtime lock free" lock_busy
  cp "$tmpdir/download" "$2"
@@ -77,13 +71,13 @@ mv "$SUBSCRIPTION_META_FILE.c7" "$SUBSCRIPTION_META_FILE"
 [ "$had_backup" = 0 ] || mv "$tmpdir/backup.c7" "$XRAY_CONFIG_BACKUP"
 pass 'subscription JSON config_backup'
 : >"$tmpdir/events"
-assert_eq direct-first "$(profile_get mode)" "provider mode from the xraywrt key"
+assert_eq fake-ip "$(profile_get mode)" "provider mode from the xraywrt key"
 # The provider switches mode and extends its fake-IP whitelist.
-download '.xraywrt.mode = "proxy-first" | .dns.servers[0].domains += ["domain:example.net"]'
+download '.xraywrt.mode = "core" | .dns.servers[0].domains += ["domain:example.net"]'
 touch -d '25 hours ago' "$PKG_STATE_DIR/subscription.stamp"
 auto_update >/dev/null
-assert_eq proxy-first "$(profile_get mode)" "cron provider mode change derives new mode"
-assert_file_contains "$tmpdir/events" 'policy:proxy-first' "cron reapplies policy"
+assert_eq core "$(profile_get mode)" "cron provider mode change derives new mode"
+assert_file_contains "$tmpdir/events" 'policy:core' "cron reapplies policy"
 assert_eq 1 "$(grep -c '^nft:-f ' "$tmpdir/events")" "cron mode flip reapplies nft once"
 # Spec 9.3: a new runtime config restarts the running core (no hot reload).
 assert_eq 1 "$(grep -c '^restart$' "$tmpdir/events")" "cron restarts the core once"
@@ -112,7 +106,7 @@ assert_file_contains "$PROFILE_FILE" 'ignored disable-quic' "bad extension ignor
 # Without a period the subscription must not acquire a cron schedule.
 headers=''
 subscription_update >/dev/null
-assert_file_not_contains "$CRON_FILE" '/usr/bin/xraywrt auto-update' "absent header removes schedule"
+assert_file_contains "$CRON_FILE" '/usr/bin/xraywrt auto-update' "nightly checks keep cron"
 # Exercise actual three-file installation, retaining the user's last list.
 printf '192.0.2.1 core\n' >"/tmp/xraywrt-policy-list.test-provider-$$.1"
 for i in 2 3; do printf '192.0.2.%s\n' "$i" >"/tmp/xraywrt-policy-list.test-provider-$$.$i"; done
@@ -150,26 +144,26 @@ lists_update_remote() { echo unchanged; }
 RUNNING_MARKER="$PKG_STATE_DIR/running"
 touch "$RUNNING_MARKER"
 for level in debug info warning error none invalid absent; do
- for hours in 1 12 8760 '' 0 8761 bad; do
+ for hours in 1 12 8760 '' 0 8761 bad 99999999999999999999; do
   set_active_subscription https://old.example/sub
   fake_uci_set xraywrt.settings.core_log_level error
-  fake_uci_set xraywrt.settings.subscription_auto_update 1
+  fake_uci_set xraywrt.settings.subscription_interval provider
   headers="profile-update-interval: $hours"
   download "if \"$level\" == \"absent\" then del(.log) else .log.loglevel = \"$level\" end"
   subscription_update https://new.example/sub >/dev/null
-  expected_level="$level"; case "$level" in invalid | absent) expected_level=error ;; esac
-  expected_auto=0; case "$hours" in 1 | 12 | 8760) expected_auto=1 ;; esac
-  assert_eq "$expected_auto" "$(uci_get subscription_auto_update)" "new URL auto default ($hours)"
+  expected_level="$level"; case "$level" in absent) expected_level=null ;; esac
+ expected_auto=provider
+  assert_eq "$expected_auto" "$(uci_get subscription_interval)" "new URL auto default ($hours)"
   assert_eq error "$(uci_get core_log_level)" "import never writes UCI core_log_level ($level)"
-  assert_eq "$expected_level" "$(jq -r .log.loglevel "$RUNTIME_CONFIG")" 'runtime uses provider log or UCI fallback'
+  assert_eq "$expected_level" "$(jq -r .log.loglevel "$RUNTIME_CONFIG")" 'runtime preserves provider log'
   fake_uci_set xraywrt.settings.core_log_level none
-  fake_uci_set xraywrt.settings.subscription_auto_update 0
+  fake_uci_set xraywrt.settings.subscription_interval never
   subscription_update https://new.example/sub >/dev/null
   assert_eq none "$(uci_get core_log_level)" 'same URL keeps user log level'
-  assert_eq 0 "$(uci_get subscription_auto_update)" 'same URL keeps user auto choice off'
-  fake_uci_set xraywrt.settings.subscription_auto_update 1
+  assert_eq never "$(uci_get subscription_interval)" 'same URL keeps user auto choice off'
+  fake_uci_set xraywrt.settings.subscription_interval provider
   subscription_update https://new.example/sub >/dev/null
-  assert_eq 1 "$(uci_get subscription_auto_update)" 'same URL keeps user auto choice on'
+  assert_eq provider "$(uci_get subscription_interval)" 'same URL keeps user auto choice on'
  done
 done
 # Selected array element supplies the default, not the first element.
@@ -188,7 +182,7 @@ for hours in '' 12; do
  fake_uci_reset
  download 'del(.log)'
  subscription_connect https://connect.example/sub >/dev/null
- expected_auto=0; [ "$hours" != 12 ] || expected_auto=1
- assert_eq "$expected_auto" "$(uci_get subscription_auto_update)" 'Connect preserves first import auto default'
+ expected_auto=provider
+ assert_eq "$expected_auto" "$(uci_get subscription_interval)" 'Connect preserves first import auto default'
 done
 pass 'new URL auto defaults and Connect, provider log levels preserve UCI'

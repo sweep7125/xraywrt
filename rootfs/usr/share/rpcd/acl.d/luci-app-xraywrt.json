@@ -10,10 +10,10 @@
 				"file": [ "exec" ],
 				"luci": [ "getInitList" ],
 				"luci-rpc": [ "getDHCPLeases" ]
-			},
-			"uci": [ "xraywrt" ]
+			}
 		},
 		"write": {
+			"cgi-io": [ "upload" ],
 			"file": {
 				"/usr/bin/xraywrt": [ "exec" ],
 				"/etc/init.d/xraywrt": [ "exec" ],
@@ -24,7 +24,9 @@
 			"ubus": {
 				"file": [ "exec" ]
 			},
-			"uci": [ "xraywrt" ]
+			"uci": {
+				"xraywrt": [ "read", "write" ]
+			}
 		}
 	}
 }

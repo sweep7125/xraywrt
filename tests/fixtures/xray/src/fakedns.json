@@ -1,6 +1,6 @@
 {
   "remarks": "Fake",
-  "xraywrt": {"mode": "direct-first"},
+  "xraywrt": {"mode": "fake-ip"},
   "dns": {
     "servers": [
       {"address": "fakedns", "domains": ["geosite:netflix", "domain:example.org"]},

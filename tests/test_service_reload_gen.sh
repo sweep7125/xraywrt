@@ -60,7 +60,7 @@ inputs="$RUNTIME_CONFIG.inputs"
 eval "$(sed -n '/^xray_config_generate() {/,/^}/p' "$XRAYWRT_LIB_DIR_REAL/xray-config.sh" |
 	sed '1s/xray_config_generate/xray_config_generate_real/')"
 xray_config_generate() {
-	[ "${3:-}" = key ] || echo gen >>"$test_root/generations"
+	echo gen >>"$test_root/generations"
 	xray_config_generate_real "$@"
 }
 settings_load() { :; }
@@ -94,7 +94,7 @@ degraded_source | degraded_rules | degraded_rejected | stopped)
  [ "$scenario" = stopped ] || touch "$DEGRADED_FILE"
  policy_apply() { echo 'premature policy' >&2; exit 1; }
  if [ "$scenario" = degraded_rules ]; then
-  printf 'domain:beta.example core\n' >"$RULES_FILE"
+  printf 'domain:beta.example proxy\n' >"$RULES_FILE"
  else
   sed -i 's/"port": 443/"port": 8443/' "$XRAY_CONFIG"
  fi
@@ -123,7 +123,7 @@ fakeip) FAKEIP_RANGE=198.20.0.0/15 ;;
 tproxy) XRAY_TPROXY_PORT=7001 ;;
 direct_tproxy) XRAY_DIRECT_TPROXY_PORT=7002 ;;
 mark) XRAY_ROUTING_MARK=3 ;;
-mode) UCI_MODE=direct-first ;;
+mode) UCI_MODE=fake-ip ;;
 log_level) UCI_CORE_LOG_LEVEL=error; LOG_LEVEL_OVERRIDE=1 ;;
 runtime_missing) rm -f "$RUNTIME_CONFIG" ;;
 profile_missing) rm -f "$PROFILE_FILE" ;;
@@ -141,13 +141,14 @@ reuse)
  eval "$(sed -n '/^xray_params_json() {/,/^}/p' "$XRAYWRT_LIB_DIR_REAL/xray-config.sh" | sed '1s/xray_params_json/xray_params_json_real/')"
  lists_rules_remote_pairs() { echo pairs >>"$test_root/captures"; lists_rules_remote_pairs_real; }
  xray_params_json() { echo params >>"$test_root/captures"; xray_params_json_real; }
+ eval "$(sed -n '/^xray_config_key() {/,/^}/p' "$XRAYWRT_LIB_DIR_REAL/xray-config.sh" | sed '1s/xray_config_key/xray_config_key_real/')"
+ xray_config_key() {
+  printf '%s' "$2" >"$test_root/key.params"
+  xray_config_key_real "$@"
+ }
  xray_config_generate() {
-  if [ "${3:-}" = key ]; then
-   printf '%s' "$4" >"$test_root/key.params"
-  else
-   echo gen >>"$test_root/generations"
-   printf '%s' "$4" >"$test_root/gen.params"
-  fi
+  echo gen >>"$test_root/generations"
+  printf '%s' "$3" >"$test_root/gen.params"
   xray_config_generate_real "$@"
  }
  # Force generation, then ensure both paths consume exactly one snapshot.
@@ -247,8 +248,8 @@ ASH
 done
 
 # Every router parameter the generator reads must come from xray_params_json,
-# whose output is part of the generation key.
-uc_params="$(grep -oE 'params\.[a-z_]+' "$ROOT_DIR/rootfs/usr/lib/xraywrt/xray-config.uc" | sed 's/^params\.//' | sort -u)"
+# whose output is part of the generation key. direct_only is derived from the config.
+uc_params="$(grep -oE 'params\.[a-z_]+' "$ROOT_DIR/rootfs/usr/lib/xraywrt/xray-config.uc" | sed 's/^params\.//; /^direct_only$/d' | sort -u)"
 sh_params="$(sed -n '/^xray_params_json() {/,/^}/p' "$ROOT_DIR/rootfs/usr/lib/xraywrt/xray-config.sh" | grep -oE -- '--arg(json)? [a-z_]+' | awk '{ print $2 }' | sort -u)"
 if [ -n "$uc_params" ] && [ "$uc_params" = "$sh_params" ]; then pass 'generator key covers every generator parameter'; else
 	echo "FAIL: generator parameters differ: uc=[$uc_params] sh=[$sh_params]" >&2

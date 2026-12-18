@@ -20,29 +20,25 @@ const prettyIfSafe = stored => {
 	catch (_) { return stored; }
 };
 
-// Error state with a way forward; the region is busy while it loads.
-const loadError = (e, retry) => {
-	const again = E('button', { class: 'cbi-button', type: 'button' }, text(_('Try again')));
-	again.addEventListener('click', retry);
-	return E('div', { class: 'alert-message error', role: 'alert' }, [
-		E('p', text(_('Cannot load the configuration: %s').format(api.errorText(e)))), again ]);
-};
 const loadingState = box => {
 	box.setAttribute('aria-busy', 'true');
 	box.replaceChildren(E('p', { class: 'spinning' }, text(_('Loading…'))));
 };
 const readConfig = async cmd => {
-	const reply = await (cmd === 'runtime-config' ? api.runtimeConfig() : api.readLarge(cmd));
+	const reply = await api.readLarge(cmd);
 	if (typeof reply?.content !== 'string')
 		throw new Error(_('Unexpected response from the router.'));
-	// The editor formats only compact text that JSON.parse cannot damage; see prettyIfSafe.
-	if (cmd === 'runtime-config')
-		try {
-			reply.content = JSON.stringify(JSON.parse(reply.content), null, 2);
-		}
-		catch (_) { /* Show the text as it is. */ }
+	// runtime-config arrives pretty-printed with exact numbers; JSON.parse would damage them.
 	return reply;
 };
+
+function codeArea(content, options) {
+	const widget = new ui.Textarea(content, { monospace: true, wrap: false, rows: 24, ...options }).render();
+	const area = widget.querySelector('textarea');
+	area.classList.add('mw-code');
+	area.setAttribute('spellcheck', 'false');
+	return [ widget, area ];
+}
 
 function renderEditor(sub) {
 	const readOnly = api.readOnly();
@@ -118,26 +114,25 @@ function renderEditor(sub) {
 	});
 	const restoreNote = E('div', { class: 'cbi-value-description' },
 		text(_('Automatic updates will replace the restored configuration again.')));
-	restoreNote.hidden = sub.auto_update === false;
+	// A locked interval updates even when the user chose Never.
+	restoreNote.hidden = !(sub.effective_interval > 0);
 	const openEditor = () => {
 		if (configArea || loading)
 			return;
 		loadingState(editorBody);
 		loading = readConfig('read-config').then(config => {
-			// LuCI's own monospace textarea (as for code fields on stock pages).
-			const widget = new ui.Textarea(prettyIfSafe(config.content), { id: 'mw-config', monospace: true, wrap: false, rows: 24 }).render();
-			configArea = widget.querySelector('textarea');
-			configArea.classList.add('mw-code');
-			configArea.setAttribute('spellcheck', 'false');
+			const [ widget, area ] = codeArea(prettyIfSafe(config.content), { id: 'mw-config' });
+			configArea = area;
 			// The textarea normalises CRLF; compare against what it holds, not the stored bytes.
 			original = configArea.value;
 			editorBody.replaceChildren(
 				E('label', { class: 'cbi-value-title mw-label', for: 'widget.mw-config' }, text(_('config.json'))),
 				widget,
-				...(readOnly ? [] : [ E('div', { class: 'mw-row' }, [ validate, apply, ...(sub.config_backup ? [ restore ] : []) ]), checkResult ]),
+				...(readOnly ? [] : [ E('p', { class: 'cbi-value-description' }, text(_('Use “Save config” to apply editor changes.'))),
+					E('div', { class: 'mw-row' }, [ validate, apply, ...(sub.config_backup ? [ restore ] : []) ]), checkResult ]),
 				...(sub.config_backup && !readOnly ? [ restoreNote ] : []));
 		}).catch(e => {
-			editorBody.replaceChildren(loadError(e, openEditor));
+			editorBody.replaceChildren(api.loadError(e, openEditor, _('Cannot load the configuration: %s')));
 		}).finally(() => {
 			editorBody.removeAttribute('aria-busy');
 			loading = null;
@@ -146,9 +141,8 @@ function renderEditor(sub) {
 
 
 	return E('div', { class: 'mw-page' }, [ api.style(), E('div', { class: 'cbi-section' }, [
-		...(!readOnly ? [ E('h3', text(_('Xray config'))),
-			E('p', { class: 'cbi-value-description' }, text(_('Use “Save config” below to apply editor changes.'))),
-			api.toggle(_('Show config editor'), _('Hide config editor'), editor, openEditor) ] : [])
+		...(!readOnly ? [ E('h3', text(_('Xray configuration'))),
+			api.toggle(_('Open editor'), _('Hide config editor'), editor, openEditor) ] : [])
 	]) ]);
 }
 
@@ -157,17 +151,13 @@ return baseclass.extend({
 
 	render: function(sub, section) {
 		if (sub?.error) {
-			const again = E('button', { class: 'cbi-button', type: 'button' }, text(_('Try again')));
-			again.addEventListener('click', () => location.reload());
 			return E('div', { class: 'mw-page' }, [
 				api.style(),
-
-					E('div', { class: 'alert-message error', role: 'alert' }, [
-					E('p', text(_('Cannot load subscription settings: %s').format(api.errorText(sub.error)))),
-					again
-				])
+				api.loadError(sub.error, () => location.reload(), _('Cannot load subscription settings: %s'))
 			]);
 		}
+		if (sub?.hide_config && (section === 'editor' || section === 'runtime'))
+			return E('p', { class: 'mw-muted' }, text(_('The provider has hidden the configuration.')));
 		if (section === 'editor')
 			return renderEditor(sub);
 		if (section === 'runtime') {
@@ -183,10 +173,7 @@ return baseclass.extend({
 					if (request !== runtimeRequest)
 						return;
 					runtime.removeAttribute('aria-busy');
-					const widget = new ui.Textarea(config.content, { id: 'mw-runtime', monospace: true, wrap: false, rows: 24, readonly: true }).render();
-					const area = widget.querySelector('textarea');
-					area.classList.add('mw-code');
-					area.setAttribute('spellcheck', 'false');
+					const [ widget, area ] = codeArea(config.content, { id: 'mw-runtime', readonly: true });
 					area.setAttribute('aria-label', _('Configuration passed to Xray'));
 					runtime.replaceChildren(
 						E('p', { class: 'mw-muted' }, text(_('Config passed to Xray, with router rules added. Secrets are masked with ***.'))),
@@ -196,108 +183,36 @@ return baseclass.extend({
 					if (request !== runtimeRequest)
 						return;
 					runtime.removeAttribute('aria-busy');
-					runtime.replaceChildren(loadError(e, openRuntime));
+					runtime.replaceChildren(api.loadError(e, openRuntime, _('Cannot load the configuration: %s')));
 				});
 			};
 
-			return E('div', { class: 'mw-page' }, [ api.style(),
-				E('div', { class: 'cbi-section mw-page' }, [ api.toggle(_('Show running config'), _('Hide running config'), runtime, openRuntime) ]) ]);
+			return api.toggle(_('Running Xray configuration'), _('Hide running config'), runtime, openRuntime);
 		}
 		const readOnly = api.readOnly();
-		// Saved subscriptions; without any, the page is the one-link form.
+		// Saved subscriptions; without any, the page is the first-link form. The backend keeps an active
+		// subscription exactly while the list is not empty, so sub.url is set only together with items.
 		const items = Array.isArray(sub.subscriptions) ? sub.subscriptions : [];
 		// type=text: some themes (openwrt-2020) style only text inputs.
 		const url = E('input', { id: 'mw-url', type: 'text', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
-			class: 'cbi-input-text', style: 'width: 100%',
-			value: sub.url || '', placeholder: 'https://provider.example/sub/…' });
+			class: 'cbi-input-text', style: 'width: 100%', placeholder: 'https://provider.example/sub/…' });
 		const urlForm = E('form', { action: '', style: 'width: 100%' }, [ url ]);
 		urlForm.addEventListener('submit', e => {
 			e.preventDefault();
-			if (readOnly)
-				return;
-			(url.value.trim() ? update : save).click();
+			if (!readOnly)
+				connect.click();
 		});
-		const auto = E('input', { id: 'mw-auto', type: 'checkbox', class: 'cbi-input-checkbox',
-			disabled: readOnly || !sub.url || api.jobRunning || null, checked: sub.auto_update !== false ? '' : null });
-		const autoWidget = E('div', { class: 'cbi-checkbox' }, [ auto, E('label', { for: 'mw-auto' }, [ E('i', {}) ]) ]);
-		const autoHint = E('div', { class: 'cbi-value-description' });
-		// The header period also counts while auto-update is still off.
-		const header = Number(sub.header_interval);
-		const period = header >= 1 && header <= 8760 ? header : 0;
-		let savedAuto = sub.auto_update !== false;
-		const describeAuto = () => {
-			autoHint.textContent = (!auto.checked ? _('Only when you press Update now.')
-				: _('Update interval from the subscription: every %d h.').format(period));
-		};
-		describeAuto();
-		const save = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-save' }, text(sub.url ? _('Save') : _('Connect')));
+		const connect = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-save' }, text(_('Connect')));
 		const update = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-action important' }, text(_('Update now')));
+		// The same job as Connect on Home (download, check, enable and start).
+		connect.addEventListener('click', () => connect.disabled || api.jobRunning ? null
+			: api.busy(connect, () => api.connect(url.value.trim())));
+		update.addEventListener('click', () => update.disabled || api.jobRunning ? null
+			: api.busy(update, async () => {
+				const res = await api.job('update-subscription');
+				api.reloadResult(res, api.actionNotice(res.action));
+			}));
 
-		const saveSettings = () => api.write('set-subscription', url.value.trim(), auto.checked ? '1' : '0');
-
-
-		const updateSubscription = async link => {
-			const changed = link !== (sub.url || '');
-			let res;
-			if (!changed)
-				await saveSettings();
-			// A new link is saved only after it downloads and passes the check.
-			try {
-				res = await api.job('update-subscription', ...(changed ? [ link ] : []));
-			}
-			catch (e) {
-				throw new Error(e.message + (changed && sub.url ? ' ' + _('The previous link is kept.') : ''));
-			}
-			api.reloadResult(res, api.actionNotice(res.action));
-		};
-
-		save.addEventListener('click', async () => {
-			if (save.disabled || api.jobRunning)
-				return;
-			const link = url.value.trim();
-			// No link saved yet: the same job as Connect on Home (download, check, enable and start).
-			if (!sub.url)
-				return api.busy(save, async () => {
-					await api.connect(link);
-				});
-			const changed = link && link !== (sub.url || '');
-			if (!link && sub.url && !await api.confirm(_('Stop using the subscription?'), _('XrayWRT keeps the current configuration, but it will no longer be updated.'), _('Disable'), { danger: true }))
-				return;
-			return api.busy(save, async () => {
-				if (changed)
-					return updateSubscription(link);
-				await saveSettings();
-				sub.url = link;
-				auto.disabled = readOnly || !link;
-				api.notify(_('Subscription settings saved.'));
-			});
-		});
-		update.addEventListener('click', async () => {
-			if (update.disabled || api.jobRunning)
-				return;
-			const link = url.value.trim();
-			return api.busy(update, async () => {
-				if (!link)
-					throw new Error(_('Enter the subscription link, or press Save to stop using a subscription.'));
-				return updateSubscription(link);
-			});
-		});
-
-		auto.addEventListener('change', () => {
-			if (readOnly || !sub.url || auto.disabled || api.jobRunning)
-				return;
-			return api.busy(auto, async () => {
-				try {
-					await api.write('set-subscription', sub.url, auto.checked ? '1' : '0');
-					savedAuto = auto.checked;
-					api.notify(_('Subscription settings saved.'));
-				}
-				finally {
-					auto.checked = savedAuto;
-					describeAuto();
-				}
-			});
-		});
 
 		// A row's job; the page reloads with its notice.
 		const rowButton = (label, cls, run) => {
@@ -305,9 +220,11 @@ return baseclass.extend({
 			button.addEventListener('click', () => button.disabled || api.jobRunning ? null : run(button));
 			return button;
 		};
+		const labels = [ _('Name'), _('Status'), _('Data used'), _('Subscription expiry'), _('Updated') ];
+		if (!readOnly) labels.push(_('Actions'));
 		const subscriptionRow = item => {
 			const data = item.meta || {};
-			const cell = value => E('td', { class: 'td' }, text(value));
+			const [ traffic, expires ] = api.subscriptionTexts(data);
 			const actions = [];
 			if (!item.active)
 				actions.push(rowButton(_('Use'), 'cbi-button-action', button => api.busy(button, async () => {
@@ -323,23 +240,16 @@ return baseclass.extend({
 						api.reloadResult(res, _('Subscription deleted.'));
 					});
 				}));
-			return E('tr', { class: 'tr' }, [
-				cell(item.name),
-				cell(item.active ? _('Active') : ''),
-				cell(data.upload != null || data.download != null || data.total != null ? api.trafficSummary(data) : '—'),
-				cell(data.expire != null ? (Number(data.expire) === 0 ? _('Never') : api.formatDate(data.expire)) : '—'),
-				cell(item.updated ? api.formatDate(item.updated) : '—'),
-				E('td', { class: 'td' }, readOnly ? [] : actions)
-			]);
+			const values = [ item.name, item.active ? _('In use') : '', traffic, expires, item.updated ? api.formatDate(item.updated) : '—' ];
+			const cells = values.map((value, i) => E('td', { class: 'td', 'data-title': value ? labels[i] : null }, text(value)));
+			if (!readOnly)
+				cells.push(E('td', { class: 'td cbi-section-actions', 'data-title': labels[5] }, actions.length ? [ E('div', { class: 'mw-row' }, actions) ] : []));
+			return E('tr', { class: 'tr' }, cells);
 		};
-		const subscriptionTable = E('table', { class: 'table cbi-section-table' }, [
-			E('tr', { class: 'tr table-titles' }, [ _('Name'), _('Status'), _('Data used'), _('Expires'), _('Last update'), _('Actions') ]
-				.map(label => E('th', { class: 'th', scope: 'col' }, text(label)))),
-			...items.map(subscriptionRow)
-		]);
+		const subscriptionTable = api.dataTable(labels, E('tbody', { class: 'tbody' }, items.map(subscriptionRow)));
 		const addUrl = E('input', { id: 'mw-add-url', type: 'text', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
 			class: 'cbi-input-text', style: 'width: 100%', placeholder: 'https://provider.example/sub/…' });
-		const addButton = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-add' }, text(_('Add subscription')));
+		const addButton = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-add' }, text(_('Add')));
 		const addForm = E('form', { action: '', style: 'width: 100%' }, [ addUrl ]);
 		addForm.addEventListener('submit', e => {
 			e.preventDefault();
@@ -366,25 +276,15 @@ return baseclass.extend({
 			E('div', { class: 'cbi-section' }, [
 				...(items.length ? [ subscriptionTable,
 					...(readOnly ? [] : [ E('div', { class: 'cbi-value' }, [
-						E('label', { class: 'cbi-value-title', for: 'mw-add-url' }, text(_('Add subscription'))),
-						E('div', { class: 'cbi-value-field' }, [ addForm, E('div', { class: 'mw-row' }, [ addButton ]),
-							E('div', { class: 'cbi-value-description' }, text(_('Add a subscription link, then press "Use" to switch to it.'))) ])
+						E('label', { class: 'cbi-value-title', for: 'mw-add-url' }, text(_('Subscription link'))),
+						E('div', { class: 'cbi-value-field' }, [ addForm, E('div', { class: 'mw-row' }, [ addButton ]) ])
 					]) ]) ] : [ E('div', { class: 'cbi-value' }, [
-					E('label', { class: 'cbi-value-title', for: 'mw-url' }, text(_('Subscription URL'))),
+					E('label', { class: 'cbi-value-title', for: 'mw-url' }, text(_('Subscription link'))),
 					E('div', { class: 'cbi-value-field' }, [ urlForm,
-						E('div', { class: 'cbi-value-description' }, text(_('Subscription link. Leave empty to use your own configuration.'))) ])
+						E('div', { class: 'cbi-value-description' }, text(_('Subscription link. Not needed if you use your own configuration.'))) ])
 				]) ]),
-				...(period > 0 ? [ E('div', { class: 'cbi-value' }, [
-					E('label', { class: 'cbi-value-title', for: 'mw-auto' }, text(_('Update automatically'))),
-					E('div', { class: 'cbi-value-field' }, [ autoWidget, autoHint ])
-				]) ] : sub.url ? [ E('p', { class: 'mw-muted' }, text(_('No automatic update schedule. Press "Update now" to update manually.'))) ] : []),
-				...(readOnly ? [] : [ E('div', { class: 'cbi-value' }, [ E('label', { class: 'cbi-value-title' }, []),
-					E('div', { class: 'cbi-value-field' }, [ E('div', { class: 'mw-row' }, items.length ? [ update ] : sub.url ? [ save, update ] : [ save ]) ]) ]) ])
+				...(readOnly ? [] : [ E('div', { class: 'mw-row' }, items.length ? [ update ] : [ connect ]) ])
 			])
 		]);
-	},
-
-	handleSave: null,
-	handleSaveApply: null,
-	handleReset: null
+	}
 });

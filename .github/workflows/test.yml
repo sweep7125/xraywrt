@@ -23,4 +23,4 @@ jobs:
       - name: Build test image
         run: docker build -t xraywrt-test:local -f Dockerfile.test .
       - name: Run tests
-        run: docker run --rm -v "$PWD:/workspace:ro" -w /workspace xraywrt-test:local bash tests/run.sh
+        run: docker run --rm -e XRAY_TEST_REQUIRED=1 -e TEST_JOBS=4 -v "$PWD:/workspace:ro" -w /workspace xraywrt-test:local bash tests/run.sh

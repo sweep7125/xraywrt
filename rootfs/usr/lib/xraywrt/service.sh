@@ -26,6 +26,9 @@ apply_result() {
 		status=saved
 		if service_running; then
 			if [ -f "$DEGRADED_FILE" ]; then apply_pending=degraded; else apply_pending=starting; fi
+		elif [ ! -f "$USER_STOP_FILE" ] && supervisor_alive; then
+			# The supervisor (preparing or backing off after a failed start) applies them itself.
+			apply_pending=starting
 		else
 			apply_pending=stopped
 		fi
@@ -42,10 +45,11 @@ policy_apply() {
 	nft_apply || return 1
 	if route_setup && dns_apply; then
 		rm -f "$APPLY_WARNING_FILE"
-		log "Policy applied ($POLICY_MODE)"
+		# A ruleset that is already live (supervisor reload, respawn after a crash) is not logged again.
+		[ "$NFT_LOADED" != 1 ] || log "Policy applied ($POLICY_MODE)"
 		return 0
 	fi
-	policy_cleanup
+	[ ! -f "$USER_STOP_FILE" ] || policy_cleanup
 	return 1
 }
 
@@ -72,9 +76,14 @@ policy_cleanup() {
 }
 
 service_pid() {
-	local pid=""
+	local pid="" extra=""
 
-	pid="$(cat "$SERVICE_PID_FILE" 2>/dev/null)" || return 1
+	{
+		IFS= read -r pid || :
+		while IFS= read -r extra || [ -n "$extra" ]; do
+			[ -z "$extra" ] || return 1
+		done
+	} 2>/dev/null <"$SERVICE_PID_FILE" || return 1
 	is_uint "$pid" && kill -0 "$pid" 2>/dev/null || return 1
 	grep -q "$XRAY_BIN" "/proc/$pid/cmdline" 2>/dev/null || return 1
 	echo "$pid"
@@ -84,9 +93,18 @@ service_running() {
 	service_pid >/dev/null
 }
 
+supervisor_alive() {
+	pgrep -f "$SUPERVISOR_PATTERN" >/dev/null 2>&1
+}
+
 # Ready = policy applied to a live Xray (run_service writes the marker).
 service_ready() {
 	[ -f "$RUNNING_MARKER" ] && service_running
+}
+
+# Live core: ready, or degraded (policy retained).
+service_live() {
+	service_ready || { service_running && [ -f "$DEGRADED_FILE" ]; }
 }
 
 # Remove leftovers of a crashed or killed service. An Xray without its
@@ -100,7 +118,7 @@ service_recover() {
 	for pid in $(service_pid) $(pgrep -f "^$XRAY_BIN run -c $RUNTIME_CONFIG\$" 2>/dev/null); do
 		kill -9 "$pid" 2>/dev/null
 	done
-	policy_cleanup
+	[ ! -f "$USER_STOP_FILE" ] || policy_cleanup
 	rm -f "$RUNNING_MARKER" "$SERVICE_PID_FILE" "$SUPERVISOR_PID_FILE"
 }
 
@@ -116,7 +134,6 @@ uninstall_cleanup() {
 	rm -f "$RUNNING_MARKER" "$SERVICE_PID_FILE" || rc=1
 	cron_sync "$CRON_MARKER" 0 "" || rc=1
 	# Spec 12: the xraywrt-core package removes its own binary.
-	core_package_installed || rm -f "$XRAY_BIN" || rc=1
 	rm -f "$XRAY_BIN.new" "$XRAY_BIN.old" || rc=1
 	rm -rf "$XRAY_SHARE_DIR" "$XRAY_SUBS_DIR"/*/share || rc=1
 	# A journal left behind would be replayed after a reinstall.
@@ -130,7 +147,7 @@ uninstall_cleanup() {
 # Build and check a runtime config from $XRAY_CONFIG; remember the result.
 # Without the core the generated config stays for status, the check fails.
 runtime_config_build() {
-	local key="" inputs="" params="" XRAY_RULE_REMOTE=""
+	local key="" inputs="" params="" XRAY_RULE_REMOTE="" quiet="${XRAYWRT_QUIET:-0}"
 
 	geodata_recover || return 1
 	# Recovery or a completed switch during the lock wait may have changed the active settings.
@@ -139,37 +156,50 @@ runtime_config_build() {
 
 	xray_config_prepare "$XRAY_CONFIG"
 	runtime_config_key_store ""
-	xray_config_generate "$XRAY_CONFIG" "$1" "" "$params" || {
+	# A failed build leaves no file: the respawned supervisor then rebuilds
+	# from the current config rather than running a stale or rejected one.
+	# A retry of a remembered rejection: the first build already logged the warnings.
+	[ -z "$(find "$CONFIG_REJECTED_FILE" -mmin -30 2>/dev/null)" ] || quiet=1
+	XRAYWRT_QUIET="$quiet" xray_config_generate "$XRAY_CONFIG" "$1" "$params" start || {
 		# A rejected config fails the same way on every hotplug retry.
 		# The parser's reason is already the last error; the check itself failed.
 		[ "$?" != 2 ] || { CONFIG_TEST_OUTPUT="" GEODATA_TRANSIENT=0; config_check_record err && : >"$CONFIG_INVALID_FILE"; }
+		rm -f "$1"
 		return 1
 	}
 	[ -x "$XRAY_BIN" ] || { xray_config_test "$1"; return 1; }
 	# Spec 10: files nothing needs only take flash; before the stamp key,
-	# which hashes the share/ listing.
+	# which hashes the remaining geodata.
 	geodata_prune "$1.profile"
-	if { key="$(xray_config_test_key "$1")" && [ "$key" = "$(cat "$CONFIG_TESTED_FILE" 2>/dev/null)" ]; } ||
+	key="$(xray_config_test_key "$1")" || key=""
+	# The supervisor retries every few seconds: do not download geodata and test
+	# the same rejected config again. A Start, or a new config, core or geodata, retests.
+	# The key misses geodata downloaded during the test: retry after 30 min in case it was stale.
+	if [ -n "$key" ] && [ "$key" = "$(cat "$CONFIG_REJECTED_FILE" 2>/dev/null)" ] &&
+		[ -n "$(find "$CONFIG_REJECTED_FILE" -mmin -30 2>/dev/null)" ]; then
+		# Home keeps the first reason; the log, every few seconds, gets nothing.
+		LAST_ERROR_KEEP=1
+		: >"$CONFIG_INVALID_FILE"
+		rm -f "$1"
+		return 1
+	fi
+	if { [ -n "$key" ] && [ "$key" = "$(cat "$CONFIG_TESTED_FILE" 2>/dev/null)" ]; } ||
 		xray_config_test "$1" "$XRAY_BIN" "$key"; then
 		config_check_record ok
 		runtime_config_key_store "$inputs"
 		return 0
 	fi
 	config_check_record err
+	# Only Xray's own verdict repeats; a failed download, low memory or an OOM kill may pass on the next retry.
+	[ "${CONFIG_REJECTED:-0}" != 1 ] || [ -z "$key" ] || atomic_write "$CONFIG_REJECTED_FILE" "$key"
+	rm -f "$1"
 	return 1
 }
 
 cron_update() {
 	settings_require || return 1
 
-	local enabled=0 urls=""
-
-	[ "$SUBSCRIPTION_INTERVAL" -gt 0 ] && [ -n "$SUBSCRIPTION_URL" ] && enabled=1
-	if [ "$enabled" -eq 0 ] && [ "$LISTS_INTERVAL" -gt 0 ]; then
-		urls="$(lists_urls)" || return 1
-		[ -z "$urls" ] || enabled=1
-	fi
-	cron_sync "$CRON_MARKER" "$enabled" "$CRON_MINUTE * * * * /usr/bin/xraywrt auto-update >/dev/null 2>&1"
+	cron_sync "$CRON_MARKER" 1 "$CRON_MINUTE * * * * /usr/bin/xraywrt auto-update >/dev/null 2>&1"
 }
 
 # Everything that can fail before procd starts Xray, with clear errors.
@@ -177,7 +207,6 @@ service_prepare() {
 	service_recover
 	settings_ensure_generated && settings_load || return 1
 	runtime_dirs_init || return 1
-	dns_guard || return 1
 	cron_update || warn "Failed to update cron schedule"
 	runtime_config_build "$RUNTIME_CONFIG"
 }
@@ -191,16 +220,28 @@ last_error_record() {
 	return 0
 }
 
-# `xraywrt prepare`: service_prepare under the lock; a failure is recorded.
-service_prepare_cmd() {
+# start_error_run <cmd...>: stderr passes through; a failure becomes the start error
+# unless it set LAST_ERROR_KEEP=1 to keep the recorded one.
+start_error_run() {
 	local errfile="$LAST_ERROR_FILE.err.$$" rc=0
 
-	ensure_dir "$PKG_STATE_DIR" || return 1
-	with_lock service_prepare 2>"$errfile" || rc=$?
+	LAST_ERROR_KEEP=0
+	"$@" 2>"$errfile" || rc=$?
 	cat "$errfile" >&2
-	[ "$rc" -eq 0 ] || last_error_record "$errfile"
+	[ "$rc" -eq 0 ] || { [ "$LAST_ERROR_KEEP" = 1 ] && [ -s "$LAST_ERROR_FILE" ]; } || last_error_record "$errfile"
 	rm -f "$errfile"
 	return "$rc"
+}
+
+# `xraywrt prepare`: service_prepare under the lock; a failure is recorded.
+service_prepare_cmd() {
+	ensure_dir "$PKG_STATE_DIR" || return 1
+	start_error_run with_lock service_prepare
+}
+
+# Without a runtime config (a boot start, or a failed Start) the supervisor runs the whole prepare.
+runtime_config_ready() {
+	if [ -s "$RUNTIME_CONFIG" ]; then settings_load; else with_lock service_prepare; fi
 }
 
 port_listening() {
@@ -222,7 +263,8 @@ wait_for_ready() {
 		# Called from run_service: abort when a stop was requested.
 		[ "${stop:-0}" -eq 0 ] || return 1
 		kill -0 "$pid" 2>/dev/null || return 1
-		[ -S "$XRAY_API_SOCKET" ] && port_listening tcp "$XRAY_TPROXY_PORT" && port_listening udp "$XRAY_DNS_PORT" && return 0
+		[ -S "$XRAY_API_SOCKET" ] && port_listening tcp "$XRAY_TPROXY_PORT" &&
+			{ dns_passthrough || port_listening udp "$XRAY_DNS_PORT"; } && return 0
 		sleep 1
 		i=$((i + 1))
 	done
@@ -232,6 +274,10 @@ wait_for_ready() {
 # An A answer from the core DNS inbound, asked past dnsmasq: the core takes,
 # routes and resolves queries. -retry=0 is rejected by BusyBox.
 dns_probe() {
+	if dns_passthrough; then
+		xray_api statsquery "$XRAY_API_TIMEOUT" >/dev/null 2>&1
+		return $?
+	fi
 	nslookup -type=a -port="$XRAY_DNS_PORT" -timeout=5 -retry=1 "$WATCHDOG_PROBE_DOMAIN" 127.0.0.1 >/dev/null 2>&1
 }
 
@@ -250,7 +296,10 @@ stop_child() {
 
 # Start the core on $RUNTIME_CONFIG; sets pid (run_service local).
 core_spawn() {
+	local tz=""
+
 	pid=""
+	core_package_installed || return 1
 	chmod 700 "$PKG_STATE_DIR" || return 1
 	# The core leaves the socket after SIGKILL. Its lock is released by the kernel.
 	if [ -S "$XRAY_API_SOCKET" ]; then
@@ -258,7 +307,13 @@ core_spawn() {
 	fi
 	rm -f "$OBSERVATORY_FILE"
 	geodata_snapshot || { rm -f "$RUNTIME_CONFIG.geodata" "$RUNTIME_CONFIG.geodata.tmp.$$"; warn "Cannot record core geodata state; hot apply disabled"; }
-	XRAY_LOCATION_ASSET="$XRAY_SHARE_DIR" "$XRAY_BIN" run -c "$RUNTIME_CONFIG" 9>&- &
+	# The core runs geodata.cron in TZ, else in /etc/localtime, which OpenWrt
+	# leaves without zone data (UTC); the router's zone is in /etc/TZ.
+	tz="$(cat "$SYSTEM_TZ_FILE" 2>/dev/null)" || tz=""
+	(
+		if [ -n "$tz" ]; then export TZ="$tz"; else unset TZ; fi
+		XRAY_LOCATION_ASSET="$XRAY_SHARE_DIR" exec "$XRAY_BIN" run -c "$RUNTIME_CONFIG"
+	) 9>&- &
 	pid=$!
 	echo "$pid" >"$SERVICE_PID_FILE"
 }
@@ -390,16 +445,13 @@ service_recovery_reload() {
 	service_recovery_allowed "$1" || return 0
 	if policy_reapply; then
 		if ! service_recovery_allowed "$1"; then
-			policy_cleanup
+			[ ! -f "$USER_STOP_FILE" ] || policy_cleanup
 			return 0
 		fi
-		if ! atomic_write "$RUNNING_MARKER" "$1"; then
-			policy_cleanup
-			return 1
-		fi
+		atomic_write "$RUNNING_MARKER" "$1" || return 1
 		if ! service_recovery_allowed "$1"; then
 			[ "$(cat "$RUNNING_MARKER" 2>/dev/null)" != "$1" ] || rm -f "$RUNNING_MARKER"
-			policy_cleanup
+			[ ! -f "$USER_STOP_FILE" ] || policy_cleanup
 			return 0
 		fi
 		rm -f "$DEGRADED_FILE" "$LAST_ERROR_FILE" "$APPLY_WARNING_FILE"
@@ -412,6 +464,16 @@ service_recovery_reload() {
 	return 1
 }
 
+# Back off procd's 5 s respawn outside the lock; a Start that recovers geodata and builds the config ends the wait.
+run_service_backoff() {
+	local i=0 journal="$XRAY_SHARE_DIR/.geodata-transaction"
+
+	while [ "$i" -lt "$PREPARE_RETRY_WAIT" ] && { [ ! -s "$RUNTIME_CONFIG" ] || [ -e "$journal" ] || [ -L "$journal" ]; }; do
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
 # procd payload. Exit 0 = stopped on request; exit 1 = failure, procd respawns.
 run_service() {
 	local pid="" fails=0 oks=0 stop=0 rc=1 degraded=0 error="" health="" restart=0 reason="" recovery_pid="" tick="" observe_ok=1 observe_wait=0
@@ -420,25 +482,13 @@ run_service() {
 	exec 9>&-
 	LOCK_DEPTH=0
 
+	ensure_dir "$PKG_STATE_DIR" || return 1
 	if [ -e "$XRAY_SHARE_DIR/.geodata-transaction" ] || [ -L "$XRAY_SHARE_DIR/.geodata-transaction" ]; then
-		# A killed supervisor may have left the policy on: never keep it without a core.
-		RUNTIME_LOCK_TIMEOUT=10 with_lock geodata_recover || { policy_cleanup; return 1; }
+		RUNTIME_LOCK_TIMEOUT=10 start_error_run with_lock geodata_recover || { run_service_backoff; return 1; }
 	fi
-	ensure_dir "$PKG_STATE_DIR" || { policy_cleanup; return 1; }
 	rm -f "$HEALTH_FILE" "$DEGRADED_FILE" "$OBSERVATORY_FILE"
+	start_error_run runtime_config_ready || { run_service_backoff; return 1; }
 	error="$LAST_ERROR_FILE.err.$$"
-	if ! { settings_load && {
-		[ -s "$RUNTIME_CONFIG" ] ||
-			with_lock runtime_config_build "$RUNTIME_CONFIG"
-	}; } 2>"$error"; then
-		cat "$error" >&2
-		last_error_record "$error"
-		rm -f "$error"
-		policy_cleanup
-		return 1
-	fi
-	cat "$error" >&2
-	rm -f "$error"
 	trap 'stop=1; XRAYWRT_STOP=1' INT TERM HUP
 	trap 'restart=1' USR1
 	echo "$$" >"$SUPERVISOR_PID_FILE"
@@ -448,7 +498,8 @@ run_service() {
 		kill -9 "$pid" 2>/dev/null && sleep 1
 	done
 	if ! { core_spawn && wait_for_ready "$pid"; }; then
-		service_error "core did not become ready; router stays on direct routing"
+		[ -f "$USER_STOP_FILE" ] || with_lock policy_reapply
+		service_error "core did not become ready"
 	elif with_lock service_ready_apply 2>"$error"; then
 		cat "$error" >&2
 		rm -f "$error"
@@ -520,19 +571,22 @@ run_service() {
 				continue
 			fi
 			oks=0
-			[ "$degraded" -eq 1 ] && continue
 			fails=$((fails + 1))
 			warn "watchdog: Xray $reason check failed ($fails/$WATCHDOG_FAILS)"
 			[ "$fails" -ge "$WATCHDOG_FAILS" ] || continue
-			# A live core with broken upstream DNS: go direct in place and
-			# keep probing; a dead core ends the loop and procd restarts it.
+			# Broken upstream DNS can recover in place; a hung API needs a new core.
+			if [ "$reason" = dns ] && ! xray_api statsquery "$XRAY_API_TIMEOUT" >/dev/null 2>&1; then
+				service_error "$(code_message core_hung 'Xray is not responding. XrayWRT is restarting it automatically.')"
+				rc=1
+				break
+			fi
+			[ "$degraded" -eq 1 ] && continue
 			RUNTIME_LOCK_TIMEOUT=0 lock_acquire 2>/dev/null || continue
 			atomic_write "$DEGRADED_FILE" "$reason"
 			rm -f "$RUNNING_MARKER"
-			policy_cleanup
 			lock_release
 			degraded=1
-			warn "watchdog: Xray $reason unresponsive, traffic goes direct"
+			warn "watchdog: Xray $reason unresponsive, retaining policy"
 		done
 		[ "$stop" -eq 1 ] || kill -0 "$pid" 2>/dev/null || {
 			service_error "Xray exited unexpectedly"
@@ -556,12 +610,12 @@ run_service() {
 	# the lock wait for procd's 30 s stop budget.
 	if RUNTIME_LOCK_TIMEOUT=10 lock_acquire; then
 		rm -f "$RUNNING_MARKER"
-		policy_cleanup
+		[ ! -f "$USER_STOP_FILE" ] || policy_cleanup
 		lock_release
 	else
 		warn "Runtime lock busy at stop; cleaning up without it"
 		rm -f "$RUNNING_MARKER"
-		policy_cleanup
+		[ ! -f "$USER_STOP_FILE" ] || policy_cleanup
 	fi
 	stop_child "$pid"
 	rm -f "$SERVICE_PID_FILE" "$SUPERVISOR_PID_FILE" "$HEALTH_FILE" "$DEGRADED_FILE" "$OBSERVATORY_FILE"
@@ -575,12 +629,19 @@ run_service() {
 # Called after procd sent the stop signal: wait until run-service finished its
 # cleanup so `stop` is synchronous, then clear anything left behind.
 service_wait_stopped() {
-	local owner="" i=0
+	local owner="" i=0 pid=""
 
 	owner="$(cat "$RUNNING_MARKER" 2>/dev/null)"
 	while { pgrep -f "$SUPERVISOR_PATTERN" >/dev/null 2>&1 || { is_uint "$owner" && kill -0 "$owner" 2>/dev/null; }; } && [ "$i" -lt 35 ]; do
 		sleep 1
 		i=$((i + 1))
+	done
+	# procd signals the supervisor pid only and has given up on it by now: a
+	# subshell left behind (a download during a retry build) would keep interception.
+	# Only after a timeout: a supervisor seen after a clean wait belongs to a new Start.
+	[ "$i" -lt 35 ] || for pid in $(pgrep -f "$SUPERVISOR_PATTERN" 2>/dev/null); do
+		for owner in $(pgrep -P "$pid" 2>/dev/null); do kill -9 "$owner" 2>/dev/null; done
+		kill -9 "$pid" 2>/dev/null
 	done
 	# No supervisor left: an Xray still alive after 5 s is an orphan.
 	i=0
@@ -599,11 +660,8 @@ service_reload() {
 
 	settings_load || return 1
 	cron_update || warn "Failed to update cron schedule"
-	if ! service_ready && ! { service_running && [ -f "$DEGRADED_FILE" ]; }; then
-		# A starting supervisor needs this lock for initial readiness; it reloads once ready.
-		service_running && return 0
-		return 0
-	fi
+	# A starting supervisor needs this lock for initial readiness; it reloads once ready.
+	service_live || return 0
 	[ ! -f "$USER_STOP_FILE" ] || return 0
 	runtime_refresh || rc=$?
 	[ "$rc" -ne 1 ] || return 1
@@ -627,8 +685,11 @@ runtime_refresh() {
 
 	xray_config_prepare "$XRAY_CONFIG"
 	{ IFS= read -r stored <"$RUNTIME_CONFIG.inputs"; } 2>/dev/null || :
-	[ -z "$inputs" ] || [ "$inputs" != "$stored" ] || ! [ -f "$RUNTIME_CONFIG" ] || ! [ -f "$PROFILE_FILE" ] || ! geodata_unchanged || return 0
-	xray_config_generate "$XRAY_CONFIG" "$candidate" "" "$params" || {
+	if [ -n "$inputs" ] && [ "$inputs" = "$stored" ] && [ -f "$RUNTIME_CONFIG" ] && [ -f "$PROFILE_FILE" ] && geodata_unchanged; then
+		dns_guard live
+		return $?
+	fi
+	xray_config_generate "$XRAY_CONFIG" "$candidate" "$params" live || {
 		rm -f "$candidate" "$candidate.profile"
 		return 1
 	}
@@ -662,19 +723,72 @@ auto_update_policy() {
 	lists_policy_apply
 }
 
+package_update_due() {
+	[ "$(date +%H)" = 04 ]
+}
+
+# package_overdue <state-field> <days>: the recorded success is more than <days> old.
+# Never recorded is not overdue: a fresh install waits for the 04 hour.
+package_overdue() {
+	local last=""
+	[ -f "$UPDATE_STATE" ] || return 1
+	last="$(xraywrt-json get "$1" empty "$UPDATE_STATE")" || return 1
+	is_uint "$last" && [ "$last" -gt 0 ] && [ "$(( $(date +%s) - last ))" -gt "$(($2 * 86400))" ]
+}
+
+# package_install_due [overdue]: the interval has passed, or with "overdue" twice the interval.
+package_install_due() {
+	local days="" last=""
+	case "${PACKAGE_UPDATE_INTERVAL:-never}" in
+	daily) days=1 ;;
+	3days) days=3 ;;
+	weekly) days=7 ;;
+	*) return 1 ;;
+	esac
+	[ "${1:-}" != overdue ] || { package_overdue last_install_check "$((days * 2))"; return; }
+	[ -f "$UPDATE_STATE" ] || return 0
+	last="$(xraywrt-json get last_install_check empty "$UPDATE_STATE")" || return 1
+	[ -z "$last" ] || { is_uint "$last" && [ "$(( $(date +%s) - last ))" -ge "$((days * 86400))" ]; }
+}
+
 auto_update() {
-	local urls="" result="" rc=0
+	local urls="" result="" rc=0 last_check="" day_old=0 errfile="$SUBSCRIPTION_ERROR_FILE.$$"
 
 	settings_load || return 1
 	if subscription_due; then
-		subscription_update || rc=1
+		# Only the scheduled update keeps its reason; Update now and Connect show theirs.
+		subscription_update 2>"$errfile" || { rc=1; cp "$errfile" "$SUBSCRIPTION_ERROR_FILE"; }
+		cat "$errfile" >&2
+		rm -f "$errfile"
 	fi
 	if [ "$LISTS_INTERVAL" -gt 0 ]; then
-		urls="$(lists_urls)" || return 1
+		urls="$(lists_urls)" || { urls=""; rc=1; }
 		if [ -n "$urls" ]; then
 			result="$(lists_update_remote 0 "$urls")" || rc=1
 			[ "$result" != changed ] || with_lock auto_update_policy || rc=1
 		fi
+	fi
+	# Outside the 04 hour failing work is retried at most once a day; last_check records every attempt.
+	# A missing core leaves the router without the service: never attempted, it is repaired at once.
+	# Asked once: a repair attempt rewrites last_check, which must not hide the catch-up below.
+	! package_overdue last_check 1 || day_old=1
+	if [ ! -x "$XRAY_BIN" ]; then
+		last_check="$(xraywrt-json get last_check empty "$UPDATE_STATE" 2>/dev/null)" || last_check=""
+		if [ -z "$last_check" ] || [ "$last_check" = 0 ] || package_update_due || [ "$day_old" = 1 ]; then
+			package_update core-update >/dev/null || rc=1
+		fi
+	fi
+	# A router that is off at night catches up in any hour once twice the cadence has passed.
+	if package_update_due; then
+		if package_install_due; then package_update nightly >/dev/null || rc=1
+		else package_update update-check >/dev/null || rc=1
+		fi
+	elif [ "$day_old" = 0 ]; then
+		:
+	elif package_install_due overdue; then
+		package_update nightly >/dev/null || rc=1
+	elif package_overdue last_success 2; then
+		package_update update-check >/dev/null || rc=1
 	fi
 	return "$rc"
 }

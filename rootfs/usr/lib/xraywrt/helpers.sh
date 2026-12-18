@@ -66,13 +66,32 @@ atomic_write() {
 
 # Stage beside the destination so publication is a same-filesystem rename.
 atomic_copy() {
-	local src="$1" dst="$2"
+	local src="$1" dst="$2" staging="${3:-$2.new.$$}"
 
-	if cp "$src" "$dst.new.$$" && mv -f "$dst.new.$$" "$dst"; then
+	if cp "$src" "$staging" && mv -f "$staging" "$dst"; then
 		return 0
 	fi
-	rm -f "$dst.new.$$"
+	rm -f "$staging"
 	return 1
+}
+
+# Replace <dst> with a command's output only when the command succeeds.
+atomic_output() {
+	local dst="$1"
+
+	shift
+	if "$@" >"$dst.tmp.$$" && mv -f "$dst.tmp.$$" "$dst"; then
+		return 0
+	fi
+	rm -f "$dst.tmp.$$"
+	return 1
+}
+
+# MEM_AVAIL: MemAvailable in bytes; fails when it cannot be read.
+mem_avail() {
+	MEM_AVAIL="$(awk '$1 == "MemAvailable:" { print $2; exit }' "$MEMINFO_FILE" 2>/dev/null)"
+	is_uint "$MEM_AVAIL" || return 1
+	MEM_AVAIL=$(($(uint_norm "$MEM_AVAIL") * 1024))
 }
 
 uci_get() {
@@ -101,6 +120,11 @@ subscription_id_valid() {
 	[ "${#1}" -le 32 ]
 }
 
+provider_locked() {
+	case " ${PROVIDER_LOCKS:-} " in *" $1 "*) return 0 ;; esac
+	return 1
+}
+
 subscription_option() {
 	subscription_id_valid "$1" || return 0
 	uci -q get "$PKG_CONFIG.$1.$2" 2>/dev/null || :
@@ -112,6 +136,10 @@ subscription_option_set() {
 
 subscription_ids() {
 	uci -q show "$PKG_CONFIG" 2>/dev/null | sed -n "s/^$PKG_CONFIG\.\([a-z0-9_]\{1,32\}\)=subscription\$/\1/p"
+}
+
+random_hex() {
+	hexdump -n "$1" -v -e '/1 "%02x"' /dev/urandom 2>/dev/null
 }
 
 subscription_new_id() {
@@ -142,10 +170,10 @@ lock_acquire() {
 		return 1
 	}
 	timeout="$(uint_norm "$timeout")"
-	ensure_dir "$(dirname "$lock")" || return 1
+	ensure_dir "${lock%/*}" || return 1
 	command exec 9>>"$lock" || return 1
 	while :; do
-		# run_service sets XRAYWRT_STOP from its signal trap.
+		# A stop signal can arrive while waiting for the lock.
 		[ "${XRAYWRT_STOP:-0}" = 0 ] || {
 			exec 9>&-
 			return 1
@@ -189,6 +217,7 @@ lock_busy() {
 	local lock="${RUNTIME_LOCK_FILE:-/var/run/xraywrt/runtime.flock}"
 
 	[ "${LOCK_DEPTH:-0}" -gt 0 ] && return 1
+	[ -d "${lock%/*}" ] || return 1
 	! ( exec 8>>"$lock"; flock -n 8 )
 }
 
@@ -227,7 +256,7 @@ cron_sync() {
 		rm -f "$cand"
 		return 0
 	fi
-	ensure_dir "$(dirname "$file")" || {
+	ensure_dir "${file%/*}" || {
 		rm -f "$cand"
 		return 1
 	}
@@ -273,7 +302,7 @@ xraywrt_lib_dir() {
 }
 
 # Mutating and heavyweight commands retain the full module set.
-XRAYWRT_MODULES="validate.sh settings.sh geodata.sh xray-config.sh fetch.sh subscription.sh lists.sh dns.sh nft.sh route.sh config.sh core.sh xray-api.sh service.sh pkg.sh status.sh migration.sh job.sh"
+XRAYWRT_MODULES="validate.sh settings.sh geodata.sh xray-config.sh fetch.sh subscription.sh lists.sh dns.sh nft.sh route.sh config.sh core.sh app.sh update.sh xray-api.sh service.sh pkg.sh status.sh migration.sh job.sh"
 
 xraywrt_load_modules() {
 	local module="" dir="" modules="$XRAYWRT_MODULES"
@@ -281,13 +310,15 @@ xraywrt_load_modules() {
 	case "${1:-}" in
 	status-json) modules="validate.sh settings.sh xray-config.sh dns.sh lists.sh service.sh nft.sh route.sh core.sh pkg.sh status.sh" ;;
 	profile-json) modules="validate.sh settings.sh xray-config.sh dns.sh lists.sh status.sh" ;;
-	lists-json) modules="lists.sh" ;;
-	check-ip) modules="validate.sh fetch.sh" ;;
+	lists-json) modules="validate.sh settings.sh xray-config.sh dns.sh lists.sh" ;;
 	diagnostics-json) modules="validate.sh dns.sh pkg.sh service.sh status.sh" ;;
-	logs-json) modules="validate.sh status.sh" ;;
-	subscription-json) modules="validate.sh settings.sh subscription.sh" ;;
-	balancers) modules="validate.sh settings.sh service.sh xray-api.sh" ;;
-	service-state-json) modules="validate.sh service.sh status.sh" ;;
+	logs-json | report-logs) modules="validate.sh status.sh" ;;
+	core-version-json) modules="validate.sh core.sh pkg.sh" ;;
+	profiles) modules="config.sh" ;;
+	read-config | report-config) modules="config.sh xray-config.sh" ;;
+	subscription-json) modules="validate.sh settings.sh subscription.sh xray-config.sh" ;;
+	balancers) modules="validate.sh settings.sh service.sh xray-api.sh xray-config.sh" ;;
+	service-state-json) modules="validate.sh service.sh nft.sh route.sh status.sh" ;;
 	job-status) modules="validate.sh job.sh" ;;
 	esac
 	dir="$(xraywrt_lib_dir)"
@@ -310,4 +341,9 @@ error_text() {
 		  line = substr(line, 1, room - 1); print line; used += length(line) + 1
 		}
 	' "$@"
+}
+
+# Run a test command and print its outcome as a JSON boolean.
+json_bool() {
+	if "$@"; then echo true; else echo false; fi
 }

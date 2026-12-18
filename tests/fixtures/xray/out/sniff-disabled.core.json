@@ -1,0 +1,91 @@
+{
+  "api": {
+    "listen": "/var/run/xraywrt/api.sock,0600",
+    "services": [
+      "HandlerService",
+      "RoutingService",
+      "StatsService"
+    ],
+    "tag": "xraywrt-api"
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 1080,
+      "protocol": "socks",
+      "sniffing": {
+        "destOverride": [
+          "tls"
+        ],
+        "enabled": false,
+        "routeOnly": false
+      },
+      "tag": "socks"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 7894,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "tls"
+        ],
+        "enabled": false,
+        "routeOnly": false
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-tproxy4"
+    },
+    {
+      "listen": "::1",
+      "port": 7894,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "tls"
+        ],
+        "enabled": false,
+        "routeOnly": false
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-tproxy6"
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "direct"
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "domain": [
+          "domain:example.com"
+        ],
+        "outboundTag": "direct"
+      }
+    ]
+  }
+}

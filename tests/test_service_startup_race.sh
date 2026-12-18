@@ -21,6 +21,7 @@ for entry in 'SERVICE_PID_FILE core.pid' 'SUPERVISOR_PID_FILE supervisor.pid' 'R
 set_paths
 XRAY_CONFIG="$RECOVERY_LIVE/source"; RUNTIME_CONFIG="$PKG_TMP_DIR/config.json"; PROFILE_FILE="$RUNTIME_CONFIG.profile"
 XRAY_BIN="$RECOVERY_LIVE/core"; SUPERVISOR_CMD="$RECOVERY_LIVE/cli run-service"
+core_package_installed() { :; }
 RUNTIME_LOCK_TIMEOUT=15; WATCHDOG_INTERVAL=0.05; WATCHDOG_FAILS=1; CORE_READY_WAIT=3
 core_version() { echo test; }
 settings_load() { :; }; cron_update() { :; }
@@ -30,7 +31,7 @@ xray_config_generate() { echo gen >>"$RECOVERY_LIVE/generations"; if [ "$PROBE" 
 xray_config_test() { echo test >>"$RECOVERY_LIVE/tests"; ! grep -q bad "$1"; }
 config_check_record() { :; }
 geodata_snapshot() { :; }; geodata_unchanged() { [ "$PROBE" = reject ]; }; balancer_overrides_apply() { :; }
-watchdog_observatory_ok() { :; }
+watchdog_observatory_ok() { :; }; xray_api() { :; }
 wait_for_ready() { [ "$PROBE" = reject ] || sleep 2; :; }
 dns_probe() { [ -f "$RECOVERY_LIVE/healthy" ]; }
 policy_apply() { cat "$RUNTIME_CONFIG" >>"$RECOVERY_LIVE/applied"; }
@@ -58,15 +59,18 @@ trap 'touch "$root/continue"; kill -TERM "$sup" 2>/dev/null; wait "$sup" 2>/dev/
 if [ "$PROBE" != reject ]; then
   if [ "$PROBE" = early ]; then
     i=0; while [ ! -f "$root/before-pid" ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done
-    [ -f "$root/before-pid" ] && [ ! -f "$SERVICE_PID_FILE" ]
+    [ -f "$root/before-pid" ]
+    [ ! -f "$SERVICE_PID_FILE" ]
   else
-    sleep 0.5
-    service_running && [ ! -f "$RUNNING_MARKER" ]
+    i=0; until service_running || [ $i -ge 75 ]; do sleep 0.02; i=$((i+1)); done
+    service_running
+    [ ! -f "$RUNNING_MARKER" ]
   fi
   if [ "$PROBE" = early ]; then uci set xraywrt.settings.core_log_level=beta; uci commit xraywrt; else echo beta >"$XRAY_CONFIG"; fi
   s=$(date +%s); rc=0; "$root/cli" reload 2>"$root/reload.err" || rc=$?
   echo "reload rc=$rc took=$(( $(date +%s) - s ))s runtime=$(cat "$RUNTIME_CONFIG")"
-  [ "$rc" -eq 0 ] && [ "$(( $(date +%s) - s ))" -lt 2 ]
+  [ "$rc" -eq 0 ]
+  [ "$(( $(date +%s) - s ))" -lt 2 ]
   [ "$(cat "$RUNTIME_CONFIG")" = alpha ]
   [ ! -s "$root/reload.err" ]
   if [ "$PROBE" = early ]; then
@@ -78,7 +82,8 @@ if [ "$PROBE" != reject ]; then
   i=0; while [ "$(cat "$RUNTIME_CONFIG")" != beta ] && [ $i -lt 300 ]; do sleep 0.02; i=$((i+1)); done
   echo "spawns:"; cat "$root/spawns"; echo "applied:"; cat "$root/applied"; echo "runtime=$(cat "$RUNTIME_CONFIG")"
   [ "$(cat "$RUNTIME_CONFIG")" = beta ] || { echo "settings not applied after readiness" >&2; exit 1; }
-  [ "$(head -n1 "$root/spawns")" = alpha ] && [ "$(head -n1 "$root/applied")" = alpha ]
+  [ "$(head -n1 "$root/spawns")" = alpha ]
+  [ "$(head -n1 "$root/applied")" = alpha ]
   i=0; while [ "$(wc -l <"$root/spawns")" -lt 2 ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done
   sleep 0.3
   [ "$(wc -l <"$root/spawns")" -eq 2 ] || { echo 'unexpected restart loop' >&2; exit 1; }
@@ -88,7 +93,8 @@ else
   "$root/cli" reload 2>/dev/null || echo "reload rejected rc=$?"
   touch "$root/healthy"
   sleep 1
-  [ -f "$RUNNING_MARKER" ] && [ ! -e "$DEGRADED_FILE" ]
+  [ -f "$RUNNING_MARKER" ]
+  [ ! -e "$DEGRADED_FILE" ]
   [ "$(cat "$RUNNING_MARKER")" = "$sup" ]
   [ "$(wc -l <"$root/tests")" -eq 2 ]
   [ "$(wc -l <"$root/generations")" -eq 2 ]

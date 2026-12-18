@@ -32,9 +32,12 @@ assert_false 'bi rejects non-object JSON' xray_api_bi main
 pass 'Xray bi/bo wrappers'
 
 # B3: runtime selectors are prefixes; UI targets are actual outbound tags.
-load_modules settings.sh
+load_modules settings.sh xray-config.sh
+PROFILE_FILE="$tmpdir/profile"
+XRAY_CONFIG="$tmpdir/source"
 RUNTIME_CONFIG="$tmpdir/runtime.json"
 cp "$ROOT_DIR/tests/fixtures/xray-api/config.json" "$RUNTIME_CONFIG"
+cp "$RUNTIME_CONFIG" "$XRAY_CONFIG"
 service_running() { return 0; }
 export API_FIXTURE="$ROOT_DIR/tests/fixtures/xray-api/bi-override.json"
 # Faithful UCI show quoting, including spaces and apostrophes in tag names.
@@ -43,6 +46,7 @@ uci() {
  [ "${1:-}" != -q ] || shift
  local op="$1" value="${2:-}" item
  case "$op" in
+ get) return 1 ;;
  show) printf '%s=' "$value"; for item in "${uci_entries[@]}"; do printf "'%s' " "${item//\'/\'\\\'\'}"; done; printf '\n' ;;
  revert) printf 'revert %s\n' "$value" >>"$tmpdir/uci.calls"; uci_entries=("${uci_saved[@]}") ;;
  del_list) local remaining=(); for item in "${uci_entries[@]}"; do [ "$item" = "${value#*=}" ] || remaining+=("$item"); done; uci_entries=("${remaining[@]}") ;;
@@ -60,6 +64,17 @@ assert_eq 'main backup' "$(jq -r '[.balancers[].tag] | join(" ")' <<<"$result")"
 assert_eq 'node-a node-b' "$(jq -r '.balancers[0].targets | join(" ")' <<<"$result")" 'selector expanded to candidate targets'
 assert_eq node-b "$(jq -r '.balancers[0].override' <<<"$result")" 'current override from live API'
 assert_eq '["node-a","node-b"]' "$(jq -c '.balancers[0].selected' <<<"$result")" 'API selection remains an array'
+printf 'set hide_config 1\n' >"$PROFILE_FILE"
+balancers_json | jq -e 'all(.balancers[]; (has("selector") or has("fallback") | not)) and .balancers[0].targets == ["node-a","node-b"] and .balancers[0].override == "node-b"' >/dev/null || fail 'hidden configuration keeps choices but omits selectors and fallbacks'
+rm "$PROFILE_FILE"
+(
+ xray_api_bi_raw() {
+  if [ "$1" = backup ]; then printf 'set hide_config 1\n' >"$PROFILE_FILE"; fi
+  cat "$API_FIXTURE"
+ }
+ balancers_json
+) | jq -e '(.balancers | length) == 2 and all(.balancers[]; (has("selector") or has("fallback") | not))' >/dev/null || fail 'visibility change during last bi hides all selectors and fallbacks'
+rm "$PROFILE_FILE"
 balancer_set main node-b >"$tmpdir/set.json"
 assert_eq 'backup=node-b main=node-b' "${uci_entries[*]}" 'set preserves other overrides'
 assert_eq true "$(jq -r .ok "$tmpdir/set.json")" 'set JSON result'
@@ -115,6 +130,7 @@ cat >"$XRAY_BIN" <<'STUB'
 printf '%s\n' "$*" >>"$API_CALLS"
 for arg do last="$arg"; done
 [ "$2" != bi ] || [ "$last" != "${API_FAIL_TAG:-}" ] || exit 1
+if [ "$last" = "${API_BAD_TAG:-}" ]; then printf 'timeout\n{}\n'; exit 0; fi
 [ "$2" != bi ] || cat "$API_FIXTURE"
 [ "$2" != bo ] || echo 'bo noise'
 STUB
@@ -155,6 +171,9 @@ assert_eq 'true false' "$(jq -r '[.balancers[0].settable, .balancers[2].settable
 assert_eq 'node-a true' "$(jq -r '.balancers[0] | [.saved, .stale] | join(" ")' <<<"$result")" 'saved override differing from the live one is stale'
 assert_eq 'null false' "$(jq -r '.balancers[2] | [(.saved | tostring), .stale] | join(" ")' <<<"$result")" 'no saved override, not stale'
 assert_eq '[{"tag":"missing","target":"node-a"}]' "$(jq -c .stale <<<"$result")" 'saved override of an absent balancer listed'
+: >"$API_CALLS"
+result="$(API_BAD_TAG=backup balancers_json)"
+assert_eq '[null,"api",null]' "$(jq -c '[.balancers[].error]' <<<"$result")" 'malformed multiline response cannot affect adjacent rows'
 : >"$API_CALLS"
 result="$(XRAY_API_LIST_TIMEOUT=0 balancers_json)"
 assert_eq node-a "$(jq -r '.balancers[1].fallback' <<<"$result")" 'time cap retains configured fallback'

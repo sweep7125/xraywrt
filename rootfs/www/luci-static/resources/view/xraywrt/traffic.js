@@ -16,7 +16,10 @@ const LIST_HELP = _('One IP address or subnet per line, or a link to a list.');
 // Targets listed in the hint before the rest hides behind a button.
 const TARGETS_SHOWN = 6;
 
-return view.extend({
+// The arrow shows the state to the eye only, not in the button's name.
+const arrowLabel = (label, arrow) => [ label, E('span', { 'aria-hidden': 'true' }, text(' ' + arrow)) ];
+
+return view.extend(api.guardView({
 	lists: {},
 	edited: {},
 
@@ -27,15 +30,15 @@ return view.extend({
 					throw new Error(_('Unexpected response from the router.'));
 				return lists;
 			}).catch((e) => ({ error: api.errorText(e) })),
-			api.read('profile-json').catch(() => ({})),
+			api.read('profile-json'),
 			callLeases().catch(() => null)
 		]);
 	},
 
 	// Lists are files, not UCI: buffer edits and upload them on save.
 	listOption: function(s, kind, title, description) {
-		const o = s.option(form.TextValue, '_' + kind, title, description || LIST_HELP);
-		o.rows = 6;
+		const o = s.option(form.TextValue, '_' + kind, title, description ?? LIST_HELP);
+		o.rows = kind === 'rules' ? 6 : 3;
 		o.monospace = true;
 		o.readonly = !!this.listsError;
 		o.cfgvalue = () => this.lists[kind];
@@ -52,78 +55,71 @@ return view.extend({
 	},
 
 	render: function([ lists, profile, leases ]) {
+		// Read-only accounts get no UCI (it holds the subscription links), and this form is UCI.
+		if (api.readOnly())
+			return E('div', { class: 'mw-page' }, [ api.style(), E('h2', text(_('Rules'))), E('p', { class: 'alert-message warning' }, text(api.ACCESS_DENIED)) ]);
 		this.listsError = lists.error;
 		this.lists = this.listsError ? { rules: '', src: '', direct_src: '' } : lists;
 		this.edited = {};
 		this.profile = profile || {};
-		const proxyFirst = this.profile.mode === 'proxy-first';
-		// profile-json failed: do not guess the mode or call lists inactive.
-		const modeKnown = proxyFirst || this.profile.mode === 'direct-first';
-		const m = new form.Map('xraywrt', _('What goes via VPN'), _('Choose which sites, addresses and devices go through the VPN and which go directly. These lists belong to the current subscription. Save & Apply applies the changes.'));
+		const modeKnown = ['core', 'fake-ip'].includes(this.profile.mode);
+		const recognizesSites = /(?:^|,)(?:http|tls|quic)(?:,|$)/.test(this.profile.sniff || '');
+		const ports = E('div'), warning = E('div');
+		const updateGuidance = mode => {
+			ports.replaceChildren(...(mode === 'fake-ip' ? [ E('p', text(_('Site rules with ports or a protocol apply to traffic Xray already sees. Use an IP or subnet to capture it.'))) ] : []));
+			warning.replaceChildren();
+			if (mode === 'core') {
+				warning.appendChild(E('p', text(_('In this mode, traffic already follows the subscription rules. Lines with core or no target change little. Use direct for exceptions.'))));
+				if (!recognizesSites)
+					warning.appendChild(E('p', text(_('Site recognition is not enabled in the configuration, so direct site rules without ports or a protocol are not used. Site rules with ports or a protocol also need recognized traffic.'))));
+			}
+		};
+		updateGuidance(this.profile.mode);
+		const description = _('Choose which sites and devices connect through your subscription’s server (VPN) and which connect directly. These rules apply to the current subscription.');
+		const note = api.lockedNote(this.profile, [ 'mode', 'rules' ]);
+		const m = new form.Map('xraywrt', _('Rules'), note ? [ description, note ] : description);
 		const s = m.section(form.NamedSection, 'settings', 'settings');
 
+		// The mode the configuration gives. An overridden mode hides it unless it sets it.
+		const own = this.profile.mode_source === 'user' ? this.profile.provider?.mode : this.profile.mode;
 		let o;
-		if (!modeKnown) {
+		const modeLocked = this.profile.locked?.includes('mode');
+		if (!modeKnown && !modeLocked) {
 			o = s.option(form.DummyValue, '_mode', _('Traffic mode'));
 			o.cfgvalue = () => api.modeLabel(this.profile.mode) + ' ' + _('(could not read the configuration)');
 		}
-		else {
-			const meaning = proxyFirst ? _('Everything goes via VPN except the addresses and devices below.')
-				: _('Only the addresses and devices below, plus the sites your subscription selects, go via VPN; everything else goes direct.');
-			// An overridden mode hides the configuration's own one unless it sets it.
-			const own = this.profile.mode_source === 'user' ? this.profile.provider?.mode : this.profile.mode;
-			o = api.providerScalar(this.profile, form.ListValue, 'mode', (Type) => {
-				const mode = s.option(Type, 'mode', _('Traffic mode'), meaning);
-				mode.value('proxy-first', api.modeLabel('proxy-first'));
-				mode.value('direct-first', api.modeLabel('direct-first'));
+		else if (!modeLocked) {
+			const meaning = mode => mode === 'core' ? _('Xray handles all traffic except the exclusions below.')
+				: mode === 'fake-ip' ? _('Xray handles fake IPs, selected addresses and devices. Requires FakeDNS and a regular DNS server.')
+				: _('The subscription does not specify a traffic mode.');
+			const modeOption = api.providerScalar(this.profile, form.ListValue, 'mode', (Type) => {
+				const mode = s.option(Type, 'mode', _('Traffic mode'), meaning(this.profile.mode));
+				mode.value('core', api.modeLabel('core'));
+				mode.value('fake-ip', api.modeLabel('fake-ip'));
 				mode.default = this.profile.mode;
 				return mode;
-			}, own ? _('From subscription: %s').format(api.modeLabel(own)) : _('From subscription'));
+			}, _('From subscription: %s').format(api.modeLabel(own || 'core')));
+			modeOption.onchange = (event, sid, value) => {
+				const mode = value === 'provider' ? own || 'core' : value;
+				updateGuidance(mode);
+				modeOption.description = meaning(mode);
+				event.target.closest('.cbi-value').querySelector('.cbi-value-description').textContent = modeOption.description;
+			};
 		}
 
 		this.titles = api.LIST_TITLES();
-		this.rulesOption(s, proxyFirst);
-		// VPN devices apply in direct-first; direct devices apply in both modes.
-		if (!modeKnown) {
-			this.devicesOption(s, 'src', _('Use a MAC address: it covers IPv4 and IPv6.'), leases);
-		}
-		else {
-			// "From subscription" is the mode the configuration gives, or proxy-first when it says nothing.
-			const configMode = this.profile.mode_source === 'user' ? this.profile.provider?.mode : this.profile.mode;
-			for (const [ mode, kind ] of [ [ 'direct-first', 'src' ] ]) {
-				o = this.devicesOption(s, kind, _('Use a MAC address: it covers IPv4 and IPv6.'), leases);
-				o.depends('mode', mode);
-				if (configMode === mode)
-					o.depends('mode', 'provider');
+		// VPN devices apply in fake-ip; direct devices apply in both modes.
+		if (!this.profile.locked?.includes('rules') && (!modeLocked || own === 'fake-ip')) {
+			o = this.devicesOption(s, 'src', '', leases);
+			if (modeKnown && !modeLocked) {
+				o.depends('mode', 'fake-ip');
+				if (own === 'fake-ip') o.depends('mode', 'provider');
 			}
 		}
 
-		this.devicesOption(s, 'direct_src', _('Direct devices bypass VPN rules, but client IPv6 blocking still applies.'), leases);
+		this.devicesOption(s, 'direct_src', _('These devices connect directly. IPv6 blocking still applies.'), leases);
 
-		// Nothing to refresh without a link in a list (provider lists may carry links).
-		const hasLinks = !!this.listsError || 'lists_interval' in (this.profile.provider || {}) ||
-			this.profile.provider_lists || Object.values(this.lists).some(t => /^\s*https?:\/\//m.test(String(t)));
-		if (hasLinks && !api.readOnly()) {
-			o = s.option(form.DummyValue, '_refresh_lists', _('Remote lists'), '');
-			// Wrapped: themes may right-align a field whose direct child is a button.
-			o.renderWidget = () => E('div', {}, [ this.refreshButton() ]);
-		}
-
-		// Lists
-		if (hasLinks) {
-			api.providerScalar(this.profile, form.ListValue, 'lists_interval', (Type = form.ListValue) => {
-				const v = s.option(Type, 'lists_interval', _('Auto-update lists'));
-				const values = [ '0', '1', '3', '6', '12', '24', '168' ];
-				const saved = uci.get('xraywrt', 'settings', 'lists_interval');
-				if (saved && /^\d+$/.test(saved) && !values.includes(saved))
-					values.push(saved);
-				for (const value of values)
-					v.value(value, api.intervalLabel(value));
-				v.default = '0';
-				v.rmempty = false;
-				return v;
-			});
-		}
+		this.rulesOption(s, ports, warning);
 
 		this.map = m;
 		return m.render().then((node) => {
@@ -132,7 +128,7 @@ return view.extend({
 			const heading = node.querySelector?.('.cbi-map-descr') || node.querySelector?.('h2');
 			if (heading?.after)
 				heading.after(notice);
-			return E('div', {}, [
+			return E('div', { class: 'mw-settings' }, [
 				api.style(), heading?.after ? null : notice,
 				this.listsError ? E('div', { class: 'alert-message error' }, text(
 					_('Cannot load the lists: %s').format(this.listsError) + ' ' + _('Reload the page to try again.'))) : null,
@@ -141,62 +137,60 @@ return view.extend({
 		});
 	},
 
-	// My rules: one ordered list of sites and addresses, each with a target.
-	rulesOption: function(s, proxyFirst) {
-		const o = this.listOption(s, 'rules', this.titles.rules,
-			_('One rule per line: a site, an IP address or subnet, or a link to a list of addresses, then a space and where it goes. The first emitted Xray site route that matches wins. Write a site as its name, not its IP address.'));
-		const targets = this.profile.targets || [];
-		const reserved = this.profile.reserved || [];
-		const recognizesSites = /(?:^|,)(?:http|tls|quic)(?:,|$)/.test(this.profile.sniff || '');
+	// Sites and IP addresses: one ordered list of sites and addresses, each with an optional target.
+	rulesOption: function(s, ports, warning) {
+		const o = this.listOption(s, 'rules', this.titles.rules, '');
+		if (this.profile.locked?.includes('rules')) {
+			o.description = _('This subscription allows only direct rules and direct devices.') + ' ' + _('Example: %s').format('example.org direct');
+			return;
+		}
+		const hidden = this.profile.subscription?.hide_config;
+		const targets = hidden ? [] : this.profile.targets || [];
+		const reserved = hidden ? [] : this.profile.reserved || [];
 		this.extendWidget(o, (node) => {
 			const tags = E('p', text(targets.join(', ')));
 			const where = [
-				...(this.profile.sniff_skipped_targets || []).map(target => E('p', { class: 'alert-message warning' }, text(_('Rules for %s stay saved but some are not applied because Xray may replace their destination IP with a site name.').format(target)))),
-				E('p', [ E('code', text('direct')), ' — ', _('straight to the internet'), '; ',
-					E('code', text('core')), ' — ', _('the rules of your subscription decide'),
-					targets.length ? '; ' + _('or one of your servers and balancers:') : '.' ].flat()),
-				...(targets.length && targets.length <= TARGETS_SHOWN ? [ tags ] : []),
-				...(targets.length > TARGETS_SHOWN ? [ api.toggle(_('Show the targets'), _('Hide the targets'), tags) ] : []),
+				...(hidden ? [] : this.profile.sniff_skipped_targets || []).map(target => E('p', { class: 'alert-message warning' }, text(_('Rules for %s stay saved but some are not applied because Xray may replace their destination IP with a site name.').format(target)))),
+				...(targets.length && targets.length <= TARGETS_SHOWN ? [ E('strong', text(_('Servers and groups'))), tags ] : []),
 				...(reserved.length ? [ E('p', text(_('The tags %s of the configuration cannot be used here: "direct" means straight to the internet and "core" means that the rules of the subscription decide.').format(reserved.join(', ')))) ] : []),
-				...(!proxyFirst ? [ E('p', text(_('Site rules with ports or a protocol apply to traffic Xray already sees. Use an IP or subnet to capture it.'))) ] : []),
-				// Direct sites are recognized by the core in this mode only with sniffing.
-				...(proxyFirst && !recognizesSites ? [ E('p', text(_('Site recognition is not enabled in the configuration, so unqualified direct site rules are not used. Qualified site rules also need recognized traffic.'))) ] : [])
+				warning
 			];
 			const format = E('div', { class: 'cbi-value-description' }, [
-				E('p', text(_('One rule per line, for example:'))),
+				E('p', text(_('One rule per line: a site, an IP address or subnet, or a link to a list of addresses, optionally followed by a space and a target. If several lines match a site, the first one wins. Write a site as its name, not its IP address.'))),
+				E('p', [ E('code', text('direct')), ' — ', _('straight to the internet'), '; ',
+					E('code', text('core')), ' — ', _('the rules of your subscription decide'),
+					'.' ].flat()),
+				...(hidden ? [ E('p', text(_('Other targets are configuration tags. Ask your provider for them.'))) ] : []),
+
 				E('ul', [
 					[ 'google.com direct', _('Site and subdomains, direct') ],
-					[ 'geosite:youtube core', _('Site category, follow the subscription') ],
-					[ 'full:www.example.com my-server', _('Exact name, via a server or balancer') ],
+					[ 'geosite:youtube', _('Site category, follow the subscription') ],
+					...(hidden ? [] : [[ 'full:www.example.com my-server', _('Exact name, via a server or server group') ]]),
 					[ '1.2.3.0/24 direct', _('IP address or subnet') ],
 					[ 'https://example.com/list.txt direct', _('URL of an IP list') ]
 				].map(([ example, meaning ]) => E('li', [ E('code', text(example)), ' — ', meaning ]))),
 				E('p', text(_('Overlapping site rules can still apply after core. Avoid overlaps to let the subscription decide.'))),
 				E('p', text(_('Add ;443;tcp for TCP port 443 or ;;udp for any UDP port. For sites with a port or protocol, use direct or a named target. In regexp:, semicolons are part of the pattern.'))),
+				ports,
 				E('p', text(_('Other site forms: keyword:video, regexp:^cdn[0-9]+\\.example\\.com$, ext:custom.dat:tag. Comments start with #. Saving is refused until every line is valid.')))
 			]);
-			const sources = this.profile.provider_sources;
-			const listPreview = (title, source) => E('div', [
-				E('strong', text(title)),
-				source.addresses?.length ? E('ul', { class: 'mw-provider-addresses', tabindex: '0', 'aria-label': title },
-					source.addresses.map(address => E('li', [ E('code', text(address)) ]))) : E('p', text(_('None'))),
-				E('p', text(_('Remote links: %d').format(source.links || 0))),
-				...(source.truncated ? [ E('p', text(_('Preview truncated.'))) ] : [])
+			return E('div', {}, [ node, E('div', { class: 'cbi-value-description' },
+				text(_('One rule per line: a site or address, then an optional target. Use direct to bypass the VPN. Use core or omit the target to follow the subscription rules.'))),
+				E('div', { class: 'mw-row' }, [
+					...(targets.length > TARGETS_SHOWN ? [ api.toggle(arrowLabel(_('Servers and groups'), '▾'), arrowLabel(_('Servers and groups'), '▴'), tags) ] : []),
+					api.toggle(arrowLabel(_('Rule examples and syntax'), '▾'), arrowLabel(_('Rule examples and syntax'), '▴'), format)
+				]),
+				...where
 			]);
-			const subscriptionLists = E('div', sources ? [
-				E('p', { class: 'mw-muted' }, text(_('Read-only preview from the subscription. Remote lists are not expanded.'))),
-				listPreview(_('VPN addresses (Only selected sites via VPN mode)'), sources.vpn || {}),
-				listPreview(_('Direct addresses (Everything via VPN except exclusions mode)'), sources.direct || {})
-			] : [ E('p', text(_('Subscription lists are unavailable. Reload the page to try again.'))) ]);
-			return E('div', {}, [ node, E('div', { class: 'cbi-value-description' }, where), api.toggle(_('Entry format'), _('Hide entry format'), format),
-				api.toggle(_('Subscription lists'), _('Hide subscription lists'), subscriptionLists) ]);
 		});
 		return o;
 	},
 
 	// A device list with the lease picker. The picker carries the description
-	// itself, so its notes come after it and not above it.
-	devicesOption: function(s, kind, description, leases) {
+	// itself, so its notes come after it and not above it. Both lists share
+	// the MAC advice; `own` is what is specific to the list.
+	devicesOption: function(s, kind, own, leases) {
+		const description = (own ? own + ' ' : '') + _('Use a MAC address: it covers IPv4 and IPv6.');
 		const o = this.listOption(s, kind, this.titles[kind], description);
 		this.extendWidget(o, (node) => {
 			const picker = this.listsError ? node : this.addLeasePicker(node, leases, description);
@@ -213,15 +207,6 @@ return view.extend({
 		o.renderWidget = function() {
 			return extra(render.apply(this, arguments));
 		};
-	},
-
-	refreshButton: function() {
-		const refresh = E('button', { class: 'cbi-button', type: 'button', 'data-mw-job': '', disabled: api.jobRunning || null }, text(_('Update remote lists')));
-		refresh.addEventListener('click', () => api.busy(refresh, async () => {
-			const res = await api.job('update-lists');
-			api.notifyResult(res, res.changed ? _('Remote lists updated.') : _('Remote lists are up to date.'));
-		}));
-		return refresh;
 	},
 
 	// A MAC covers both address families. DHCPv6 leases may have no MAC.
@@ -255,10 +240,11 @@ return view.extend({
 				.format(lease.hostname || _('unknown'), address(lease) || lease.macaddr || ''))))));
 		select.value = '';
 		const addAs = E('select', { class: 'cbi-input-select', 'aria-label': _('Add as') }, [
-			E('option', { value: 'mac' }, text(_('MAC (IPv4 + IPv6)'))),
+			E('option', { value: 'mac' }, text(_('MAC address (recommended)'))),
 			E('option', { value: 'ip' }, text(_('IP address')))
 		]);
 		addAs.value = 'mac';
+		const feedback = E('div', { class: 'cbi-value-description', 'aria-live': 'polite' });
 		select.addEventListener('change', () => {
 			const lease = select.value === '' ? null : all[select.value];
 			select.value = '';
@@ -266,19 +252,26 @@ return view.extend({
 				return;
 			const byMac = addAs.value === 'mac' && !!lease.macaddr;
 			const entry = byMac ? lease.macaddr.toLowerCase() : address(lease);
+			feedback.textContent = entry ? '' : _('IP address unavailable.');
 			if (!entry || entries().includes(entry.toLowerCase()))
 				return;
 			// Keep a hostname on one comment line, never as list syntax.
 			const hostname = (lease.hostname || '').replace(/[\r\n]+/g, ' ');
 			area.value = (area.value.replace(/\s*$/, '') + '\n' + entry + (hostname ? ' # ' + hostname : '')).replace(/^\n/, '') + '\n';
+			if (addAs.value === 'mac' && !byMac)
+				feedback.textContent = _('MAC address unavailable. Added the IP address instead.');
 			area.dispatchEvent(new Event('change', { bubbles: true }));
 		});
 		const pickerRow = all.length
-			? E('div', { class: 'mw-row mw-picker' }, [ select, addAs ])
+			? E('div', { class: 'mw-row mw-picker mw-device-picker' }, [ addAs, select ])
 			: E('div', { class: 'cbi-value-description' }, text(_('No devices found in DHCP. Enter a MAC address, e.g. aa:bb:cc:dd:ee:ff.')));
-		return E('div', {}, [ node, pickerRow,
-			description ? E('div', { class: 'cbi-value-description' }, text(description + (all.some(isPrivate)
-				? ' ' + _('Keep the device\'s private Wi-Fi address fixed for this network, or this rule will stop matching.') : ''))) : '', missing ]);
+		return E('div', {}, [ pickerRow, node, feedback,
+			E('div', { class: 'cbi-value-description' }, text(description + (all.some(isPrivate) ? ' ' + _('Keep the device’s private MAC address fixed for this network, or the rule will stop working.') : ''))), missing ]);
+	},
+
+	// No Save & Apply / Reset under the access-denied notice.
+	addFooter: function() {
+		return api.readOnly() ? E([]) : view.prototype.addFooter.apply(this, arguments);
 	},
 
 	handleSave: null,
@@ -333,4 +326,4 @@ return view.extend({
 			this.saving = false;
 		}
 	}
-});
+}, _('Rules')));

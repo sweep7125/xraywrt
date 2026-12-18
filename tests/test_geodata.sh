@@ -40,7 +40,7 @@ ensure() {
 
 # Names: [A-Za-z0-9._-]+.dat only.
 for n in geosite.dat a-b_c.1.dat; do assert_true "$n valid" geodata_name_valid "$n"; done
-for n in .dat x.txt ../x.dat a/b.dat 'a b.dat' ''; do assert_false "$n invalid" geodata_name_valid "$n"; done
+for n in .dat -x.dat .x.dat x.txt ../x.dat a/b.dat 'a b.dat' ''; do assert_false "$n invalid" geodata_name_valid "$n"; done
 
 profile 'geodata geosite.dat https://cdn.example.com/geosite.dat' 'geodata geoip.dat https://cdn.example.com/geoip.dat' \
 	'geodata-ref geosite.dat'
@@ -69,8 +69,20 @@ rm -f "$share/geoip.dat"
 ensure
 assert_eq "https://cdn.example.com/geoip.dat $((16 * 1048576))" "$(cat "$tmpdir/fetch.log")" 'RAM caps the download'
 geodata_publish && geodata_settle ok
-printf 'MemAvailable: 262144 kB\n' >"$MEMINFO_FILE"
+printf 'MemAvailable: 1 kB\n' >"$MEMINFO_FILE"
 rm -f "$share/geoip.dat"
+ensure
+assert_eq 1 "$rc" 'no RAM for a download fails'
+assert_eq 'Not enough router memory to check the geodata files. No files were replaced. [E:geodata_ram]' "$GEODATA_ERROR" 'low RAM has the geodata_ram code'
+assert_eq 1 "$GEODATA_TRANSIENT" 'low RAM is transient'
+geodata_settle err
+geodata_stage_begin
+geodata_stage_file "$srv/geoip.dat" geoip.dat && rc=0 || rc=$?
+assert_eq 1 "$rc" 'no RAM to stage a file fails'
+assert_eq 'Not enough router memory to check the geodata files. No files were replaced. [E:geodata_ram]' "$GEODATA_ERROR" 'low RAM at staging has the geodata_ram code'
+assert_eq 1 "$GEODATA_TRANSIENT" 'low RAM at staging is transient'
+geodata_settle err
+printf 'MemAvailable: 262144 kB\n' >"$MEMINFO_FILE"
 FAIL_URL=https://cdn.example.com/geoip.dat ensure
 assert_eq 1 "$rc" 'failed download fails'
 assert_eq 'geodata geoip.dat: download failed (network) [E:geodata_download|geoip.dat|network]' "$GEODATA_ERROR" 'download error'
@@ -116,8 +128,20 @@ rm -f "$share"/*
 printf x | tee "$share/geosite.dat" "$share/geoip.dat" "$share/old.dat" "$share/mine.dat" "$share/ref.dat" >/dev/null
 printf 'mine.dat\n' >"$GEODATA_MANUAL_FILE"
 profile 'geodata geosite.dat https://cdn.example.com/geosite.dat' 'geodata-ref ref.dat' 'geodata-ref geosite.dat'
+(
+ printf 'geodata geoip.dat https://cdn.example.com/geoip.dat\n' >"$tmpdir/prune.profile"
+ geodata_assets() { return 1; }
+ geodata_prune "$tmpdir/prune.profile" || fail 'failed enumeration should skip pruning'
+ assert_true 'failed enumeration preserves unreferenced assets' test -f "$share/geoip.dat"
+)
+touch "$share/notes" "$share/-x.dat"
+(
+ cat() { return 2; }
+ geodata_prune "$prof"
+ assert_true 'prune skips lookup errors' test -f "$share/old.dat"
+)
 geodata_prune "$prof"
-assert_eq '.manual geosite.dat mine.dat ref.dat' "$(cd "$share" && echo .[!.]* *)" 'prune'
+assert_eq '.manual -x.dat geosite.dat mine.dat notes ref.dat' "$(cd "$share" && echo .[!.]* *)" 'prune'
 pass 'prune'
 
 # Manual upload boundaries (real core installation is in test_geodata_atomic).
@@ -151,8 +175,14 @@ xray_config_test "$cfg" 2>"$tmpdir/err" || fail "good geodata: $(cat "$tmpdir/er
 assert_eq good "$(cat "$share/geosite.dat")" 'good file kept'
 FAIL_URL=https://cdn.example.com/geosite.dat
 rm -f "$share/geosite.dat"
-if xray_config_test "$cfg" 2>/dev/null; then fail 'missing geodata passed'; fi
+logger() { echo "$*" >>"$tmpdir/syslog"; }
+if xray_config_test "$cfg" 2>"$tmpdir/err"; then fail 'missing geodata passed'; fi
+unset -f logger
 assert_eq 'geodata geosite.dat: download failed (network) [E:geodata_download|geosite.dat|network]' "$CONFIG_TEST_OUTPUT" 'download error recorded'
+# The supervisor records stderr as last_error; a generic start error hid the reason.
+assert_eq 'Error: geodata geosite.dat: download failed (network) [E:geodata_download|geosite.dat|network]' "$(cat "$tmpdir/err")" 'download error printed'
+# procd logs that stderr line: logging it here too would double it on every retry.
+assert_false 'download error not logged twice' test -e "$tmpdir/syslog"
 touch "$XRAY_BIN"
 CONFIG_OK_FILE="$PKG_STATE_DIR/config.ok" CONFIG_ERR_FILE="$PKG_STATE_DIR/config.err"
 rm -f "$CONFIG_INVALID_FILE"
@@ -213,9 +243,9 @@ printf 'user-refresh\n' >"$srv/geosite.dat"
 ensure 1
 assert_eq user-refresh "$(cat "$GEODATA_TMP_DIR/assets/own.dat")" 'Update force stages user assets'
 geodata_publish && geodata_settle ok
-PROFILE_FILE="$prof" BYPASS_NTP=0 BYPASS_SUBSCRIPTION_DNS=0
+PROFILE_FILE="$prof"
 assert_true 'user host receives DNS bypass' grep -qxF own.example <(dns_bypass_hosts)
-profile 'mode proxy-first'
+profile 'mode core'
 geodata_prune "$prof"
 assert_false 'removed user asset pruned' test -f "$share/own.dat"
 pass 'generated user assets download, refresh, prune and bypass'

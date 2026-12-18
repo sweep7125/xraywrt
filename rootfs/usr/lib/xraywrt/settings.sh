@@ -5,78 +5,75 @@
 # overrides that setting (list provider_override).
 
 # During settings_load, use its local snapshot; other callers still read live UCI.
-settings_uci_get() {
-	local value=""
-
+# Return via the caller's local setting to avoid a subshell per option.
+settings_uci_read() {
+	setting=""
 	if [ "${SETTINGS_UCI_SNAPSHOT:-0}" != 1 ]; then
-		uci_get "$1" "${2:-}"
+		setting="$(uci_get "$1" "${2:-}")"
 		return
 	fi
 	case "$1" in '' | *[!a-zA-Z0-9_]*) return 1 ;; esac
 	case "$settings_uci_seen" in
-	*" $1 "*) eval 'value="${settings_uci_'"$1"':-}"' ;;
+	*" $1 "*) eval 'setting="${settings_uci_'"$1"':-}"' ;;
 	esac
-	[ -n "$value" ] || value="${2:-}"
-	printf '%s' "$value"
+	[ -n "$setting" ] || setting="${2:-}"
 }
 
-# Only these settings belong to the provider; router-only options never do.
+# Per-subscription settings (key:default): only these belong to the provider;
+# router-only options never do.
+SUBSCRIPTION_SETTINGS="mode:core discord_voice:0 disable_quic: dns_hijack:1 block_client_ipv6: lists_interval:0 core_log_level:warning geodata_interval:provider subscription_interval:provider"
+
 settings_provider_key() {
-	case "$1" in
-	mode | discord_voice | disable_quic | dns_hijack | bypass_ntp | bypass_subscription_dns | block_client_ipv6 | dns_forward_other_types | block_https_svcb | lists_interval | core_log_level) return 0 ;;
-	*) return 1 ;;
-	esac
+	case " $SUBSCRIPTION_SETTINGS " in *" $1:"*) return 0 ;; esac
+	return 1
 }
 
 settings_provider_entries() {
-	profile_entries set | while IFS=' ' read -r key value; do
-		if settings_provider_key "$key"; then printf '%s %s\n' "$key" "$value"; fi
+	local entry=""
+
+	profile_entries set | while IFS= read -r entry; do
+		if settings_provider_key "${entry%% *}"; then printf '%s\n' "$entry"; fi
 	done
 }
 
 # UCI value, or the provider's when it sets the option and it is not overridden.
+contains_override() {
+	case " $PROVIDER_OVERRIDES " in *" $1 "*) return 0 ;; esac
+	return 1
+}
+
 settings_value() {
-	settings_provider_key "$1" || { settings_uci_get "$1" "${2:-}"; return; }
-	case " $PROVIDER_KEYS " in
-	*" $1 "*)
-		case " $PROVIDER_OVERRIDES " in
-		*" $1 "*) ;;
-		*)
-			profile_get "set $1"
-			return 0
-			;;
-		esac
-		;;
-	esac
-	settings_uci_get "$1" "${2:-}"
+	local entry=""
+
+	if provider_locked "$1" || ! contains_override "$1"; then
+		while IFS= read -r entry; do
+			case "$entry" in "$1 "*) setting="${entry#* }"; return 0 ;; esac
+		done <<EOF_PROVIDER
+$provider
+EOF_PROVIDER
+	fi
+	settings_uci_read "$1" "${2:-}"
 }
 
 # url / profile of the active subscription. Without one (a hand-written
 # config) the server choice stays in settings.profile.
 settings_subscription_option() {
-	local id=""
-
-	id="$(settings_uci_get subscription)"
-	if subscription_id_valid "$id"; then
-		settings_uci_get "sub_${id}_$1"
+	settings_uci_read subscription
+	if subscription_id_valid "$setting"; then
+		settings_uci_read "sub_${setting}_$1"
 	elif [ "$1" = profile ]; then
-		settings_uci_get profile
+		settings_uci_read profile
+	else
+		setting=""
 	fi
 }
 
 settings_bool() {
-	case "$(settings_value "$1" "$2")" in
-	1 | on | true | yes | enabled) printf '1' ;;
-	*) printf '0' ;;
+	settings_value "$1" "$2"
+	case "$setting" in
+	1 | on | true | yes | enabled) setting=1 ;;
+	*) setting=0 ;;
 	esac
-}
-
-settings_hours() {
-	local value=""
-
-	value="$(settings_value "$1" 0)"
-	is_uint "$value" && [ "$value" -le 8760 ] || return 1
-	uint_norm "$value"
 }
 
 lan_device_detect() {
@@ -91,37 +88,35 @@ lan_device_detect() {
 	printf 'br-lan'
 }
 
-# Reject marks that would collide with XrayWRT, zapret or NetBird namespaces.
-settings_check_netbird_mark() {
-	local mark="$1" intercept=$((NFT_INTERCEPT_MARK))
-
-	is_valid_uint32_mark "$mark" || return 1
-	case "$mark" in
-	0x* | 0X*) mark=$((mark)) ;;
-	*) mark="$(uint_norm "$mark")" ;;
-	esac
-	[ $((mark & 255)) -eq 0 ] || return 1
-	[ $((mark & intercept)) -eq 0 ] || return 1
-	[ $((mark & NFT_DIRECT_MARK)) -eq 0 ] || return 1
-	[ $((mark & ZAPRET_DESYNC_MARK)) -eq 0 ] || return 1
-	[ $((mark & ZAPRET_DESYNC_MARK_POSTNAT)) -eq 0 ] || return 1
-	[ "$XRAY_ROUTING_MARK" -lt "$mark" ] || [ "$XRAY_ROUTING_MARK" -gt $((mark + 255)) ]
+# The provider's profile-update-interval is usable if it is 1..8760 hours.
+settings_interval_valid() {
+	is_uint "$1" && [ "$1" -gt 0 ] && [ "$1" -le 8760 ]
 }
 
 # Auto-update on: the provider's profile-update-interval (no valid header =
 # no automatic updates, the provider's choice). Off: 0.
 settings_subscription_interval() {
-	local header=""
+	local header="" setting=""
 
-	[ "$(settings_uci_get subscription_auto_update 1)" = "0" ] && {
+	settings_uci_read subscription_interval provider
+	if [ "$setting" = never ] && ! provider_locked subscription_interval; then
 		echo 0
 		return 0
-	}
+	fi
 	header="$(xraywrt-json get header_interval empty "${SUBSCRIPTION_META_FILE:-/etc/xraywrt/subscription.json}" 2>/dev/null)"
-	if is_uint "$header" && [ "$header" -gt 0 ] && [ "$header" -le 8760 ]; then
+	if settings_interval_valid "$header"; then
 		uint_norm "$header"
 	else
 		echo 0
+	fi
+}
+
+# PROVIDER_LOCKS from the profile. A locked interval without a valid
+# header has nothing to lock: the user's switch stays available.
+provider_locks_load() {
+	PROVIDER_LOCKS="$(profile_entries locked | tr '\n' ' ')"
+	if provider_locked subscription_interval && [ "$(settings_subscription_interval)" = 0 ]; then
+		PROVIDER_LOCKS="$(printf '%s' "$PROVIDER_LOCKS" | sed 's/subscription_interval //g')"
 	fi
 }
 
@@ -136,7 +131,7 @@ settings_require() {
 }
 
 settings_load() {
-	local iface="" SETTINGS_UCI_SNAPSHOT=1 settings_uci_seen=" "
+	local setting="" provider="" key="" iface="" SETTINGS_UCI_SNAPSHOT=1 settings_uci_seen=" "
 
 	# UCI show uses shell-quoted scalars and space-separated quoted list items.
 	# Decode once, then quote literal values again before eval (never eval UCI).
@@ -189,14 +184,18 @@ settings_load() {
 	')"
 
 	SETTINGS_LOADED=0
-	PROVIDER_OVERRIDES="$(settings_uci_get provider_override)" || PROVIDER_OVERRIDES=""
+	settings_uci_read provider_override; PROVIDER_OVERRIDES="$setting"
 	settings_generator_load || return 1
 	# Mode and fake-IP follow the generated profile; none = no config yet.
-	profile_ensure 2>/dev/null || true
+	profile_ensure 2>/dev/null || {
+		[ ! -f "$PROFILE_FILE" ] || profile_schema_valid || return 1
+	}
+	PROVIDER_LOCKS=""
+	[ -z "$SUBSCRIPTION_URL" ] || provider_locks_load
 	POLICY_MODE="$(profile_get mode)"
 	case "$POLICY_MODE" in
-	direct-first | proxy-first) ;;
-	*) POLICY_MODE="proxy-first" ;;
+	fake-ip | core) ;;
+	*) POLICY_MODE="core" ;;
 	esac
 	# Spec 8: fake-IP nft rules and the direct listener follow fakedns
 	# activation in the generated config.
@@ -204,40 +203,39 @@ settings_load() {
 	case "$(profile_get fake-enabled)" in
 	1) DNS_MODE=fake-ip DIRECT_LISTENER=1 ;;
 	esac
-	PROVIDER_KEYS="$(settings_provider_entries | cut -d' ' -f1 | tr '\n' ' ')"
-	CORE_LOG_LEVEL="$(settings_value core_log_level warning)"
+	provider="$(settings_provider_entries)"
+	PROVIDER_KEYS=""
+	while IFS=' ' read -r key _; do
+		[ -z "$key" ] || PROVIDER_KEYS="$PROVIDER_KEYS$key "
+	done <<EOF_PROVIDER
+$provider
+EOF_PROVIDER
+	settings_value core_log_level warning; CORE_LOG_LEVEL="$setting"
 
-	SOURCE_INTERFACES="$(settings_uci_get source_network_interfaces)" || SOURCE_INTERFACES=""
+	settings_uci_read source_network_interfaces; SOURCE_INTERFACES="$setting"
 	[ -n "$SOURCE_INTERFACES" ] || SOURCE_INTERFACES="$(lan_device_detect)"
 	for iface in $SOURCE_INTERFACES; do
 		is_valid_iface_name "$iface" || settings_invalid source_network_interfaces "$iface" || return 1
 	done
 
-	DNS_HIJACK="$(settings_bool dns_hijack 0)"
-	DISABLE_QUIC="$(settings_bool disable_quic 0)"
-	DISCORD_VOICE="$(settings_bool discord_voice 0)"
-	NETBIRD_PROXY="$(settings_bool netbird_proxy 0)"
-	BYPASS_NTP="$(settings_bool bypass_ntp 0)"
-	BYPASS_SUBSCRIPTION_DNS="$(settings_bool bypass_subscription_dns 0)"
-	BLOCK_CLIENT_IPV6="$(settings_bool block_client_ipv6 0)"
+	settings_uci_read package_update_interval never; PACKAGE_UPDATE_INTERVAL="$setting"
+	# Set only by install.sh (XRAYWRT_CHANNEL), never by the provider; anything but beta is stable.
+	settings_uci_read update_channel; UPDATE_CHANNEL=stable
+	[ "$setting" != beta ] || UPDATE_CHANNEL=beta
+	UPDATE_MIRRORS=""
+	[ -z "$SUBSCRIPTION_URL" ] || UPDATE_MIRRORS="$(profile_entries update-mirror)"
+	settings_bool dns_hijack 1; DNS_HIJACK="$setting"
+	settings_bool disable_quic 1; DISABLE_QUIC="$setting"
+	settings_bool discord_voice 0; DISCORD_VOICE="$setting"
+	settings_bool block_client_ipv6 1; BLOCK_CLIENT_IPV6="$setting"
 
-	NETBIRD_MARK="$(settings_uci_get netbird_mark "$NETBIRD_DEFAULT_MARK")"
-	settings_check_netbird_mark "$NETBIRD_MARK" || settings_invalid netbird_mark "$NETBIRD_MARK" || return 1
-	case "$NETBIRD_MARK" in
-	0x* | 0X*) NETBIRD_MARK=$((NETBIRD_MARK)) ;;
-	*) NETBIRD_MARK="$(uint_norm "$NETBIRD_MARK")" ;;
-	esac
-	NETBIRD_INTERFACE="$(settings_uci_get netbird_interface "$NETBIRD_DEFAULT_IFACE")"
-	is_valid_iface_name "$NETBIRD_INTERFACE" || settings_invalid netbird_interface "$NETBIRD_INTERFACE" || return 1
-
-	SUBSCRIPTION_URL="$(settings_subscription_option url)"
+	# A saved http:// link still loads: only its download is refused.
 	[ -z "$SUBSCRIPTION_URL" ] || is_http_url "$SUBSCRIPTION_URL" || settings_invalid subscription_url "$SUBSCRIPTION_URL" || return 1
 	SUBSCRIPTION_INTERVAL="$(settings_subscription_interval)"
-	LISTS_INTERVAL="$(settings_hours lists_interval)" || settings_invalid lists_interval "$(settings_value lists_interval)" || return 1
+	settings_value lists_interval 0
+	is_uint "$setting" && [ "$setting" -le 8760 ] || settings_invalid lists_interval "$setting" || return 1
+	LISTS_INTERVAL="$(uint_norm "$setting")"
 
-	CRON_MINUTE="$(settings_uci_get cron_minute 17)"
-	is_uint "$CRON_MINUTE" && [ "$CRON_MINUTE" -le 59 ] || CRON_MINUTE=17
-	CRON_MINUTE="$(uint_norm "$CRON_MINUTE")"
 	SETTINGS_LOADED=1
 	return 0
 }
@@ -245,33 +243,29 @@ settings_load() {
 # Generator inputs (spec 6.1, 13) from UCI only: the provider's own values
 # come from the config itself, so they cannot feed its generation.
 settings_generator_load() {
-	UCI_MODE="$(settings_uci_get mode proxy-first)"
+	local setting=""
+
+	settings_uci_read mode core; UCI_MODE="$setting"
 	case "$UCI_MODE" in
-	proxy-first | direct-first) ;;
+	core | fake-ip) ;;
 	*) settings_invalid mode "$UCI_MODE" || return 1 ;;
 	esac
 	MODE_OVERRIDE=0
 	case " $PROVIDER_OVERRIDES " in *" mode "*) MODE_OVERRIDE=1 ;; esac
-	DNS_FORWARD_OVERRIDE=0
-	case " $PROVIDER_OVERRIDES " in *" dns_forward_other_types "*) DNS_FORWARD_OVERRIDE=1 ;; esac
-	BLOCK_HTTPS_SVCB_OVERRIDE=0
-	case " $PROVIDER_OVERRIDES " in *" block_https_svcb "*) BLOCK_HTTPS_SVCB_OVERRIDE=1 ;; esac
-	BLOCK_HTTPS_SVCB="$(PROVIDER_KEYS='' settings_bool block_https_svcb 0)"
-	PROFILE_NAME="$(settings_subscription_option profile)"
-	GEODATA_ASSETS_JSON="$(settings_uci_get geodata_asset '[]')"
-	GEODATA_CRON="$(settings_uci_get geodata_cron '0 5 * * *')"
-	DNS_FORWARD_OTHER_TYPES="$(PROVIDER_KEYS='' settings_bool dns_forward_other_types 1)"
+	settings_subscription_option profile; PROFILE_NAME="$setting"
+	settings_uci_read geodata_asset '[]'; GEODATA_ASSETS_JSON="$setting"
+	settings_subscription_option url; SUBSCRIPTION_URL="$setting"
+	settings_uci_read geodata_interval provider; GEODATA_INTERVAL="$setting"
+	settings_uci_read cron_minute 17; CRON_MINUTE="$setting"
+	is_uint "$CRON_MINUTE" && [ "$CRON_MINUTE" -le 59 ] || CRON_MINUTE=17
+	CRON_MINUTE="$(uint_norm "$CRON_MINUTE")"
 	LOG_LEVEL_OVERRIDE=0
 	case " $PROVIDER_OVERRIDES " in *" core_log_level "*) LOG_LEVEL_OVERRIDE=1 ;; esac
-	UCI_CORE_LOG_LEVEL="$(settings_uci_get core_log_level warning)"
+	settings_uci_read core_log_level warning; UCI_CORE_LOG_LEVEL="$setting"
 	case "$UCI_CORE_LOG_LEVEL" in
 	debug | info | warning | error | none) ;;
 	*) settings_invalid core_log_level "$UCI_CORE_LOG_LEVEL" || return 1 ;;
 	esac
-}
-
-random_hex() {
-	hexdump -n "$1" -v -e '/1 "%02x"' /dev/urandom 2>/dev/null
 }
 
 # Generate per-device values once: the cron minute that spreads

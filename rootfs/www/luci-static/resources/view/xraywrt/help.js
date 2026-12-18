@@ -9,63 +9,26 @@ const text = api.text;
 function checks(st, diagnostics) {
 	const state = st.state || (st.running ? 'running' : 'stopped');
 	const up = state === 'running' || state === 'degraded';
-	let serviceHint;
-	if (!st.core_installed)
-		serviceHint = _('Install the Xray core first (Updates page).');
-	else if (st.config_valid === false)
-		serviceHint = _('Fix the config, then press Start on Home.');
-	else if (state === 'failed')
-		serviceHint = _('Press Start on Home. If it stops again, check the log below.') +
-			(st.last_error ? '\n' + _('Last error: %s').format(api.errorText(st.last_error)) : '');
-	else
-		serviceHint = _('Press Start on Home.');
-	const kb = (value) => typeof value === 'number' && isFinite(value) ? value : null;
-	const flash = kb(diagnostics?.flash_free_kb);
-	const ram = kb(diagnostics?.ram_available_kb);
+	const configValid = api.configValid(st.config_valid, st.config_error);
+	const serviceHint = state === 'failed'
+		? _('Press Restart on Home. If it stops again, check the log below.') +
+			(st.last_error ? '\n' + _('Last error: %s').format(api.errorText(st.last_error)) : '')
+		: _('Press Start on Home.');
 	const coreOk = !!st.core_installed;
 	const list = [
 		[ coreOk, coreOk ? _('Xray core installed') + (st.core ? ' (%s)'.format(st.core) : '') : _('Xray core is not installed'),
-			_('Open the Updates page and install the core.') ],
-		(!coreOk || st.config_valid == null)
+			_('Open the Home page and install the core.') ],
+		(!coreOk || configValid == null)
 			? [ null, _('Config will be checked at startup'), '' ]
-			: [ st.config_valid, st.config_valid ? _('Config is valid') : _('Config has errors'),
+			: [ configValid, configValid ? _('Xray accepted the configuration') : _('Config has errors'),
 				_('Update the subscription or fix the config in Advanced.') +
 				(st.config_error ? '\n' + _('Xray says: %s').format(api.coreError(st.config_error)) : '') ],
-		[ st.subscription_configured || null,
-			st.subscription_configured ? _('Subscription configured') : _('No subscription. Using your config.'), '' ],
-		state === 'starting' ? [ null, _('Starting…'), '' ] : [ up, up ? _('Service is running') : _('XrayWRT is not running'), serviceHint ]
+		state === 'starting' ? [ null, _('Starting…'), '' ]
+			// A missing core or a rejected config already explains why it is not running.
+			: !up && (!coreOk || configValid === false) ? [ null, _('XrayWRT is not running'), '' ]
+			: [ up, up ? _('Service is running') : _('XrayWRT is not running'), serviceHint ]
 	];
-	if (st.subscription_insecure)
-		list.push([ false, _('The subscription link uses plain http'),
-			_('Anyone on the way can change your configuration. Ask your provider for an https link.') ]);
-	if (state === 'degraded')
-		list.push(st.degraded_reason === 'observatory'
-			? [ false, _('The VPN server is not responding (provider check)'),
-				_('Internet traffic goes directly until the VPN recovers.') ]
-			: [ false, _('Xray DNS does not answer: traffic goes direct until it recovers'),
-				_('Xray cannot resolve names: check that the VPN servers and DNS servers in the config are reachable.') ]);
-	if (up) {
-		if (state !== 'degraded') {
-			const dnsOk = st.dns_ok == null ? null : st.dns_ok === true;
-			list.push([ dnsOk, dnsOk === false ? _('Xray does not answer DNS queries') : _('Xray answers DNS queries'),
-				_('Xray cannot resolve names: check that the VPN servers and DNS servers in the config are reachable.') ]);
-		}
-		const policyOk = !!st.policy_active;
-		list.push([ policyOk, policyOk ? _('Traffic rules are active') : _('Traffic rules are not active'), _('Restart the service; if it persists, see the log.') ]);
-	}
-	if ((st.custom_dns_servers || []).length)
-		list.push([ false, _('dnsmasq has its own upstream servers: %s').format(st.custom_dns_servers.join(', ')),
-			_('These servers answer next to Xray, so some sites may bypass the VPN. Remove them from Network → DHCP and DNS.') ]);
-	const conflicts = diagnostics?.conflicts || [];
-	if (conflicts.length)
-		list.push([ false, _('Other VPN packages are installed: %s').format(conflicts.join(', ')),
-			_('These packages also change DNS and the firewall. Use only one VPN package at a time.') ]);
-	if (flash != null && flash < 5120)
-		list.push([ false, _('Little free flash: %d MB').format(Math.floor(flash / 1024)),
-			_('Free some space or the core update may fail.') ]);
-	if (ram != null && ram < 20480)
-		list.push([ false, _('Little free memory: %d MB').format(Math.floor(ram / 1024)),
-			_('Xray may be stopped by the system when memory runs out. Stop other services or use a smaller configuration.') ]);
+	list.push(...api.networkChecks(st, diagnostics));
 	return list;
 }
 
@@ -82,59 +45,52 @@ function checklist(st, diagnostics) {
 			E('span', { class: 'mw-mark', 'aria-hidden': 'true' }, text(ok == null ? '–' : ok ? '✓' : '✗')),
 			E('span', { class: 'mw-sr' }, text(ok == null ? _('Unknown:') : ok ? _('OK:') : _('Problem:'))),
 			E('strong', text(label)),
-			(ok || ok == null) ? '' : E('div', { class: 'mw-muted', style: 'margin-left:1.6em; white-space:pre-wrap' }, text(hint))
+			(ok || ok == null || !hint) ? '' : E('div', { class: 'mw-muted', style: 'margin-left:1.6em; white-space:pre-wrap' }, text(hint))
 		])))
 	]);
 }
 
-function details(st, profile, diagnostics) {
-	const rows = [
-		[ _('XrayWRT version'), st.version ],
-		[ _('Traffic mode'), api.modeLabel(st.mode) ],
-		[ _('DNS mode'), st.dns_mode || '' ],
-		[ _('Block external IPv6 from clients'), !st.block_client_ipv6 ? _('no')
-			: st.mode === 'direct-first' ? _('in effect') : _('no effect in this mode') ],
-		[ _('Provider settings'), Object.keys(profile?.provider || {}).join(', ') || _('none') ],
-		[ _('Provider lists'), profile?.provider_lists ? _('yes') : _('no') ],
-		[ _('Client interfaces'), (st.interfaces || []).join(', ') ],
-		[ _('Routing table'), st.route?.table ? _('%s (priority %s)').format(st.route.table, st.route.priority) : _('not active') ],
-		[ _('Starts at boot'), st.enabled ? _('yes') : _('no') ]
-	];
-	// RSS is shown as the nearest MB; free flash/RAM floor so a warning never overstates what is left.
-	if (typeof diagnostics?.xray_rss_kb === 'number')
-		rows.push([ _('Xray memory'), _('%d MB').format(Math.round(diagnostics.xray_rss_kb / 1024)) ]);
-	if (typeof diagnostics?.tmp_xraywrt_kb === 'number')
-		rows.push([ _('XrayWRT temporary files (runtime config, downloads)'), api.formatBytes(diagnostics.tmp_xraywrt_kb * 1024) ]);
-	return api.infoGrid(rows);
-}
+const configTestValid = diagnostics => api.configValid(diagnostics?.config_test?.valid, (diagnostics?.config_test?.output || []).join('\n'));
 
 // Spec 15: the last `xray run -test` result; the backend keeps Xray's
 // output of a failed check.
 function configTest(diagnostics) {
 	const test = diagnostics?.config_test;
-	if (test?.valid == null)
+	if (configTestValid(diagnostics) == null)
 		return E('p', { class: 'mw-muted' }, text(_('Xray checks the config at startup.')));
 	if (test.valid)
-		return E('p', text(_('Xray accepted the config.')));
+		return E('p', text(_('Xray accepted the configuration')));
 	return E('div', [
 		E('p', text(_('Xray rejected the config:'))),
 		E('pre', { class: 'mw-log' }, text((test.output || []).join('\n')))
 	]);
 }
 
-async function downloadReport(st, profile, diagnostics) {
+async function downloadReport(loaded) {
+	// Read again: router time and uptimes must be those of the download.
+	const diagnostics = await api.read('diagnostics-json').catch(() => loaded.diagnostics);
+	const data = { ...loaded, diagnostics };
+	const { status: st, profile } = data;
 	const unavailable = _('Not available');
 	const section = (title, value) => '\n\n--- ' + title + ' ---\n' + (value ?? unavailable);
 	const json = value => value == null ? null : JSON.stringify(value, null, 2);
 	const read = (...args) => api.readLarge(...args).catch(() => null);
-	const runtime = await read('report-config');
+	const hidden = profile?.subscription?.hide_config;
+	const runtime = hidden ? null : await read('report-config');
 	const lists = await read('lists-json');
 	const logs = await read('report-logs');
-	const report = api.reportText({ status: st, diagnostics })
-		+ section(_('Details'), json({ status: st, profile, diagnostics }))
-		+ section(_('My rules and device lists'), json(lists))
-		+ section(_('Running configuration'), runtime?.content || null)
-		+ section(_('Log (up to 1000 recent lines)'), logs?.available ? logs.lines?.join('\n') || _('No XrayWRT log lines yet.') : null);
+	const balancers = await read('balancers');
+	const summary = api.reportText(data);
+	// The summary above already prints some facts; each is printed once.
+	const summarized = new Set(summary.split('\n'));
+	const facts = api.reportFacts({ ...data, balancers }, api.reportDate).filter(([ label, value ]) => !summarized.has(label + ': ' + value)).map(([ label, value ]) => label + ': ' + value);
+	const report = summary
+		+ section(_('System information'), facts.join('\n'))
+		+ section(_('Site and device rules'), json(lists))
+		+ (hidden ? '' : section(_('Running configuration'), runtime?.content || null))
+		+ section(_('Log (up to 1000 recent lines)'), logs?.available ? logs.lines?.join('\n') || _('No XrayWRT log lines yet.') : null)
+		// Last: the raw data a developer needs; the subscription stays out (its links can be personal).
+		+ section(_('Raw data (JSON)'), json({ status: st, profile, diagnostics: data.diagnostics }));
 	const url = URL.createObjectURL(new Blob([report + '\n'], { type: 'text/plain;charset=utf-8' }));
 	try {
 		E('a', { href: url, download: 'xraywrt-report.txt' }).click();
@@ -147,11 +103,14 @@ async function downloadReport(st, profile, diagnostics) {
 return view.extend(api.guardView({
 	load: () => Promise.all([
 		api.read('status-json'),
-		api.read('profile-json', '--compact').catch(() => ({})),
-		api.read('diagnostics-json').catch((e) => ({ unavailable: api.errorText(e) }))
+		api.read('profile-json', '--compact'),
+		api.read('diagnostics-json').catch((e) => ({ unavailable: api.errorText(e) })),
+		// Read-only users go through xraywrt-read, which masks the link itself and takes no flag.
+		api.read('subscription-json', ...(api.readOnly() ? [] : [ '--mask' ])).catch(() => null)
 	]),
 
-	render: ([ st, profile, diagnostics ]) => {
+	render: ([ st, profile, diagnostics, subscription ]) => {
+		const data = { status: st, profile, diagnostics, subscription };
 		const logBox = E('pre', { class: 'mw-log' }, text(_('Loading…')));
 		const loadLog = () => api.readLarge('logs-json', '300')
 			.then((res) => {
@@ -165,7 +124,7 @@ return view.extend(api.guardView({
 
 		const copy = E('button', { class: 'cbi-button', type: 'button' }, text(_('Copy summary')));
 		copy.addEventListener('click', () => api.busy(copy, async () => {
-			const report = api.reportText({ status: st, diagnostics });
+			const report = api.reportText(data);
 			if (navigator.clipboard)
 				await navigator.clipboard.writeText(report);
 			else {
@@ -187,8 +146,8 @@ return view.extend(api.guardView({
 		const download = !api.readOnly() && E('button', { class: 'cbi-button', type: 'button' }, text(_('Download detailed report')));
 		download && download.addEventListener('click', () => api.busy(download, async () => {
 			if (await api.confirm(_('Download detailed report'),
-				_('This file may contain private keys, passwords and tokens, and personal network information. Share it only with someone you trust. It is not sent automatically.'), _('Download')))
-				await downloadReport(st, profile, diagnostics);
+				_('Server keys and passwords are masked, but the file still holds server addresses, your rules, device addresses and log lines. Share it only with someone you trust. It is not sent automatically.'), _('Download')))
+				await downloadReport(data);
 		}));
 
 		return E('div', { class: 'mw-page' }, [
@@ -199,14 +158,18 @@ return view.extend(api.guardView({
 				E('div', text(_('Cannot load diagnostics: %s').format(diagnostics.unavailable))),
 				E('div', text(_('Reload the page to try again.'))) ]) : '',
 			E('div', { class: 'cbi-section' }, [ checklist(st, diagnostics), E('div', { class: 'mw-row' }, [ refresh, copy, download || '' ]) ]),
-			configuration.render({}, 'runtime'),
 			(st.errors || []).length ? E('div', { class: 'alert-message warning' }, text(st.errors.map(api.errorText).join('; '))) : '',
-			E('div', { class: 'cbi-section' }, [ E('h3', text(_('Details'))),
-				st.observatory_signal ? '' : E('div', { class: 'cbi-value-description' }, text(_('The subscription has no server check, so XrayWRT notices a failed server only when DNS stops answering.'))),
-				api.toggle(_('Show details'), _('Hide details'), details(st, profile, diagnostics)) ]),
-			E('div', { class: 'cbi-section' }, [ E('h3', text(_('Last config check'))), configTest(diagnostics) ]),
-			E('div', { class: 'cbi-section' }, [ E('h3', text(_('Log'))),
-				api.toggle(_('Show the log'), _('Hide the log'), logBox, loadLog) ])
+			E('div', { class: 'cbi-section mw-page' }, [
+				E('h3', text(_('Technical details'))),
+				configTestValid(diagnostics) === false ? configTest(diagnostics) : '',
+				api.toggle(_('System information'), _('Hide details'), E('div', [
+					api.infoGrid(api.reportFacts(data)),
+					st.observatory_signal ? '' : E('div', { class: 'cbi-value-description' }, text(_('The configuration has no server check, so XrayWRT notices a failed server only when DNS stops answering.'))),
+					configTestValid(diagnostics) === false ? '' : configTest(diagnostics)
+				])),
+				configuration.render(profile?.subscription || {}, 'runtime'),
+				api.toggle(_('System log'), _('Hide the log'), logBox, loadLog)
+			])
 		]);
 	},
 

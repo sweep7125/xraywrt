@@ -9,11 +9,14 @@ RUN apk add --no-cache \
     bash \
     coreutils \
     gawk \
+    git \
     grep \
     jq \
     ucode \
     make \
+    openssl \
     sed \
+    signify \
     shellcheck
 
 # Pinned Go Xray core and geodata for tests that run the real core

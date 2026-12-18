@@ -52,6 +52,26 @@ assert_eq ru "$(XRAYWRT_LANGUAGE=RU resolve_language)" "explicit language wins"
 if (XRAYWRT_LANGUAGE=de resolve_language) >/dev/null 2>&1; then fail "unsupported language must fail"; fi
 pass "language preserved"
 
+# Update channel: XRAYWRT_CHANNEL, else the router's option; only "beta" is beta.
+setup_fake_uci "$tmpdir"
+assert_eq stable "$(resolve_channel)" "fresh router is stable"
+assert_eq beta "$(XRAYWRT_CHANNEL=beta resolve_channel)" "explicit beta"
+uci set xraywrt.settings.update_channel=beta
+assert_eq beta "$(resolve_channel)" "unset keeps beta"
+assert_eq stable "$(XRAYWRT_CHANNEL=stable resolve_channel)" "explicit stable wins"
+uci set xraywrt.settings.update_channel=Beta
+assert_eq stable "$(resolve_channel)" "anything but beta is stable"
+for bad in Beta rc ' beta'; do
+	if (XRAYWRT_CHANNEL="$bad" resolve_channel) >/dev/null 2>&1; then fail "invalid channel '$bad' must fail"; fi
+done
+assert_eq "Error: invalid XRAYWRT_CHANNEL: rc" "$( (XRAYWRT_CHANNEL=rc resolve_channel) 2>&1)" "invalid channel reported"
+CHANNEL=beta save_channel
+assert_eq beta "$(uci get xraywrt.settings.update_channel)" "beta saves the option"
+CHANNEL=stable save_channel
+CHANNEL=stable save_channel
+assert_eq "" "$(cat "$FAKE_UCI_DB")" "stable deletes the option, also when absent"
+pass "update channel resolved and saved"
+
 CORE="$tmpdir/xray"
 free_kb() { echo 3072; }
 # polish: no core space reserve
@@ -91,66 +111,200 @@ out="$(do_remove)"
 [[ ! -s "$calls" ]] || fail "absent removal must not delete packages"
 pass "remove absent package"
 
-# Installer: fixed asset names from releases/latest, verified by SHA256SUMS.
-BASE="https://github.com/sweep7125/xraywrt/releases/latest/download"
+# Installer: version, URLs and sha256 from the usign-signed update manifest.
+BASE="https://github.com/sweep7125/xraywrt/releases/download/v0.10.0"
+RAW="https://raw.githubusercontent.com/sweep7125/xraywrt/updates/stable-v1.json"
 check_space() { :; }
+UPDATE_STATE="$tmpdir/update.json"
 apk_log="$tmpdir/apk.log"
 printf '#!/bin/sh\necho "apk $*" >>"%s"\n' "$apk_log" >"$tmpdir/bin/apk"
 installed=""
-fake_release() { # fake_release <sums-mode: ok|bad|missing|404>
-	SUMS_MODE="$1"
-	RU_MODE="${2:-ok}"
-	rm -f "$tmpdir/downloads" "$apk_log"
+# Real signatures: test keys from signify, which usign verifies the same way.
+fingerprint() { tail -1 "$1" | openssl base64 -d -A | od -An -v -tx1 | tr -d ' \n' | cut -c5-20; }
+signify -G -n -s "$tmpdir/main.sec" -p "$tmpdir/main.pub"
+signify -G -n -s "$tmpdir/other.sec" -p "$tmpdir/other.pub"
+mkdir "$tmpdir/keys"
+cp "$tmpdir/main.pub" "$tmpdir/keys/$(fingerprint "$tmpdir/main.pub")"
+XRAYWRT_UPDATE_KEYS="$tmpdir/keys"
+# usign -V -q -m <file> -x <sig> -P <dir>: the key named by the signature's fingerprint.
+cat >"$tmpdir/bin/usign" <<'S'
+#!/bin/sh
+v=0
+while [ $# -gt 0 ]; do case "$1" in -V) v=1 ;; -m) m="$2"; shift ;; -x) x="$2"; shift ;; -P) p="$2"; shift ;; esac; shift; done
+[ "$v" = 1 ] || exit 2
+echo "-P $p: $(ls "$p" | tr '\n' ' ')" >>"${0%/*}/../usign.log"
+fp="$(tail -1 "$x" | openssl base64 -d -A | od -An -v -tx1 | tr -d ' \n' | cut -c5-20)"
+[ -f "$p/$fp" ] && signify -V -q -m "$m" -x "$x" -p "$p/$fp"
+S
+chmod +x "$tmpdir/bin/usign"
+sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+# manifest <published> [version] [schema] [revoked JSON] [ru: 1|0] [channel]: signed $tmpdir/m.json(.sig), KEY signs.
+manifest() {
+	jq -n --argjson t "$1" --arg v "${2:-0.10.0-r1}" --argjson schema "${3:-1}" --argjson revoked "${4:-[]}" \
+		--argjson with_ru "${5:-1}" --arg channel "${6:-stable}" --arg base "$BASE" --arg app "$(sha app-bytes)" --arg ru "$(sha ru-bytes)" '
+	{schema:$schema,published:$t,channel:$channel,
+	 app:{version:$v,revoked:$revoked,assets:({"luci-app-xraywrt":{urls:["\($base)/luci-app-xraywrt-\($v).apk"],sha256:$app}} +
+		if $with_ru == 1 then {"luci-i18n-xraywrt-ru":{urls:["\($base)/luci-i18n-xraywrt-ru-\($v).apk"],sha256:$ru}} else {} end)},
+	 core:{version:"0.29.0-r1",revoked:[],assets:{}}}' >"$tmpdir/m.json"
+	signify -S -s "${KEY:-$tmpdir/main.sec}" -m "$tmpdir/m.json" -x "$tmpdir/m.json.sig"
+}
+# serve <host> <name> [body file]: <name> served by <host>; the manifest pair without a body file.
+serve() {
+	mkdir -p "$tmpdir/srv/$1"
+	if [ -n "${3:-}" ]; then cp "$3" "$tmpdir/srv/$1/$2"; else cp "$tmpdir/m.json" "$tmpdir/srv/$1/$2"; cp "$tmpdir/m.json.sig" "$tmpdir/srv/$1/$2.sig"; fi
+}
+printf 'app-bytes' >"$tmpdir/app.body"
+printf 'ru-bytes' >"$tmpdir/ru.body"
+printf 'evil' >"$tmpdir/evil.body"
+# fake_release [version]: a fresh WORK; raw.githubusercontent.com serves a signed manifest and github.com both APKs.
+fake_release() {
+	local v="${1:-0.10.0-r1}"
+	rm -rf "$tmpdir/srv" "$tmpdir/downloads" "$apk_log"
 	WORK="$tmpdir/work.$RANDOM"
 	mkdir -p "$WORK"
+	manifest 10 "$v"
+	serve raw.githubusercontent.com stable-v1.json
+	serve github.com "luci-app-xraywrt-$v.apk" "$tmpdir/app.body"
+	serve github.com "luci-i18n-xraywrt-ru-$v.apk" "$tmpdir/ru.body"
 }
+# Each host serves its files by name; proxies by the name at the end of the proxied URL.
 curl() {
-	local out="" prev="" a url=""
+	local out="" prev="" a url="" host=""
 	for a in "$@"; do
 		[ "$prev" = "-o" ] && out="$a"
 		prev="$a"
 		url="$a"
 	done
 	echo "$url" >>"$tmpdir/downloads"
-	# Route modes (ok|down|nopkg|bad): GH_MODE for the release URL, P1_MODE/P2_MODE
-	# for the proxies; nopkg fails only the packages.
-	case "$url" in
-	https://gh-proxy.com/*) mode="${P1_MODE:-ok}" ;;
-	https://ghproxy.net/*) mode="${P2_MODE:-ok}" ;;
-	*) mode="${GH_MODE:-ok}" ;;
-	esac
-	case "$mode:$url" in
-	down:* | nopkg:*.apk) return 7 ;;
-	bad:*.apk) printf 'evil' >"$out"; return 0 ;;
-	esac
-	case "$url" in
-	*/SHA256SUMS)
-		[ "$SUMS_MODE" = 404 ] && return 22
-		app="$(printf 'app-bytes' | sha256sum | cut -d' ' -f1)"
-		ru="$(printf 'ru-bytes' | sha256sum | cut -d' ' -f1)"
-		[ "$RU_MODE" = bad ] && ru="$(printf 'ru-byteX' | sha256sum | cut -d' ' -f1)"
-		[ "$SUMS_MODE" = bad ] && app="$(printf 'app-byteX' | sha256sum | cut -d' ' -f1)"
-		{
-			[ "$SUMS_MODE" = missing ] || printf '%s  luci-app-xraywrt-0.10.0-r1.apk\n%s  luci-app-xraywrt.apk\n' "$app" "$app"
-			[ "$RU_MODE" = missing ] || printf '%s  luci-i18n-xraywrt-ru-0.10.0-r1.apk\n%s  luci-i18n-xraywrt-ru.apk\n' "$ru" "$ru"
-		} >"$out"
-		;;
-	*/luci-app-xraywrt.apk) printf 'app-bytes' >"$out" ;;
-	*/luci-i18n-xraywrt-ru.apk)
-		[ "$RU_MODE" = 404 ] && return 22
-		printf 'ru-bytes' >"$out"
-		;;
-	*) return 22 ;;
-	esac
+	host="${url#*://}"
+	host="${host%%/*}"
+	[ -f "$tmpdir/srv/$host/${url##*/}" ] || return 22
+	cp "$tmpdir/srv/$host/${url##*/}" "$out"
 }
+nothing_installed() { if grep -q 'allow-untrusted' "$apk_log" 2>/dev/null; then fail "$1: nothing may be installed"; fi; }
 
-fake_release ok
+fake_release
 out="$(install_packages ru 2>&1)" || fail "install_packages must succeed: $out"
-assert_eq "$BASE/SHA256SUMS
-$BASE/luci-app-xraywrt.apk
-$BASE/luci-i18n-xraywrt-ru.apk" "$(cat "$tmpdir/downloads")" "only fixed release URLs"
-if grep -q 'api.github.com\|-r1.apk' "$tmpdir/downloads"; then fail "no API or -r1 URLs"; fi
-pass "urls"
+assert_eq "$RAW
+$RAW.sig
+https://cdn.jsdelivr.net/gh/sweep7125/xraywrt@updates/stable-v1.json
+https://gh-proxy.com/$RAW
+https://ghproxy.net/$RAW
+$BASE/luci-app-xraywrt-0.10.0-r1.apk
+$BASE/luci-i18n-xraywrt-ru-0.10.0-r1.apk" "$(cat "$tmpdir/downloads")" "every manifest source, then the manifest's URLs"
+[[ "$out" == *"Installing 0.10.0-r1..."* ]] || fail "version from the manifest: $out"
+assert_eq "apk add --allow-untrusted $WORK/luci-app-xraywrt.apk
+apk add --allow-untrusted $WORK/luci-i18n-xraywrt-ru.apk" "$(grep allow-untrusted "$apk_log")" "verified app and translation installed"
+assert_eq app-bytes "$(cat "$WORK/luci-app-xraywrt.apk")" "the app body named in the manifest"
+pass "signed manifest selects the installed version"
+
+# The installer asks the sources update.sh asks, in its order (no provider mirrors before install).
+assert_eq "$(
+	# shellcheck disable=SC1091
+	source "$ROOT_DIR/rootfs/usr/lib/xraywrt/constants.sh"
+	# shellcheck disable=SC1091
+	source "$ROOT_DIR/rootfs/usr/lib/xraywrt/fetch.sh"
+	# shellcheck disable=SC1091
+	source "$ROOT_DIR/rootfs/usr/lib/xraywrt/update.sh"
+	UPDATE_MIRRORS=''
+	for UPDATE_CHANNEL in stable beta; do update_sources; done
+)" "$(for CHANNEL in stable beta; do manifest_sources; done)" 'installer manifest sources = update.sh'
+# A key rotation must reach the installer: it runs as curl | sh, without the package's key files.
+write_keys "$tmpdir/embedded-keys"
+diff -r "$ROOT_DIR/rootfs/usr/share/xraywrt/keys" "$tmpdir/embedded-keys" >/dev/null ||
+	fail 'install.sh write_keys must equal rootfs/usr/share/xraywrt/keys'
+pass "installer sources and keys match the updater"
+
+# Without XRAYWRT_UPDATE_KEYS: the embedded keys, written to $WORK/keys, are the ones usign checks.
+fake_release
+rm -f "$tmpdir/usign.log"
+out="$( (unset XRAYWRT_UPDATE_KEYS; install_packages en) 2>&1)" && fail "the test key is not an embedded key: $out"
+assert_eq "-P $WORK/keys: 682ba4f6799882c2 b6b2ab7d51401fe5 " "$(head -1 "$tmpdir/usign.log")" "usign -P gets the embedded keys"
+nothing_installed "embedded keys, test signature"
+pass "embedded keys by default"
+
+# Wrong key or altered bytes: the manifest is skipped, nothing is installed.
+fake_release
+KEY="$tmpdir/other.sec" manifest 10
+serve raw.githubusercontent.com stable-v1.json
+out="$( (install_packages en) 2>&1)" && fail "a manifest signed by an unknown key must abort"
+[[ "$out" == *"cannot download a verified release manifest; XrayWRT was not installed or updated"* ]] || fail "unknown key message: $out"
+nothing_installed "unknown key"
+if grep -q '\.apk$' "$tmpdir/downloads"; then fail "no package download without a verified manifest"; fi
+fake_release
+manifest 10 0.10.0-r1
+sed -i 's/"published":10/"published":11/; s/"published": 10/"published": 11/' "$tmpdir/m.json"
+cp "$tmpdir/m.json" "$tmpdir/srv/raw.githubusercontent.com/stable-v1.json"
+out="$( (install_packages en) 2>&1)" && fail "an altered manifest must abort"
+nothing_installed "altered manifest"
+pass "bad signature: nothing installed"
+
+# Revoked or unsupported: rejected after the signature check, with the reason.
+fake_release
+manifest 10 0.10.0-r1 1 '["0.10.0-r1"]'
+serve raw.githubusercontent.com stable-v1.json
+out="$( (install_packages en) 2>&1)" && fail "a revoked version must abort"
+[[ "$out" == *"invalid app release in the manifest; XrayWRT was not installed or updated"* ]] || fail "revoked message: $out"
+nothing_installed "revoked"
+fake_release
+manifest 10 0.10.0-r1 2
+serve raw.githubusercontent.com stable-v1.json
+out="$( (install_packages en) 2>&1)" && fail "schema 2 must abort"
+[[ "$out" == *"unsupported release manifest schema"* ]] || fail "schema message: $out"
+nothing_installed "schema 2"
+# A NUL ends the regex match early; it must not shift the line-based plan file.
+for field in version sha256; do
+	fake_release
+	manifest 10
+	jq -c "if \"$field\" == \"version\" then .app.version += \"\\u0000\\n1\" else .app.assets[\"luci-app-xraywrt\"].sha256 += \"\\u0000\" end" \
+		"$tmpdir/m.json" >"$tmpdir/m.ctl"
+	mv "$tmpdir/m.ctl" "$tmpdir/m.json"
+	signify -S -s "$tmpdir/main.sec" -m "$tmpdir/m.json" -x "$tmpdir/m.json.sig"
+	serve raw.githubusercontent.com stable-v1.json
+	out="$( (install_packages en) 2>&1)" && fail "a control character in the $field must abort"
+	[[ "$out" == *"invalid app release in the manifest"* ]] || fail "$field control message: $out"
+	nothing_installed "control character in the $field"
+done
+fake_release
+printf '{"schema":1,' >"$tmpdir/m.json"
+signify -S -s "$tmpdir/main.sec" -m "$tmpdir/m.json" -x "$tmpdir/m.json.sig"
+serve raw.githubusercontent.com stable-v1.json
+out="$( (install_packages en) 2>&1)" && fail "a signed manifest that is not JSON must abort"
+[[ "$out" == *$'\n'"Error: release manifest is not valid JSON; XrayWRT was not installed or updated" ]] || fail "not JSON message: $out"
+nothing_installed "not JSON"
+pass "revoked or unsupported schema: nothing installed"
+
+# Replay floor: a validly signed manifest older than the updater's last one is refused.
+assert_eq "$(bash -c 'source "$1"; echo "$UPDATE_STATE"' _ "$ROOT_DIR/rootfs/usr/lib/xraywrt/constants.sh")" "$(sed -n 's/^UPDATE_STATE="\(.*\)"$/\1/p' "$ROOT_DIR/install.sh")" 'installer update state = constants.sh'
+fake_release
+echo '{"published":20,"channel":"stable"}' >"$UPDATE_STATE"
+out="$( (install_packages en) 2>&1)" && fail "a manifest older than the saved one must abort"
+[[ "$out" == *"release manifest is older than the last one this router saw; XrayWRT was not installed or updated"* ]] || fail "replay message: $out"
+nothing_installed "replayed manifest"
+if grep -q '\.apk$' "$tmpdir/downloads"; then fail "no package download for a replayed manifest"; fi
+# Same published, no channel (an older updater) or another channel: no floor.
+for state in '{"published":10,"channel":"stable"}' '{"published":20}' '{"published":20,"channel":"beta"}' 'garbage' '[1]'; do
+	fake_release
+	echo "$state" >"$UPDATE_STATE"
+	out="$(install_packages en 2>&1)" || fail "state $state is no higher floor: $out"
+done
+rm -f "$UPDATE_STATE"
+pass "replayed manifest: nothing installed"
+
+# Every source is asked: a stale source cannot hide a newer signed manifest, in either order.
+for fresh in cdn.jsdelivr.net raw.githubusercontent.com; do
+	fake_release 0.10.0-r2
+	manifest 5 0.9.0-r1
+	serve raw.githubusercontent.com stable-v1.json
+	serve ghproxy.net stable-v1.json
+	manifest 20 0.10.0-r2
+	serve "$fresh" stable-v1.json
+	[ "$fresh" = cdn.jsdelivr.net ] || { manifest 5 0.9.0-r1; serve cdn.jsdelivr.net stable-v1.json; }
+	out="$(install_packages en 2>&1)" || fail "fresh $fresh: install must succeed: $out"
+	[[ "$out" == *"Installing 0.10.0-r2..."* ]] || fail "fresh $fresh: newest published wins: $out"
+	assert_file_contains "$tmpdir/downloads" "$BASE/luci-app-xraywrt-0.10.0-r2.apk" "fresh $fresh: the fresh package"
+done
+pass "stale source + fresh source: fresh one used"
 
 # Dependency probes use the manager; update/add only when a dependency is absent.
 (
@@ -160,129 +314,188 @@ pass "urls"
   if [ "$1" = info ]; then [[ " $present_deps " == *" $3 "* ]]; fi
  }
  present_deps="$DEPS"
- fake_release ok
+ fake_release
  install_packages en >/dev/null
  if grep -qE '^apk (update|add [^-])' "$apk_log"; then fail "present dependencies must not be updated or added"; fi
  for dep in $DEPS; do
   assert_file_contains "$apk_log" "apk info -e $dep" "dependency checked: $dep"
  done
  present_deps="luci-base nftables kmod-nft-tproxy"
- fake_release ok
+ fake_release
  install_packages en >/dev/null
  assert_eq 1 "$(grep -c '^apk update$' "$apk_log")" "update once for missing deps"
  assert_file_contains "$apk_log" "apk add cgi-io ucode ucode-mod-fs curl" "only missing deps installed"
 )
 pass "missing dependencies only"
 
-# HTTPS assets cannot redirect to an insecure protocol; file mirrors still work.
+# HTTPS downloads cannot redirect to an insecure protocol; file mirrors still work.
 (
  curl() { printf '%s\n' "$@" >"$tmpdir/curl.args"; }
- download_file SHA256SUMS "$tmpdir/sums"
+ download_file "$RAW" "$tmpdir/m" --max-filesize 65536
  assert_file_contains "$tmpdir/curl.args" '--proto' "HTTPS protocol restricted"
  assert_file_contains "$tmpdir/curl.args" '--proto-redir' "HTTPS redirects restricted"
  assert_eq 2 "$(grep -c '^=https$' "$tmpdir/curl.args")" "HTTPS only for request and redirects"
- RELEASE_URL=http://mirror
- download_file SHA256SUMS "$tmpdir/sums" >"$tmpdir/http.out" 2>"$tmpdir/http.err"
- assert_file_contains "$tmpdir/http.err" 'Warning: XRAYWRT_RELEASE_URL uses plain HTTP' 'plain HTTP mirror warning on stderr'
- assert_eq '' "$(cat "$tmpdir/http.out")" 'HTTP warning never goes to stdout'
- RELEASE_URL=file:///mirror
- download_file SHA256SUMS "$tmpdir/sums" 2>"$tmpdir/file.err"
+ assert_file_contains "$tmpdir/curl.args" '--max-filesize' "manifest size bounded"
+ assert_eq -fsSLg "$(head -1 "$tmpdir/curl.args")" "no curl URL globbing"
+ # curl uses the last value of an option.
+ last_opt() { awk -v o="$1" 'p { v = $0; p = 0 } $0 == o { p = 1 } END { print v }' "$tmpdir/curl.args"; }
+ assert_eq '3 300' "$(last_opt --retry) $(last_opt --max-time)" "package downloads retry"
+ download_file file:///mirror/stable-v1.json "$tmpdir/m" 2>"$tmpdir/file.err"
  assert_eq '' "$(cat "$tmpdir/file.err")" 'local mirror needs no warning'
  assert_file_not_contains "$tmpdir/curl.args" '--proto' "file mirror allowed"
+ # Manifest sources as update.sh: one 30 s try each, so blocked ones cost little.
+ curl() { printf '%s\n' "$@" >"$tmpdir/curl.args"; return 22; }
+ mkdir -p "$tmpdir/work.timing"
+ (WORK="$tmpdir/work.timing" manifest_fetch en) >/dev/null 2>&1 || true
+ assert_eq '0 30 15' "$(last_opt --retry) $(last_opt --max-time) $(last_opt --connect-timeout)" "manifest fetch timing"
 )
 assert_file_contains "$ROOT_DIR/README.md" 'xraywrt@v0.1.0/install.sh' "mirror pinned to release tag"
 assert_file_contains "$ROOT_DIR/README.md" 'third-party' "mirror trust risk documented"
+# A signed URL reaches curl as signed, even when a local path matches it as a glob.
+fake_release
+BASE='https://github.com/sweep7125/*' manifest 10
+serve raw.githubusercontent.com stable-v1.json
+mkdir -p "$tmpdir/glob/https:/github.com/sweep7125/x/luci-app-xraywrt-0.10.0-r1.apk"
+out="$(cd "$tmpdir/glob" && install_packages en 2>&1)" || fail "glob URL install failed: $out"
+assert_eq 'https://github.com/sweep7125/*/luci-app-xraywrt-0.10.0-r1.apk' "$(grep '\.apk$' "$tmpdir/downloads")" "no pathname expansion of signed URLs"
 pass "release transport restrictions"
 
-# The release base override covers checksums and both APKs.
-fake_release ok
-out="$(XRAYWRT_RELEASE_URL=file:///mirror source_install_lib; install_packages ru 2>&1)" || fail "mirror install failed: $out"
-assert_eq $'file:///mirror/SHA256SUMS\nfile:///mirror/luci-app-xraywrt.apk\nfile:///mirror/luci-i18n-xraywrt-ru.apk' "$(cat "$tmpdir/downloads")" "release URL override covers all assets"
+# XRAYWRT_RELEASE_URL serves the signed manifest and the APKs by name, without proxies.
+fake_release
+serve mirror stable-v1.json
+serve mirror luci-app-xraywrt-0.10.0-r1.apk "$tmpdir/app.body"
+serve mirror luci-i18n-xraywrt-ru-0.10.0-r1.apk "$tmpdir/ru.body"
+out="$(XRAYWRT_RELEASE_URL=file://mirror source_install_lib; install_packages ru 2>&1)" || fail "mirror install failed: $out"
+assert_eq $'file://mirror/stable-v1.json\nfile://mirror/stable-v1.json.sig\nfile://mirror/luci-app-xraywrt-0.10.0-r1.apk\nfile://mirror/luci-i18n-xraywrt-ru-0.10.0-r1.apk' "$(cat "$tmpdir/downloads")" "release URL override covers the manifest and both APKs"
+[[ "$out" != *"Downloaded"* ]] || fail "the only route needs no route log line: $out"
+fake_release
+KEY="$tmpdir/other.sec" manifest 10
+serve mirror stable-v1.json
+serve mirror luci-app-xraywrt-0.10.0-r1.apk "$tmpdir/app.body"
+out="$(XRAYWRT_RELEASE_URL=file://mirror source_install_lib; install_packages en 2>&1)" && fail "a mirror cannot bypass the signature"
+nothing_installed "mirror signed by an unknown key"
 pass "release URL override"
 
-# Spec 4.1/12: packages from github.com, then each GitHub proxy, every body
-# checked against SHA256SUMS; SHA256SUMS itself never through a proxy.
+# Beta: every source (and XRAYWRT_RELEASE_URL) asks for beta-v1.json; a manifest signed for
+# another channel is skipped like a stale one; the newest of the right channel wins.
+fake_release
+manifest 10 0.10.0-r1 1 '[]' 1 beta
+serve cdn.jsdelivr.net beta-v1.json
+out="$(CHANNEL=beta; install_packages en 2>&1)" || fail "beta install failed: $out"
+assert_eq "${RAW%stable-v1.json}beta-v1.json
+https://cdn.jsdelivr.net/gh/sweep7125/xraywrt@updates/beta-v1.json
+https://cdn.jsdelivr.net/gh/sweep7125/xraywrt@updates/beta-v1.json.sig
+https://gh-proxy.com/${RAW%stable-v1.json}beta-v1.json
+https://ghproxy.net/${RAW%stable-v1.json}beta-v1.json
+$BASE/luci-app-xraywrt-0.10.0-r1.apk" "$(cat "$tmpdir/downloads")" "beta asks every source for beta-v1.json"
+fake_release
+serve raw.githubusercontent.com beta-v1.json
+out="$( (CHANNEL=beta; install_packages en) 2>&1)" && fail "a stable manifest under the beta name must abort"
+[[ "$out" == *"release manifest of another update channel"* ]] || fail "wrong channel message: $out"
+nothing_installed "manifest of another channel"
+fake_release
+serve mirror beta-v1.json
+serve mirror luci-app-xraywrt-0.10.0-r1.apk "$tmpdir/app.body"
+manifest 10 0.10.0-r1 1 '[]' 1 beta
+serve mirror stable-v1.json
+out="$( (XRAYWRT_RELEASE_URL=file://mirror source_install_lib; CHANNEL=beta; install_packages en) 2>&1)" && fail "mirror: wrong channel must abort"
+assert_eq $'file://mirror/beta-v1.json\nfile://mirror/beta-v1.json.sig' "$(cat "$tmpdir/downloads")" "mirror file name follows the channel"
+out="$( (XRAYWRT_RELEASE_URL=file://mirror source_install_lib; install_packages en) 2>&1)" && fail "mirror: beta manifest under the stable name must abort"
+nothing_installed "mirror manifest of another channel"
+pass "beta channel: file name, signed channel"
+
+# No downgrade: a newer installed app is kept, unless the manifest revokes it.
+(
+ pkg_version() { echo 0.11.0-r1; }
+ apk() { if [ "$1" = version ]; then [ "$3" = 0.11.0-r1 ] && echo '>' || echo '<'; else command apk "$@"; fi; }
+ fake_release
+ OLD_CHANNEL=beta
+ install_packages en >/dev/null 2>&1
+ assert_eq "" "$OLD_CHANNEL" 'a kept app keeps the new channel'
+ out="$(install_packages en 2>&1)" || fail "keeping a newer app is no failure: $out"
+ [[ "$out" == *"Keeping XrayWRT 0.11.0-r1: newer than the stable release 0.10.0-r1"* ]] || fail "keep message: $out"
+ [[ "$out" != *Warning* ]] || fail "no language warning without XRAYWRT_LANGUAGE: $out"
+ XRAYWRT_LANGUAGE=ru install_packages ru >"$tmpdir/keep.out" 2>&1 || fail "keeping with a language: $(cat "$tmpdir/keep.out")"
+ grep -qx 'Warning: XRAYWRT_LANGUAGE is not applied: the installed XrayWRT is kept' "$tmpdir/keep.out" || fail "language warning: $(cat "$tmpdir/keep.out")"
+ assert_eq 1 "$APP_KEPT" 'a kept app is flagged for the final message'
+ nothing_installed "newer installed app"
+ if grep -q '\.apk$' "$tmpdir/downloads"; then fail "no package download for a kept app"; fi
+ fake_release
+ manifest 10 0.10.0-r1 1 '["0.9.0-r1","0.11.0-r1"]'
+ serve raw.githubusercontent.com stable-v1.json
+ out="$(install_packages en 2>&1)" || fail "revoked newer app is replaced: $out"
+ [[ "$out" == *"Installing 0.10.0-r1..."* ]] || fail "revoked installed version is replaced: $out"
+)
+pass "newer installed app kept unless revoked"
+
+# Once apk add of the app has started (a failing postinst leaves the new app
+# installed), a failure no longer puts the channel back.
+(
+ fake_release
+ OLD_CHANNEL=beta
+ pkg_install_file() { return 1; }
+ save_channel() { echo "channel put back" >"$tmpdir/channel-back"; }
+ rm -f "$tmpdir/channel-back"
+ out="$( (install_packages en) 2>&1)" && fail "failed app install must abort"
+ [[ "$out" == *"package installation failed"* ]] || fail "app install failure: $out"
+ [[ ! -f "$tmpdir/channel-back" ]] || fail "channel put back after apk add of the app started"
+)
+pass "a failed app install keeps the new channel"
+
+# Spec 4.1/12: packages from the manifest URL, then each GitHub proxy, every body
+# checked against the manifest sha256.
 assert_eq "$(sed -n 's/^GITHUB_PROXIES="\(.*\)"$/\1/p' "$ROOT_DIR/rootfs/usr/lib/xraywrt/constants.sh")" "$GITHUB_PROXIES" 'installer proxies = constants.sh'
-fake_release ok
-out="$(GH_MODE=nopkg P1_MODE=bad install_packages ru 2>&1)" || fail "proxy fallback install failed: $out"
-assert_eq "$BASE/SHA256SUMS
-$BASE/luci-app-xraywrt.apk
-https://gh-proxy.com/$BASE/luci-app-xraywrt.apk
-https://ghproxy.net/$BASE/luci-app-xraywrt.apk
-$BASE/luci-i18n-xraywrt-ru.apk
-https://gh-proxy.com/$BASE/luci-i18n-xraywrt-ru.apk
-https://ghproxy.net/$BASE/luci-i18n-xraywrt-ru.apk" "$(cat "$tmpdir/downloads")" "github.com, then each proxy"
-[[ "$out" == *"sha256 mismatch for luci-app-xraywrt.apk from gh-proxy.com"* ]] || fail "bad proxy body rejected: $out"
-[[ "$out" == *"Downloaded luci-app-xraywrt.apk via ghproxy.net"* ]] || fail "working route named: $out"
+fake_release
+rm "$tmpdir/srv/github.com/luci-app-xraywrt-0.10.0-r1.apk"
+serve gh-proxy.com luci-app-xraywrt-0.10.0-r1.apk "$tmpdir/evil.body"
+serve ghproxy.net luci-app-xraywrt-0.10.0-r1.apk "$tmpdir/app.body"
+out="$(install_packages en 2>&1)" || fail "proxy fallback install failed: $out"
+assert_eq "$BASE/luci-app-xraywrt-0.10.0-r1.apk
+https://gh-proxy.com/$BASE/luci-app-xraywrt-0.10.0-r1.apk
+https://ghproxy.net/$BASE/luci-app-xraywrt-0.10.0-r1.apk" "$(grep '\.apk$' "$tmpdir/downloads")" "manifest URL, then each proxy"
+[[ "$out" == *"sha256 mismatch for luci-app-xraywrt-0.10.0-r1.apk from gh-proxy.com"* ]] || fail "bad proxy body rejected: $out"
+[[ "$out" == *"Downloaded luci-app-xraywrt-0.10.0-r1.apk via ghproxy.net"* ]] || fail "working route named: $out"
 assert_file_contains "$apk_log" "apk add --allow-untrusted $WORK/luci-app-xraywrt.apk" "verified proxy body installed"
 assert_eq app-bytes "$(cat "$WORK/luci-app-xraywrt.apk")" "the verified body, not the proxy's bad one"
-fake_release ok
-out="$( (GH_MODE=down install_packages en) 2>&1)" && fail "no SHA256SUMS from github.com must abort"
-[[ "$out" == *"cannot download the release checksums"* ]] || fail "checksums message: $out"
-assert_eq "$BASE/SHA256SUMS" "$(cat "$tmpdir/downloads")" "SHA256SUMS never through a proxy"
-fake_release ok
-out="$( (P1_MODE=bad P2_MODE=bad GH_MODE=bad install_packages en) 2>&1)" && fail "bad bodies on every route must abort"
-[[ "$out" == *"sha256 mismatch for luci-app-xraywrt.apk"* ]] || fail "all bad message: $out"
-assert_eq 3 "$(grep -c 'luci-app-xraywrt.apk$' "$tmpdir/downloads")" "every route tried"
-if grep -q 'allow-untrusted' "$apk_log"; then fail "nothing installed after bad bodies"; fi
-fake_release ok
-out="$(XRAYWRT_RELEASE_URL=file:///mirror source_install_lib; GH_MODE=bad install_packages en 2>&1)" && fail "bad mirror body must abort"
-assert_eq $'file:///mirror/SHA256SUMS\nfile:///mirror/luci-app-xraywrt.apk' "$(cat "$tmpdir/downloads")" "no proxy for an XRAYWRT_RELEASE_URL mirror"
-pass "packages: github.com, then proxies, each verified"
+pass "packages: manifest URL, then proxies, each verified"
 
-# Restore the default release fixture for the version assertion below.
-fake_release ok
-out="$(install_packages ru 2>&1)" || fail "install_packages must succeed: $out"
+# sha256 mismatch on every route: nothing installed.
+fake_release
+for host in github.com gh-proxy.com ghproxy.net; do serve "$host" luci-app-xraywrt-0.10.0-r1.apk "$tmpdir/evil.body"; done
+out="$( (install_packages en) 2>&1)" && fail "bad bodies on every route must abort"
+[[ "$out" == *"sha256 mismatch for luci-app-xraywrt-0.10.0-r1.apk; XrayWRT was not installed or updated"* ]] || fail "all bad message: $out"
+assert_eq 3 "$(grep -c 'luci-app-xraywrt-0.10.0-r1.apk$' "$tmpdir/downloads")" "every route tried"
+nothing_installed "sha256 mismatch"
+fake_release
+rm "$tmpdir/srv/github.com/luci-app-xraywrt-0.10.0-r1.apk"
+out="$( (install_packages en) 2>&1)" && fail "a missing app package must abort"
+[[ "$out" == *"cannot download luci-app-xraywrt.apk"* ]] || fail "missing app message: $out"
+nothing_installed "missing app"
+pass "sha256 mismatch: nothing installed"
 
-assert_file_contains "$apk_log" "apk add --allow-untrusted $WORK/luci-app-xraywrt.apk" "matching sums install the app"
-[[ "$out" == *"Installing 0.10.0-r1..."* ]] || fail "version from SHA256SUMS: $out"
-pass "version message"
-
-fake_release bad
-out="$( (install_packages en) 2>&1)" && fail "mismatch must abort"
-[[ "$out" == *"sha256 mismatch for luci-app-xraywrt.apk"* ]] || fail "mismatch message: $out"
-if grep -q 'allow-untrusted' "$apk_log"; then fail "no apk add after mismatch"; fi
-fake_release missing
-out="$( (install_packages en) 2>&1)" && fail "missing entry must abort"
-[[ "$out" == *"no checksum for luci-app-xraywrt.apk"* ]] || fail "missing message: $out"
-if grep -q 'allow-untrusted' "$apk_log"; then fail "no apk add without checksum"; fi
-fake_release 404
-out="$( (install_packages en) 2>&1)" && fail "404 must abort"
-[[ "$out" == *"cannot download the release checksums"* ]] || fail "404 message: $out"
-pass "checksum"
-
-# Every chosen APK is verified before anything is installed.
-for mode in bad missing; do
-	fake_release ok "$mode"
-	out="$( (install_packages ru) 2>&1)" && fail "ru $mode must abort"
-	[[ "$out" == *"luci-i18n-xraywrt-ru.apk"* ]] || fail "ru $mode message: $out"
-	if grep -q 'allow-untrusted' "$apk_log"; then fail "ru $mode: nothing may be installed"; fi
+# Every chosen APK is verified before anything is installed; a missing translation only warns.
+fake_release
+serve github.com luci-i18n-xraywrt-ru-0.10.0-r1.apk "$tmpdir/evil.body"
+out="$( (install_packages ru) 2>&1)" && fail "a bad translation body must abort"
+[[ "$out" == *"luci-i18n-xraywrt-ru-0.10.0-r1.apk"* ]] || fail "ru mismatch message: $out"
+nothing_installed "ru mismatch"
+for mode in 404 unlisted; do
+	fake_release
+	if [ "$mode" = 404 ]; then
+		rm "$tmpdir/srv/github.com/luci-i18n-xraywrt-ru-0.10.0-r1.apk"
+	else
+		manifest 10 0.10.0-r1 1 '[]' 0
+		serve raw.githubusercontent.com stable-v1.json
+	fi
+	out="$(install_packages ru 2>&1)" || fail "ru $mode stays a soft failure: $out"
+	[[ "$out" == *"Russian translation"* ]] || fail "ru $mode warning: $out"
+	assert_file_contains "$apk_log" "luci-app-xraywrt.apk" "ru $mode: app installed without ru"
+	if grep -q 'luci-i18n-xraywrt-ru.apk' "$apk_log"; then fail "ru $mode: no ru install"; fi
 done
-fake_release ok 404
-out="$(install_packages ru 2>&1)" || fail "ru 404 stays a soft failure: $out"
-[[ "$out" == *"Russian translation"* ]] || fail "ru 404 warning: $out"
-assert_file_contains "$apk_log" "luci-app-xraywrt.apk" "app installed without ru"
-if grep -q 'luci-i18n-xraywrt-ru.apk' "$apk_log"; then fail "ru 404: no ru install"; fi
+fake_release
+install_packages en >/dev/null
+if grep -q 'luci-i18n' "$tmpdir/downloads"; then fail "English install downloads no translation"; fi
 pass "all apks verified before install"
-
-# Version comes from the line whose hash equals the app APK hash.
-fake_release ok
-curl_orig="$(declare -f curl)"
-sums_other="$(printf 'other' | sha256sum | cut -d' ' -f1)"
-app_h="$(printf 'app-bytes' | sha256sum | cut -d' ' -f1)"
-curl() {
-	local out="" prev="" a
-	for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
-	case "$a" in
-	*/SHA256SUMS) printf '%s  luci-app-xraywrt-9.9.9-r9.apk\n%s *luci-app-xraywrt-0.10.0-r2.apk\n%s  luci-app-xraywrt.apk\n' "$sums_other" "$app_h" "$app_h" >"$out" ;;
-	*/luci-app-xraywrt.apk) printf 'app-bytes' >"$out" ;;
-	*) return 22 ;;
-	esac
-}
-out="$(install_packages en 2>&1)" || fail "install must succeed: $out"
-[[ "$out" == *"Installing 0.10.0-r2..."* ]] || fail "version by hash: $out"
-eval "$curl_orig"
-pass "version by hash"
 
 # A failed core-update shows the backend error.
 CORE="$tmpdir/absent-core"
@@ -308,6 +521,7 @@ pass "core error shown"
 (
  sed -e '/^main "\$@"$/d' -e "s|/etc/init.d/xraywrt|$tmpdir/init-xraywrt|g" "$ROOT_DIR/install.sh" >"$tmpdir/install-success.sh"
  source "$tmpdir/install-success.sh"
+ XRAYWRT_BIN=/bin/true
  CORE="$tmpdir/existing-core"
  printf '#!/bin/sh\n[ "$*" = "run -test -c stdin:" ] || exit 1\ngrep -q "api.sock,0600.*resolve"\n' >"$CORE"
  apk() { echo "="; }
@@ -328,7 +542,7 @@ pass "core error shown"
     assert_eq enable "$(cat "$tmpdir/init.calls")" "fresh install enables service"
     [[ "$out" == *"XrayWRT is installed."* ]] || fail "fresh install message: $out"
    else
-    [[ ! -s "$tmpdir/init.calls" ]] || fail "existing install must preserve autostart preference"
+    if grep -qvx enabled "$tmpdir/init.calls"; then fail "existing install must preserve autostart preference"; fi
     if [ "$old_version" = "$next_version" ]; then
      [[ "$out" == *"XrayWRT is reinstalled (version unchanged)."* ]] || fail "same version message: $out"
     else
@@ -337,8 +551,60 @@ pass "core error shown"
    fi
   done
  done
+ install_packages() { APP_KEPT=1; }
+ echo 0.11.0-r1 >"$tmpdir/installed.version"
+ out="$(do_install)"
+ [[ "$out" == *"XrayWRT 0.11.0-r1 is kept."* && "$out" != *reinstalled* ]] || fail "kept app message: $out"
 )
 pass "install preserves autostart and reports version changes"
+
+# An update whose enabled service ends failed (0.1.10 fake-ip without FakeDNS) warns
+# with its last error after the final message; the exit code stays 0.
+(
+ sed -e '/^main "\$@"$/d' -e "s|/etc/init.d/xraywrt|$tmpdir/init-warn|g" "$ROOT_DIR/install.sh" >"$tmpdir/install-warn.sh"
+ source "$tmpdir/install-warn.sh"
+ CORE="$tmpdir/warn-core"
+ XRAYWRT_BIN="$tmpdir/warn-cli"
+ printf '#!/bin/sh\nexit 0\n' >"$CORE"
+ printf '#!/bin/sh\n[ "$1" = enabled ] && exec %s\n' "\$WARN_ENABLED" >"$tmpdir/init-warn"
+ # service-state-json: the states of $WARN_STATES, one per call, the last one repeating.
+ cat >"$XRAYWRT_BIN" <<'S'
+#!/bin/sh
+[ "$1" = service-state-json ] || exit 0
+n=$(($(cat "$WARN_CALLS" 2>/dev/null || echo 0) + 1)); echo "$n" >"$WARN_CALLS"
+set -- $WARN_STATES; [ "$n" -le $# ] && eval s=\${$n} || eval s=\${$#}
+printf '{"enabled":true,"state":"%s","last_error":"config: fake-ip requires FakeDNS and a regular DNS server [E:fake_ip_dns]"}\n' "$s"
+S
+ chmod +x "$CORE" "$XRAYWRT_BIN" "$tmpdir/init-warn"
+ export WARN_CALLS="$tmpdir/warn.calls" WARN_ENABLED=true WARN_STATES
+ resolve_language() { echo en; }
+ pkg_installed() { return 0; }
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.29.0-r2; else echo 0.2.1-r1; fi; }
+ apk() { echo '='; }
+ install_packages() { :; }
+ sleep() { :; }
+ warning='Warning: the XrayWRT service is not running: config: fake-ip requires FakeDNS and a regular DNS server [E:fake_ip_dns]'
+ rm -f "$WARN_CALLS"
+ WARN_STATES='starting starting failed'
+ out="$(do_install 2>&1)" || fail "a failed service is no install failure: $out"
+ [[ "$out" == *"(version unchanged)."$'\n'"$warning" ]] || fail "warning after the final message: $out"
+ assert_eq 3 "$(cat "$WARN_CALLS")" 'waits while starting'
+ rm -f "$WARN_CALLS"
+ WARN_STATES=starting
+ out="$(do_install 2>&1)"
+ [[ "$out" != *Warning* ]] || fail "no warning for a service still starting: $out"
+ assert_eq 15 "$(cat "$WARN_CALLS")" 'the wait is bounded: at most 15 polls'
+ rm -f "$WARN_CALLS"
+ WARN_STATES=running
+ out="$(do_install 2>&1)"
+ [[ "$out" != *Warning* ]] || fail "no warning for a running service: $out"
+ rm -f "$WARN_CALLS"
+ WARN_STATES=failed WARN_ENABLED=false
+ out="$(do_install 2>&1)"
+ [[ "$out" != *Warning* ]] || fail "no warning for a disabled service: $out"
+ [[ ! -f "$WARN_CALLS" ]] || fail 'a disabled service is not asked'
+)
+pass "update warns when the enabled service failed"
 
 # Spec 4.3: no release or no asset for this router: the package stays,
 # the service stays disabled, the user gets the apk add instruction.
@@ -371,7 +637,7 @@ pass "no core asset: instruction, package kept, service disabled"
 
 # Spec 0.6/12: the core comes as xraywrt-core through core-update (default
 # source core: latest release, sha256 from the API digest); an installed
-# core package is updated the same way, a channel or file core is kept.
+# core package is updated the same way, an unpackaged binary never counts.
 (
  sed -e '/^main "\$@"$/d' -e "s|/etc/init.d/xraywrt|$tmpdir/init-xraywrt|g" "$ROOT_DIR/install.sh" >"$tmpdir/install-core.sh"
  source "$tmpdir/install-core.sh"
@@ -382,19 +648,15 @@ pass "no core asset: instruction, package kept, service disabled"
  chmod +x "$tmpdir/init-xraywrt"
  resolve_language() { echo en; }
  install_packages() { :; }
- pkg_version() { echo 0.27.1-r1; }
+ pkg_version() { echo 0.29.0-r1; }
  apk() { echo '='; }
- for case in missing core channel; do
+ for case in missing core stray; do
   rm -f "$tmpdir/core.calls" "$tmpdir/core-core"
   CORE="$tmpdir/core-core"
   [ "$case" = missing ] || { printf '#!/bin/sh\n[ "$*" = "run -test -c stdin:" ] || exit 1\ngrep -q "api.sock,0600.*resolve"\n' >"$CORE"; chmod +x "$CORE"; }
   pkg_installed() { [ "$1" = xraywrt-core ] && [ "$case" = core ]; }
   do_install >/dev/null 2>&1 || fail "install with $case core"
-  if [ "$case" = channel ]; then
-   assert_false "channel core kept without core-update" test -e "$tmpdir/core.calls"
-  else
-   assert_eq core-update "$(cat "$tmpdir/core.calls")" "$case core: core-update installs the core package"
-  fi
+  assert_eq core-update "$(cat "$tmpdir/core.calls")" "$case core: core-update installs the core package"
  done
 )
 pass "core package installed and updated through core-update"
@@ -416,15 +678,15 @@ pass "core package installed and updated through core-update"
  : >"$tmpdir/fresh-old.calls"
  out="$(do_install 2>&1)" && fail "fresh install with old managed core must fail"
  assert_eq $'app\ncore-update' "$(cat "$tmpdir/fresh-old.calls")" "old core leaves fresh app installed and service disabled"
- [[ "$out" == *"XrayWRT is installed, but Xray core 0.27.1-r1 or newer is required; the service was not enabled"* ]] || fail "partial install message: $out"
+ [[ "$out" == *"XrayWRT is installed, but Xray core 0.29.0-r1 or newer is required; the service was not enabled"* ]] || fail "partial install message: $out"
 )
 pass "fresh install rejects old managed core before enabling service"
 
 (
  resolve_language() { echo en; }
  pkg_installed() { return 0; }
- pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo "${core_version_case:-0.27.1-r1}"; else echo 0.1.6-r1; fi; }
- apk() { [ "$*" = 'version -t 0.27.1-r1 0.27.1-r1' ] && echo '=' || echo '<'; }
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo "${core_version_case:-0.29.0-r1}"; else echo "${app_version_case:-0.2.1-r1}"; fi; }
+ apk() { [ "$3" = "$4" ] && echo '=' || echo '<'; }
  install_packages() { echo app >>"$tmpdir/upgrade-order"; }
  XRAYWRT_BIN="$tmpdir/upgrade-core"
  CORE="$tmpdir/upgrade-xray"
@@ -440,40 +702,85 @@ pass "fresh install rejects old managed core before enabling service"
  if (XRAYWRT_BIN="$tmpdir/missing-cli" core_version_case=0.26.5-r2 do_install >/dev/null 2>&1); then fail "old managed package without CLI must abort"; fi
  [[ ! -s "$tmpdir/upgrade-order" ]] || fail "missing CLI with old core keeps the old app"
  : >"$tmpdir/upgrade-order"
- printf 'exit 1\n' >>"$XRAYWRT_BIN"
- if (do_install >/dev/null 2>&1); then fail "failed managed core update must abort"; fi
- assert_eq core-update "$(cat "$tmpdir/upgrade-order")" "failed core update keeps the old app"
+ # The old app's core-update fails; the new app's (after "app") works.
+ printf 'grep -qx app "%s"\n' "$tmpdir/upgrade-order" >>"$XRAYWRT_BIN"
+ if (core_version_case=0.28.1-r1 do_install >/dev/null 2>&1); then fail "failed core update below MIN_CORE must abort"; fi
+ assert_eq core-update "$(cat "$tmpdir/upgrade-order")" "failed core update below MIN_CORE keeps the old app"
+ # A core that meets MIN_CORE goes on (a dev 0.2.1 build whose manifest is missing): the new app retries after.
+ : >"$tmpdir/upgrade-order"
+ (do_install >/dev/null 2>&1) || fail "failed core update with a compatible core must go on"
+ assert_eq $'core-update\napp\ncore-update' "$(cat "$tmpdir/upgrade-order")" "failed pre-step: app, then the new app's core-update"
+ # An app before the manifest updater (0.1.10) cannot reach the needed core: the new app updates it.
+ printf '#!/bin/sh\necho "$1" >>"%s"\n' "$tmpdir/upgrade-order" >"$XRAYWRT_BIN"
+ : >"$tmpdir/upgrade-order"
+ app_version_case=0.1.10-r1 do_install >/dev/null
+ assert_eq $'app\ncore-update' "$(cat "$tmpdir/upgrade-order")" "an app before 0.2.1: app first, then its core-update"
+ : >"$tmpdir/upgrade-order"
+ if (app_version_case=0.1.10-r1 core_version_case=0.28.1-r1 do_install >/dev/null 2>&1); then fail "core still too old after the new app must fail"; fi
+ assert_eq $'app\ncore-update' "$(cat "$tmpdir/upgrade-order")" "old app with old core: the final check stays"
 )
 pass "upgrade updates managed core before the app"
 
+# The channel is saved where the core updater reads it: before the core step of an
+# installed app, after the app install on a fresh router.
 (
  resolve_language() { echo en; }
- pkg_installed() { [ "$1" = "$PKG" ]; }
- pkg_version() { echo 0.1.9-r1; }
- install_packages() { echo app >>"$tmpdir/manual-order"; }
- CORE="$tmpdir/manual-core"
- : >"$tmpdir/manual-order"
- printf '#!/bin/sh\nexit 1\n' >"$CORE"
- chmod +x "$CORE"
- if (do_install >/dev/null 2>&1); then fail 'incompatible manual core must abort'; fi
- [[ ! -s "$tmpdir/manual-order" ]] || fail 'incompatible manual core must not replace app'
- printf '#!/bin/sh\n[ "$*" = "run -test -c stdin:" ] || exit 1\ngrep -q "api.sock,0600.*resolve"\n' >"$CORE"
- do_install >/dev/null || fail 'compatible manual core accepted'
- assert_eq app "$(cat "$tmpdir/manual-order")" 'compatible manual core keeps normal install'
+ apk() { [ "$3" = "$4" ] && echo '=' || echo '<'; }
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.29.0-r1; else echo 0.2.1-r1; fi; }
+ # Like the real one, an app install (or a kept app) clears OLD_CHANNEL.
+ install_packages() { OLD_CHANNEL=""; echo "app:$(uci -q get xraywrt.settings.update_channel)" >>"$tmpdir/channel-order"; }
+ XRAYWRT_BIN="$tmpdir/channel-core"
+ CORE="$tmpdir/channel-xray"
+ printf '#!/bin/sh\necho "$1:$(uci -q get xraywrt.settings.update_channel)" >>"%s"\n' "$tmpdir/channel-order" >"$XRAYWRT_BIN"
+ printf '#!/bin/sh\nexit 0\n' >"$CORE"
+ chmod +x "$XRAYWRT_BIN" "$CORE"
+ pkg_installed() { return 0; }
+ fake_uci_reset
+ : >"$tmpdir/channel-order"
+ XRAYWRT_CHANNEL=beta do_install >/dev/null
+ assert_eq $'core-update:beta\napp:beta' "$(cat "$tmpdir/channel-order")" "update: beta saved before the core step"
+ : >"$tmpdir/channel-order"
+ do_install >/dev/null
+ assert_eq $'core-update:beta\napp:beta' "$(cat "$tmpdir/channel-order")" "unset keeps beta"
+ : >"$tmpdir/channel-order"
+ XRAYWRT_CHANNEL=stable do_install >/dev/null
+ assert_eq $'core-update:\napp:' "$(cat "$tmpdir/channel-order")" "stable deletes the option before the core step"
+ # A pre-step that dies (core below MIN_CORE) puts the channel back.
+ printf 'exit 1\n' >>"$XRAYWRT_BIN"
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.28.1-r1; else echo 0.2.1-r1; fi; }
+ if (XRAYWRT_CHANNEL=beta do_install >/dev/null 2>&1); then fail "failed pre-step must abort"; fi
+ assert_eq "" "$(uci -q get xraywrt.settings.update_channel)" "failed pre-step keeps stable"
+ uci set xraywrt.settings.update_channel=beta
+ if (XRAYWRT_CHANNEL=stable do_install >/dev/null 2>&1); then fail "failed pre-step must abort"; fi
+ assert_eq beta "$(uci -q get xraywrt.settings.update_channel)" "failed pre-step keeps beta"
+ # A return to stable before a stable manifest exists: the pre-step fails on a compatible
+ # core, then the manifest download dies; the channel stays beta.
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.29.0-r1; else echo 0.2.1-r1; fi; }
+ install_packages() { die "cannot download a verified release manifest; XrayWRT was not installed or updated"; }
+ if (XRAYWRT_CHANNEL=stable do_install >/dev/null 2>&1); then fail "missing manifest must abort"; fi
+ assert_eq beta "$(uci -q get xraywrt.settings.update_channel)" "failed update before the app keeps beta"
+ install_packages() { OLD_CHANNEL=""; echo "app:$(uci -q get xraywrt.settings.update_channel)" >>"$tmpdir/channel-order"; }
+ # Another core update holds the lock: fatal even with a compatible core, nothing installed.
+ printf '#!/bin/sh\necho %s\nexit 1\n' "'{\"updated\":false,\"error\":\"Another core update is running [E:core_busy]\"}'" >"$XRAYWRT_BIN"
+ : >"$tmpdir/channel-order"
+ out="$( (XRAYWRT_CHANNEL=stable do_install) 2>&1 >/dev/null)" && fail "busy pre-step must abort"
+ assert_eq "Error: another XrayWRT update is running; XrayWRT was not updated" "$out" "busy pre-step message"
+ assert_eq "" "$(cat "$tmpdir/channel-order")" "busy pre-step installs no app"
+ assert_eq beta "$(uci -q get xraywrt.settings.update_channel)" "busy pre-step keeps beta"
+ fake_uci_reset
+ printf '#!/bin/sh\necho "$1:$(uci -q get xraywrt.settings.update_channel)" >>"%s"\n' "$tmpdir/channel-order" >"$XRAYWRT_BIN"
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.29.0-r1; else echo 0.2.1-r1; fi; }
+ pkg_installed() { return 1; }
+ rm -f "$CORE"
+ : >"$tmpdir/channel-order"
+ XRAYWRT_CHANNEL=beta do_install >/dev/null 2>&1 || true
+ assert_eq $'app:\ncore-update:beta' "$(cat "$tmpdir/channel-order")" "fresh: beta saved after the app, before the core"
+ fake_uci_reset
+ if (XRAYWRT_CHANNEL=nightly do_install >/dev/null 2>&1); then fail "invalid channel must abort"; fi
+ assert_eq "" "$(cat "$FAKE_UCI_DB")" "invalid channel changes nothing"
 )
-pass 'manual core checked before app install'
+pass "update channel saved before the core step"
 
-# release_version reads the versioned apk line whose hash equals the fixed-name asset.
-(
- WORK="$tmpdir/rv"
- mkdir -p "$WORK"
- app="$(printf 'app-bytes' | sha256sum | cut -d' ' -f1)"
- printf '%s  luci-app-xraywrt-0.12.0-r3.apk\n%s  luci-app-xraywrt.apk\n' "$app" "$app" >"$WORK/SHA256SUMS"
- assert_eq 0.12.0-r3 "$(release_version)" "apk name format"
- printf '%s  luci-app-xraywrt_0.12.0-r3_all.ipk\n%s  luci-app-xraywrt.apk\n' "$app" "$app" >"$WORK/SHA256SUMS"
- assert_eq "" "$(release_version)" "an ipk line is not a version"
-)
-pass "release_version"
 
 # Only OpenWrt 25.12+ (apk) is supported: opkg-only and manager-less systems are refused.
 mkdir -p "$tmpdir/obin" "$tmpdir/nobin" "$tmpdir/abin"

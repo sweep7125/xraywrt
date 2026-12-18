@@ -63,6 +63,36 @@ assert_true 'successful retry rotates backup' cmp -s "$XRAY_CONFIG_BACKUP" "$PKG
 assert_false 'successful retry drops the previous runtime' test -e "$RUNTIME_CONFIG.prev"
 pass 'config_install retries the same bytes after rollback'
 
+(
+ setup_install dns-reload
+ netstat() { :; }
+ assert_true 'installed provider starts without DNS' dns_passthrough
+ uci set "dhcp.cfg.server='8.8.8.8'"
+ jq '.dns.servers=["1.1.1.1"]' "$PKG_TMP_DIR/source.before" >"$PKG_TMP_DIR/managed"
+ assert_false 'live install rejects global forwarders' config_install "$PKG_TMP_DIR/managed" 2>"$tmpdir/install.err"
+ assert_file_contains "$tmpdir/install.err" 'E:dns_forwarders' 'install checks the candidate profile'
+ cp "$PKG_TMP_DIR/managed" "$XRAY_CONFIG"
+ rc=0
+ service_reload 2>"$tmpdir/dns.err" || rc=$?
+ assert_eq 1 "$rc" 'global forwarder blocks managed DNS reload'
+ assert_file_contains "$tmpdir/dns.err" 'E:dns_forwarders' 'reload reports the forwarder'
+ assert_true 'rejected reload keeps live runtime' cmp -s "$RUNTIME_CONFIG" "$PKG_TMP_DIR/runtime.before"
+ assert_eq cron "$(cat "$PKG_TMP_DIR/events")" 'no restart or policy change on rejection'
+ uci delete dhcp.cfg.server
+ service_reload
+ assert_false 'managed DNS now active' dns_passthrough
+ jq '.dns.servers=["9.9.9.9"]' "$PKG_TMP_DIR/source.before" >"$XRAY_CONFIG"
+ service_reload
+ assert_file_contains "$RUNTIME_CONFIG" '9.9.9.9' 'managed DNS can be reloaded without forwarders'
+ geodata_snapshot
+ uci set "dhcp.cfg.server='8.8.8.8'"
+ xray_config_generate() { fail 'unchanged inputs should hit the cache'; }
+ assert_false 'cached managed reload still checks global forwarders' service_reload 2>"$tmpdir/cached.err"
+ assert_file_contains "$tmpdir/cached.err" 'E:dns_forwarders' 'cache hit checks the current profile'
+ uci delete dhcp.cfg.server
+)
+pass 'service_reload guards the edited provider before replacing a live runtime'
+
 # A first link that returns the bytes already installed by hand still rebuilds the runtime.
 (
  service_reload() { echo reload >>"$PKG_TMP_DIR/events"; }
@@ -149,6 +179,16 @@ pass 'config_install failed config write changes nothing'
 )
 pass 'config_install profile-only change skips the Xray restart'
 
+(
+ setup_install whitespace
+ geodata_snapshot
+ jq -c . "$XRAY_CONFIG" >"$PKG_TMP_DIR/candidate"
+ config_install "$PKG_TMP_DIR/candidate" >"$tmpdir/out"
+ assert_true 'profile tracks new bytes' profile_fresh
+ assert_eq '' "$(cat "$PKG_TMP_DIR/events")" 'checksum alone does not reapply policy'
+)
+pass 'config_install ignores source-only profile changes'
+
 setup_install subscription
 SUBSCRIPTION_META_FILE="$PKG_PERSIST_DIR/subscription.json"
 printf '{"profile_title":"old"}\n' >"$SUBSCRIPTION_META_FILE"
@@ -168,7 +208,7 @@ pass 'subscription_update leaves metadata URL and stamp unchanged after a failed
 
 # Unsafe provider identifiers fail before publication, without touching live state.
 setup_install unsafe-identifier
-jq '.outbounds[0].tag = "vpn\nset netbird_proxy 1"' "$PKG_TMP_DIR/candidate" >"$PKG_TMP_DIR/unsafe"
+jq '.outbounds[0].tag = "vpn\nset subscription_auto_update 1"' "$PKG_TMP_DIR/candidate" >"$PKG_TMP_DIR/unsafe"
 cp "$XRAY_CONFIG_BACKUP" "$PKG_TMP_DIR/backup.before"
 rc=0
 config_install "$PKG_TMP_DIR/unsafe" >"$tmpdir/out" 2>"$tmpdir/err" || rc=$?
@@ -208,21 +248,28 @@ pass 'config_install rejects unsafe identifiers and keeps previous connection'
 )
 pass 'real config job returns partial after publication and successful retry clears warning'
 
-for pending in stopped degraded; do
+# Cases: core state / supervisor / user stop / last error -> pending reason.
+for row in stopped:dead:-:- degraded:alive:-:- starting:supervisor:-:- starting:supervisor:-:error stopped:supervisor:stop:-; do
  (
-  setup_install "saved-$pending"
+  IFS=: read -r pending core stop error <<EOF
+$row
+EOF
+  setup_install "saved-$pending-$core-$stop-$error"
   service_ready() { return 1; }
-  service_running() { [ "$pending" = degraded ]; }
+  service_running() { [ "$core" = alive ]; }
+  pgrep() { [ "$core" = supervisor ] && [ "$*" = "-f $SUPERVISOR_PATTERN" ]; }
   [ "$pending" != degraded ] || touch "$DEGRADED_FILE"
+  [ "$stop" = - ] || touch "$USER_STOP_FILE"
+  [ "$error" = - ] || echo failed >"$LAST_ERROR_FILE"
   core_restart() { :; }
   policy_apply() { fail 'waiting config must not apply policy'; }
   config_install "$PKG_TMP_DIR/candidate" >"$tmpdir/waiting"
   assert_eq saved "$(jq -r .apply_status "$tmpdir/waiting")" 'waiting config is saved, not partial or applied'
-  assert_eq "$pending" "$(jq -r .pending_reason "$tmpdir/waiting")" 'saved reason identifies waiting state'
+  assert_eq "$pending" "$(jq -r .pending_reason "$tmpdir/waiting")" "saved reason identifies waiting state ($row)"
   assert_eq 0 "$(jq '.warnings | length' "$tmpdir/waiting")" 'normal waiting is not an error'
  )
 done
-pass 'stopped and degraded accepted configs report saved with distinct pending reasons'
+pass 'stopped, degraded and supervisor-starting accepted configs report saved with distinct pending reasons'
 
 (
  setup_install unchanged-profile-retry

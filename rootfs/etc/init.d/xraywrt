@@ -11,9 +11,8 @@ exec 9>&-
 . /usr/lib/xraywrt/constants.sh
 XRAYWRT_CLI="${SUPERVISOR_CMD% *}"
 
-# Validate everything first so a bad config never touches router state.
 start_service() {
-	local skip=""
+	local skip="" rc=0
 
 	# Set by the package preinst for the start that apk's default postinst
 	# runs. A marker left by a failed install must not block a later Start.
@@ -28,12 +27,15 @@ start_service() {
 	else
 		rm -f "$USER_STOP_FILE"
 	fi
-	rm -f "$LAST_ERROR_FILE" "$HEALTH_FILE" "$DEGRADED_FILE" "$CONFIG_INVALID_FILE"
+	rm -f "$LAST_ERROR_FILE" "$HEALTH_FILE" "$DEGRADED_FILE" "$CONFIG_INVALID_FILE" "$CONFIG_REJECTED_FILE"
 	# prepare records its error in LAST_ERROR_FILE; warnings stay quiet.
-	"$XRAYWRT_CLI" prepare 2>/dev/null || {
+	# At boot nobody reads the error and a geodata download must not hold up later
+	# init scripts (dropbear, uhttpd): the supervisor prepares instead.
+	[ "${action:-}" = boot ] || "$XRAYWRT_CLI" prepare 2>/dev/null || {
 		cat "$LAST_ERROR_FILE" >&2
-		logger -p daemon.err -t xraywrt "Start aborted: configuration is not valid: $(cat "$LAST_ERROR_FILE" 2>/dev/null)"
-		return 1
+		logger -p daemon.err -t xraywrt "Start failed: $(cat "$LAST_ERROR_FILE" 2>/dev/null)"
+		# Fail-closed: a restart keeps the policy, so the supervisor keeps retrying the build.
+		rc=1
 	}
 
 	[ "${XRAYWRT_UPDATE_CONTROL:-}" != 1 ] || [ ! -f "$USER_STOP_FILE" ] || return 0
@@ -43,16 +45,16 @@ start_service() {
 	procd_set_param command $SUPERVISOR_CMD
 	procd_set_param stdout 1
 	procd_set_param stderr 1
-	# Watchdog or crash: retry every 5 s. A run shorter than 300 s counts as a
-	# failure; 5 in a row stop the retries, a longer run resets the count.
-	procd_set_param respawn 300 5 5
+	# A zero retry limit keeps retrying even after repeated startup failures.
+	procd_set_param respawn 300 5 0
 	# Cleanup (DNS, nft, routes) must finish before procd escalates to SIGKILL.
 	procd_set_param term_timeout 30
 	procd_close_instance
+	return "$rc"
 }
 
 stop_service() {
-	[ "${XRAYWRT_UPDATE_CONTROL:-}" = 1 ] ||
+	[ "${action:-}" = restart ] || [ "${XRAYWRT_UPDATE_CONTROL:-}" = 1 ] ||
 		{ (umask 077 && mkdir -p "${USER_STOP_FILE%/*}") && : >"$USER_STOP_FILE"; }
 }
 

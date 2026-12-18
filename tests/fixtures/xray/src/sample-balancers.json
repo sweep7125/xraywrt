@@ -1,0 +1,123 @@
+{
+  "dns": {
+    "hosts": {
+      "dns.example.org": ["192.0.2.53", "192.0.2.54"]
+    },
+    "servers": [
+      {
+        "tag": "dns-proxy-in",
+        "address": "1.1.1.1",
+        "finalQuery": true,
+        "queryStrategy": "UseIPv4",
+        "unexpectedIPs": ["geoip:private"]
+      },
+      {
+        "address": "localhost",
+        "domains": ["geosite:private"],
+        "finalQuery": true,
+        "skipFallback": true
+      },
+      {
+        "tag": "dns-direct-in",
+        "address": "https://dns.example.org/dns-query",
+        "domains": ["domain:example.net"],
+        "skipFallback": true,
+        "unexpectedIPs": ["geoip:private"]
+      },
+      {
+        "tag": "dns-direct-in",
+        "address": "localhost",
+        "domains": ["domain:example.net"],
+        "finalQuery": true,
+        "skipFallback": true
+      }
+    ],
+    "serveStale": true,
+    "queryStrategy": "UseIP",
+    "enableParallelQuery": true,
+    "disableFallbackIfMatch": true
+  },
+  "log": {
+    "loglevel": "none"
+  },
+  "routing": {
+    "rules": [
+      { "inboundTag": ["reroute-b"], "balancerTag": "fallback-b" },
+      { "inboundTag": ["dns-direct-in"], "outboundTag": "direct" },
+      { "inboundTag": ["dns-proxy-in"], "balancerTag": "auto" },
+      { "port": "53", "outboundTag": "dns-out" },
+      { "domain": ["geosite:private"], "outboundTag": "direct" },
+      { "ip": ["geoip:private"], "outboundTag": "direct" },
+      { "process": ["self/", "xray", "app-direct"], "outboundTag": "direct" },
+      { "port": "443", "network": "udp", "outboundTag": "block" },
+      { "domain": ["geosite:youtube", "domain:example.com"], "balancerTag": "auto" },
+      { "ip": ["198.51.100.0/24"], "port": "40000-40099", "network": "udp", "balancerTag": "auto" },
+      { "ip": ["0.0.0.0/0"], "balancerTag": "auto" },
+      { "ip": ["::/0"], "outboundTag": "block" }
+    ],
+    "balancers": [
+      {
+        "tag": "auto",
+        "selector": ["node-a"],
+        "strategy": { "type": "leastLoad", "settings": { "maxRTT": "3s", "expected": 1 } },
+        "fallbackTag": "loop-b"
+      },
+      {
+        "tag": "fallback-b",
+        "selector": ["node-b"],
+        "strategy": { "type": "leastLoad", "settings": { "maxRTT": "3s", "expected": 1 } },
+        "fallbackTag": "block"
+      }
+    ],
+    "domainStrategy": "IPIfNonMatch"
+  },
+  "inbounds": [
+    {
+      "tag": "socks",
+      "port": 10808,
+      "listen": "127.0.0.1",
+      "protocol": "socks",
+      "settings": { "udp": true, "auth": "noauth" },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "ipsExcluded": ["192.0.2.0/24"],
+        "destOverride": ["http", "tls", "quic"],
+        "domainsExcluded": ["domain:example.com"]
+      }
+    },
+    {
+      "tag": "http",
+      "port": 10809,
+      "listen": "127.0.0.1",
+      "protocol": "http",
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": ["http", "tls", "quic"]
+      }
+    }
+  ],
+  "outbounds": [
+    { "tag": "block", "protocol": "blackhole" },
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "streamSettings": { "sockopt": { "happyEyeballs": { "tryDelayMs": 250 }, "domainStrategy": "ForceIPv4" } }
+    },
+    { "tag": "dns-out", "protocol": "dns" },
+    { "tag": "loop-b", "protocol": "loopback", "settings": { "inboundTag": "reroute-b" } },
+    { "tag": "node-a", "protocol": "socks", "settings": { "servers": [{ "address": "192.0.2.1", "port": 1080 }] } },
+    { "tag": "node-b", "protocol": "socks", "settings": { "servers": [{ "address": "192.0.2.2", "port": 1080 }] } }
+  ],
+  "remnawave": {
+    "injectHosts": [
+      { "selector": { "type": "tagRegex", "pattern": "^node-a-host$" }, "tagPrefix": "node-a", "selectFrom": "NOT_HIDDEN" }
+    ],
+    "addVirtualHostAsOutbound": false
+  },
+  "burstObservatory": {
+    "pingConfig": { "timeout": "3s", "interval": "30s", "sampling": 1, "httpMethod": "GET", "destination": "https://example.org/generate_204" },
+    "subjectSelector": ["node-a", "node-b"]
+  }
+}

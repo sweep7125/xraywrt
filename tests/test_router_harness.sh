@@ -57,9 +57,12 @@ grep -q 'comment a1-reply' "$guest" || fail 'port forward row must count marked 
 grep -q 'stop_reply_listeners' "$guest" || fail 'reply listeners must have tracked TERM/KILL teardown'
 grep -q 'a1-ports-router.before' "$guest" || fail 'reply probes must refuse occupied ports'
 udp_probe="$(sed -n '/^udp_echo()/,/^)/p' "$guest")"
-for contract in 'cat /proc/net/nf_conntrack' 'a1-$label.conntrack-all' 'absent grep -q UNREPLIED'; do
+for contract in 'conntrack_match "udp ' 'a1-$label.conntrack"' 'absent grep -q UNREPLIED'; do
   grep -qF "$contract" <<<"$udp_probe" || fail "UDP probe must check its conntrack before listener teardown: $contract"
 done
+# A /proc dump can omit a live entry: every reply-tuple check re-reads.
+sed -n '/^conntrack_match()/,/^}/p' "$guest" | grep -qF 'cat /proc/net/nf_conntrack' || fail 'conntrack_match must re-read /proc/net/nf_conntrack'
+grep -c 'conntrack_match .tcp ' "$guest" | grep -qx 2 || fail 'port-forward TCP tuples must use conntrack_match'
 for script in "$host" "$guest"; do
   grep -q "'IPv6 disabled'" "$script" || fail 'network matrix must include IPv6 disabled'
   grep -q "'policy rule precedence'" "$script" || fail 'network matrix must include policy rule precedence'
@@ -67,7 +70,7 @@ done
 grep -q 'check_ipv6_disabled' "$guest" || fail 'IPv6 disabled row must have a guest check'
 grep -q 'restore_ipv6' "$guest" || fail 'IPv6 sysctl and addresses must be restored even on failure'
 grep -q 'check_rule_precedence' "$guest" || fail 'policy precedence row must have a guest check'
-for contract in 'priority 105' 'priority 110' 'priority 2001' '0x3f00/0x3f00' 'PRIORITY=1000'; do
+for contract in 'priority 2001' '0x3f00/0x3f00' 'PRIORITY=1000'; do
   grep -qF "$contract" "$guest" || fail "policy precedence fixture missing: $contract"
 done
 # B5: declared but never run by this static harness.
@@ -171,7 +174,7 @@ cat() {
   printf 'ipv4 2 udp 17 59 src=198.20.22.2 dst=198.20.22.1 sport=43210 dport=8088 %ssrc=%s dst=198.20.22.2 sport=8088 dport=43210 mark=0\n' "$status" "$reply"
 }
 EOF
-printf '%s\n' "$snapshot_block" >>"$tmpdir/udp-check.sh"
+{ sed -n '/^conntrack_match()/,/^}/p' "$guest"; printf '%s\n' "$snapshot_block"; } >>"$tmpdir/udp-check.sh"
 for kind in transient missing unreplied wrong-reply; do
   echo 0 >"$tmpdir/udp/reads"
   if UDP_TEST_WORK="$tmpdir/udp" UDP_TEST_KIND="$kind" sh "$tmpdir/udp-check.sh" >"$tmpdir/udp-$kind.log" 2>&1; then
@@ -275,8 +278,8 @@ echo 'ok - smoke refuses an incomplete current-revision package pair (no VM)'
 
 # Router smoke must exercise the production core; Go is synthetic-node-only.
 if grep -q 'Installing Go Xray' "${ROUTER_DIR}/run-smoke.sh"; then fail 'smoke must not install Go as the router core'; fi
-grep -Fq 'xraywrt-core_0.27.1-r1_x86_64.apk' "${ROUTER_DIR}/run-smoke.sh" || fail 'smoke default must install the exact XrayWRT core VM artifact'
-echo 'ok - smoke defaults to XrayWRT core 0.27.1-r1 (no VM)'
+grep -Fq 'xraywrt-core_0.29.0-r2_x86_64.apk' "${ROUTER_DIR}/run-smoke.sh" || fail 'smoke default must install the exact XrayWRT core VM artifact'
+echo 'ok - smoke defaults to XrayWRT core 0.29.0-r2 (no VM)'
 
 # XRAY_TEST_CORE=installed keeps the guest's core.
 smoke_core="$(sed -n '/^if \[ "\${XRAY_TEST_CORE:-}" = installed \]; then$/,/^fi$/p' "${ROUTER_DIR}/run-smoke.sh")"
@@ -297,30 +300,30 @@ fi
 echo 'ok - smoke keeps the installed core with XRAY_TEST_CORE=installed (no VM)'
 
 # DNS cleanup removes the redirect before nft/routes: wait for the full degraded snapshot.
-smoke_watchdog="$(sed -n '/echo -n "\[smoke\] watchdog fail-open/,/echo -n "\[smoke\] crashed/{ /echo -n "\[smoke\] crashed/d; p; }' "${ROUTER_DIR}/run-smoke.sh")"
+smoke_watchdog="$(sed -n '/echo -n "\[smoke\] watchdog fail-closed/,/echo -n "\[smoke\] crashed/{ /echo -n "\[smoke\] crashed/d; p; }' "${ROUTER_DIR}/run-smoke.sh")"
 [ -n "$smoke_watchdog" ] || fail 'smoke watchdog block missing'
 echo 0 >"$tmpdir/watchdog-reads"
 SMOKE_WATCHDOG_READS="$tmpdir/watchdog-reads" bash -eu -c '
   VM() {
     case "$*" in
-      *"ls /tmp/dnsmasq"*) return 1 ;;
-      *"jq -e"*)
+      *"ls /tmp/dnsmasq"*) return 0 ;;
+      *"cat /var/run/xraywrt/xray.pid"*)
         count=$(cat "$SMOKE_WATCHDOG_READS"); count=$((count + 1))
         echo "$count" >"$SMOKE_WATCHDOG_READS"
-        [ "$count" -ge 2 ]; return $? ;;
-      *"cat /var/run/xraywrt/xray.pid"*) echo 42 ;;
+        if [ "$count" -ge 3 ]; then echo 43; else echo 42; fi ;;
     esac
     return 0
   }
   sleep() { :; }
+  deploy_config() { :; }
   wait_ready() { :; }
   fail() { echo "FAILED: $*"; exit 10; }
   '"$smoke_watchdog" >"$tmpdir/watchdog.log" 2>&1 || {
     cat "$tmpdir/watchdog.log" >&2
-    fail 'smoke must retry until policy cleanup reaches the full degraded snapshot'
+    fail 'smoke must retry until a replacement core starts'
   }
-[ "$(cat "$tmpdir/watchdog-reads")" -ge 2 ] || fail 'smoke must observe completed policy cleanup'
-echo 'ok - smoke waits for degraded state and policy cleanup after DNS redirect removal (no VM)'
+[ "$(cat "$tmpdir/watchdog-reads")" -ge 2 ] || fail 'smoke must observe restart'
+echo 'ok - smoke waits for restart with policy retained (no VM)'
 
 # Boots a QEMU OpenWrt VM via Docker; keep it out of the default unit suite.
 if [ "${XRAYWRT_ROUTER_TESTS:-0}" != "1" ]; then

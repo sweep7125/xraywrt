@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.1
+
+- Upgrade from 0.1.10 with the install command: it installs the new app first, then the new app installs XrayWRT core 0.29.0 or newer, which is required. Home warns about older core packages without stopping the service.
+- In Fake-IP mode (formerly direct-first) the configuration itself must contain FakeDNS and a regular DNS server: XrayWRT no longer adds FakeDNS. Without them the service does not start, and the installer says so.
+- Keep the provider’s Xray configuration largely unchanged. Add a dedicated direct outbound only for DNS bootstrap.
+- Follow the provider’s DNS configuration. Remove the DNS forwarding and HTTPS/SVCB options.
+- Support both IPv4 and IPv6 in FakeDNS. Reserve socket mark `0x10000000` for Xray traffic.
+- Keep DNS going through Xray during service restarts.
+- The installer takes the app version and packages from the signed update manifest, like the updater, instead of the unsigned `SHA256SUMS`.
+- Try upcoming versions on the beta update channel: install with the `beta` branch's installer and `XRAYWRT_CHANNEL=beta`; once the version is released as stable, return with `XRAYWRT_CHANNEL=stable` (see README).
+- Install app and core updates together on the Updates page. XrayWRT verifies the signed update manifest and checks package hashes. A manually installed core binary is no longer supported; install the core package.
+- Choose how often the app and core update on the Updates page: Never (default), Daily, Every 3 days or Weekly. Installs happen in the 04:00 hour (router time), or in any hour once twice the interval has passed, so a router that is off at night still updates; a nightly check still reports available updates on Home. Only you choose this schedule: the provider key `xraywrt.package_auto_update` is ignored. Providers can set `xraywrt.update_mirrors`.
+- Updates use the newest signed manifest from all sources, repair a missing core in any hour, and still update the app when no core is published for the router. A manual update retries a version that failed an automatic install, and a manual update or a replacement of a revoked version proceeds without a rollback copy when that copy cannot be downloaded.
+- Show the subscription, URL lists and rule database schedules on the Updates page, each with an update button. Each follows the subscription by default and can be turned off; URL lists and rule databases can also run Daily, Every 3 days or Weekly.
+- Let providers lock settings with `xraywrt.locked`. Locked settings are hidden in LuCI (a locked rule list stays visible but accepts only direct rules), and your own overrides of them are ignored while that subscription is active.
+- Accept gzip-compressed subscriptions and save the new URL after a permanent redirect (301 or 308).
+- Deleting the last subscription removes its configuration and resets its settings: the router gets the default configuration of a fresh install, which sends all traffic direct.
+- Let providers hide the Xray configuration in LuCI.
+- Simplify server selection on Home and make automatic selection clearer.
+- Add the provider standard: tags `xwrt-direct`, `xwrt-dns-to-direct` and `xwrt-dns-to-proxy` name the direct exit, local DNS and DNS through the proxy. Without them, an outbound tagged `direct` of any protocol is the direct exit, else the first tagged `freedom` that does not block everything; DNS servers are recognized by the provider routing rule for their tag. Sites from Sites and IP addresses use copies of the provider's DNS servers, in Core too: local DNS for `direct`, FakeDNS and DNS through the proxy for server and balancer tags.
+- Rename Lists to Rules and add device pickers. A site or address without a target now means `core`.
+- Block QUIC for VPN traffic by default. In direct-first mode, IPv6 blocking defaults on and Discord calls via VPN default off. Reapply saved Off choices for QUIC and IPv6 after upgrading.
+- Keep traffic blocked while Xray has crashed, hangs or fails to restart instead of sending it direct. XrayWRT keeps restarting Xray; press Stop for direct access. Router downloads (updates, subscription, lists, rule databases) go through Xray first and retry once directly after a network error. After boot, or a Start following Stop, traffic stays direct until the configuration can be built; once it is built, traffic stays blocked even if Xray never becomes ready.
+- Remove the public IP check from Home and the command line.
+- Load LuCI pages faster, especially for large subscriptions.
+- Download subscriptions and URL lists only over `https://` and send the device headers on every subscription request. A saved `http://` link keeps working until its next update, which fails.
+- Refuse a subscription response without servers (only stub addresses such as `0.0.0.0` or `127.0.0.1`) and keep the current configuration. The error shows the provider's profile names, or says that the device limit is reached or the device ID was not accepted.
+- Home and the Help report show why the last scheduled subscription update failed, until an update succeeds.
+- Subscription requests name the core version in the User-Agent: `xraywrt/<app> core/<core>`.
+- A provider can set `xraywrt.min-version`; Home says when the installed XrayWRT is older.
+- Home shows when the subscription traffic resets, if the provider sends the date.
+- Xray updates rule databases on the `geodata.cron` schedule in router time, not UTC. Xray log times and the time in routing scripts are in router time too.
+
 ## 0.1.10
 
 - Resolve additional DNS record types through the core's configured DNS. Forwarding and HTTPS/SVCB responses are enabled by default. Upgrades preserve a saved Off value. Provider DNS preferences and FakeDNS protections still apply.
@@ -19,7 +52,7 @@
 - Move the Xray management API to a private Unix socket. For manual upgrades, install XrayWRT core 0.26.5-r2 or newer before updating the app. The installer checks managed core compatibility.
 - Restore LuCI controls after lost job polling, simplify configuration views, and reduce the data loaded by Advanced and Help.
 - Preserve cached lists and scheduled retries when URL discovery fails. Reuse inputs during configuration and firewall reloads.
-- Harden watchdog recovery, subscription staging, and rollback. Document the NetBird routing caveat.
+- Harden watchdog recovery, subscription staging, and rollback.
 
 ## 0.1.6
 

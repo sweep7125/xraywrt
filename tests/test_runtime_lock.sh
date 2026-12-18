@@ -34,8 +34,7 @@ killed_holder)
   exec sleep 300
  ' ash "$tmpdir/ready" &
  LOCK_HOLDER_PID=$!
- for i in {1..100}; do [ ! -f "$tmpdir/ready" ] || break; sleep 0.02; done
- assert_true "runtime holder ready" test -f "$tmpdir/ready"
+ assert_true "runtime holder ready" wait_until 100 test -f "$tmpdir/ready"
  if busybox flock -n "$RUNTIME_LOCK_FILE" true; then fail "runtime holder must own a kernel flock"; fi
  kill -9 "$LOCK_HOLDER_PID"
  wait "$LOCK_HOLDER_PID" 2>/dev/null || true

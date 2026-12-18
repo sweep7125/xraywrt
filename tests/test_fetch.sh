@@ -20,7 +20,7 @@ mkdir -p "$PKG_STATE_DIR"
 subscription_set_fixture() {
  fake_uci_reset
  set_active_subscription https://same.example/sub
- fake_uci_set xraywrt.settings.subscription_auto_update 1
+ fake_uci_set xraywrt.settings.subscription_interval provider
  : >"$tmpdir/set.calls"
  uci() {
   case " $* " in *' commit '*) echo commit >>"$tmpdir/set.calls" ;; *' set '*) echo set >>"$tmpdir/set.calls" ;; esac
@@ -53,54 +53,113 @@ pass 'changed flag commits once'
 # curl stub: logs args, writes $CURL_BODY to -o and $CURL_HEADERS to -D.
 cat >"$tmpdir/bin/curl" <<'C'
 #!/usr/bin/env bash
+if [ "$1" = -V ]; then
+	printf 'curl 8.0.0\nFeatures: %s\n' "${CURL_FEATURES:-}"
+	exit 0
+fi
 printf '%s\n' "$*" >>"$CURL_LOG"
-out="" hdr=""
+out="" hdr="" connect="${CURL_CONNECT:-}" code="${CURL_EXIT:-0}"
 while [ $# -gt 0 ]; do
 	case "$1" in
+	--suppress-connect-headers) connect="" ;;
+	--local-port) code="${CURL_DIRECT_EXIT:-0}" ;;
 	-o) out="$2"; shift ;;
 	-D) hdr="$2"; shift ;;
 	esac
 	shift
 done
-printf '%b' "${CURL_HEADERS:-HTTP/1.1 200 OK\r\n}" >"$hdr"
+printf '%b' "$connect" "${CURL_HEADERS:-HTTP/1.1 200 OK\r\n}" >"$hdr"
 printf '%s' "${CURL_BODY:-}" >"$out"
 printf '%s' "${CURL_STDERR:-}" >&2
-exit "${CURL_EXIT:-0}"
+exit "$code"
 C
 chmod +x "$tmpdir/bin/curl"
 export CURL_LOG="$tmpdir/curl.log"
+service_ready() { true; }
+# No nft table: no direct fallback unless a test says otherwise.
+nft_active() { false; }
 mkdir -p "$PKG_PERSIST_DIR"
 echo 0123456789abcdef >"$PKG_PERSIST_DIR/hwid"
 
 : >"$CURL_LOG"
-CURL_BODY=data http_fetch http://example.com/s "$tmpdir/o" 100 10 1 || fail "http fetch"
-assert_file_not_contains "$CURL_LOG" "x-hwid" "no device headers over http"
-pass "no hwid on http"
+CURL_BODY=data http_fetch http://example.com/s "$tmpdir/o" 100 10 1 && fail "http fetch refused"
+assert_eq invalid_url "$FETCH_ERROR" "plain http is an invalid link"
+assert_eq '' "$(cat "$CURL_LOG")" "no request over plain http"
+pass "downloads only over https"
 
 : >"$CURL_LOG"
 CURL_BODY=data http_fetch https://example.com/s "$tmpdir/o" 100 10 1 || fail "https fetch"
 assert_file_contains "$CURL_LOG" "x-hwid: 0123456789abcdef" "stored hwid sent over https"
-assert_file_contains "$CURL_LOG" "--proto-redir =https" "redirects limited to https"
+assert_file_contains "$CURL_LOG" "--proto =https --proto-redir =https" "requests and redirects limited to https"
 assert_file_contains "$CURL_LOG" "--max-filesize 100" "size limit passed to curl"
 assert_file_contains "$CURL_LOG" "Accept: application/json" "subscription asks for Xray JSON"
 pass "hwid on https"
 
-# Geodata files (up to 64 MB) get a stall limit and a total limit of 30 minutes with no curl retry (the caller tries every route); core packages have no total limit.
+# Remnawave accepts an x-hwid of 10..64 characters from [a-zA-Z0-9=-].
+(
+ PKG_PERSIST_DIR="$tmpdir/hwid-new"
+ mkdir -p "$PKG_PERSIST_DIR"
+ hwid="$(device_hwid)"
+ [[ "$hwid" =~ ^[a-zA-Z0-9=-]{10,64}$ ]] || fail "generated hwid fits the panel format: $hwid"
+ printf '%064d\n' 0 >"$PKG_PERSIST_DIR/hwid"
+ [[ "$(device_hwid)" =~ ^[a-zA-Z0-9=-]{10,64}$ ]] || fail 'stored 64-digit hwid fits the panel format'
+)
+pass 'hwid fits the panel format'
+
+# User-Agent: the app version, then the installed core package version when known.
+(
+ PKG_VERSION=0.2.1
+ : >"$CURL_LOG"
+ pkg_version() { [ "$1" = xraywrt-core ] && echo 0.29.0-r2; }
+ CURL_BODY=data http_fetch https://example.com/s "$tmpdir/o" 100 10 1 || fail 'fetch with core'
+ assert_file_contains "$CURL_LOG" '-A xraywrt/0.2.1 core/0.29.0-r2 ' 'core version in the User-Agent'
+ : >"$CURL_LOG"
+ pkg_version() { :; }
+ CURL_BODY=data http_fetch https://example.com/s "$tmpdir/o" 100 10 1 || fail 'fetch without core'
+ assert_file_contains "$CURL_LOG" '-A xraywrt/0.2.1 --' 'no core: the short User-Agent'
+)
+pass 'User-Agent names the core version'
+
+(
+ SUBSCRIPTION_URL=https://example.com/s
+ CURL_CONNECT='HTTP/1.1 200 OK\r\n\r\n' CURL_HEADERS='HTTP/2 103\r\n\r\nHTTP/2 301\r\nLocation: /new\r\n\r\nHTTP/2 200\r\n' \
+  http_fetch "$SUBSCRIPTION_URL" "$tmpdir/o" 100 10 1 "$tmpdir/headers"
+ assert_eq https://example.com/new "$(subscription_redirect_url "$FETCH_HDR" '')" 'CONNECT and informational responses precede permanent redirect'
+)
+
+# gzip: --compressed only when curl reports libz (else curl itself exits 4).
+: >"$CURL_LOG"
+FETCH_CURL_ENCODING='' CURL_FEATURES='HTTPS-proxy IPv6 libz threadsafe' CURL_BODY=data http_fetch https://example.com/s "$tmpdir/o" 100 10 0 || fail 'fetch with libz'
+assert_file_contains "$CURL_LOG" '--compressed' 'compressed responses accepted with libz'
+: >"$CURL_LOG"
+FETCH_CURL_ENCODING='' CURL_FEATURES='IPv6 SSL' CURL_BODY=data http_fetch https://example.com/s "$tmpdir/o" 100 10 0 || fail 'fetch without libz'
+assert_file_not_contains "$CURL_LOG" '--compressed' 'no --compressed without libz'
+# curl's own --max-filesize misses a gzip bomb; the decoded file is capped by ulimit -f.
+FETCH_CURL_ENCODING='' CURL_FEATURES='libz' CURL_BODY="$(head -c 20000 /dev/zero | tr '\0' a)" http_fetch https://example.com/s "$tmpdir/o" 100 10 0 && fail 'decoded size over the limit'
+assert_eq too_large "$FETCH_ERROR" 'oversized decoded body'
+assert_false 'oversized body removed' test -e "$tmpdir/o"
+# A write error with a small file is not a size problem.
+FETCH_CURL_ENCODING='' CURL_FEATURES='libz' CURL_EXIT=23 CURL_BODY=data http_fetch https://example.com/s "$tmpdir/o" 100 10 0 && fail 'write error must fail'
+assert_eq network "$FETCH_ERROR" 'write error is not too_large'
+FETCH_CURL_ENCODING=''
+pass 'gzip is requested only when curl supports it'
+
+# Geodata files (up to 64 MB) get a stall limit and a total limit of 30 minutes with no curl retry (the caller tries every route); core packages get the same total limit per attempt.
 : >"$CURL_LOG"
 CURL_BODY=data http_fetch https://example.com/g.dat "$tmpdir/o" 100 geodata 0 || fail "geodata fetch"
 assert_file_contains "$CURL_LOG" '--speed-limit 2048 --speed-time 60 --max-time 1800' 'geodata fetch is bounded in total time'
 : >"$CURL_LOG"
 CURL_BODY=data http_fetch https://example.com/c.apk "$tmpdir/o" 100 core 0 || fail "core fetch"
-assert_file_not_contains "$CURL_LOG" '--max-time' 'core package fetch keeps no total limit'
-pass 'geodata fetch has a total time limit'
+assert_file_contains "$CURL_LOG" '--retry 2 --max-time 1800' 'core package fetch is bounded in total time'
+pass 'geodata and core fetches have a total time limit'
 
-# Device identity is opt-in even over HTTPS.
+# Device identity is opt-in.
 : >"$CURL_LOG"
 CURL_BODY=data http_fetch https://example.com/s "$tmpdir/o" 100 10 0 || fail "https without device headers"
 assert_file_not_contains "$CURL_LOG" "x-hwid" "no device headers when disabled"
 assert_file_not_contains "$CURL_LOG" "Accept:" "Accept header only for subscriptions"
 assert_eq 1 "$(wc -l <"$CURL_LOG" | tr -d ' ')" "one curl per fetch"
-pass 'device headers https only'
+pass 'device headers opt-in'
 
 # Omitted headers are owned by http_fetch on both success and failure.
 for curl_exit in 0 7 22 63; do
@@ -141,6 +200,73 @@ if CURL_STDERR='curl: private diagnostic' CURL_EXIT=7 http_fetch https://example
 assert_eq '' "$(cat "$tmpdir/curl.err")" 'curl stderr suppressed'
 pass "fetch errors"
 
+# A network failure through the core (down or a broken route) gets one direct
+# retry, resolved against the WAN DNS and sent from the bypass source ports.
+(
+ load_modules dns.sh
+ DNS_AUTO_RESOLVFILE="$tmpdir/resolv.auto"
+ printf 'nameserver 192.0.2.53\nnameserver 127.0.0.1\n' >"$DNS_AUTO_RESOLVFILE"
+ nslookup() {
+  echo "nslookup $*" >>"$tmpdir/nslookup.log"
+  printf 'Server:\t\t192.0.2.53\nAddress:\t192.0.2.53:53\n\nName:\t%s\nAddress: 2001:db8::7\n\nName:\t%s\nAddress: 203.0.113.7\n' "$1" "$1"
+ }
+ log() { echo "$*" >>"$tmpdir/fetch.log"; }
+ : >"$tmpdir/fetch.log"
+
+ # Stopped by the user or never started: nothing intercepts, a retry cannot help.
+ nft_active() { false; }
+ : >"$CURL_LOG"
+ CURL_EXIT=7 http_fetch https://example.com/s "$tmpdir/o" 100 10 0 && fail 'no interception: network failure stays'
+ assert_eq 1 "$(wc -l <"$CURL_LOG" | tr -d ' ')" 'no fallback without the nft table'
+
+ nft_active() { true; }
+ : >"$CURL_LOG"
+ : >"$tmpdir/nslookup.log"
+ # The core's own rules may break a host even while the core is ready.
+ CURL_EXIT=7 CURL_BODY=data http_fetch https://example.com:8443/s "$tmpdir/o" 100 10 0 || fail 'direct fallback succeeds while the core is ready'
+ assert_eq 2 "$(wc -l <"$CURL_LOG" | tr -d ' ')" 'one direct retry'
+ assert_false 'first attempt unchanged' grep -q -- '--local-port\|--resolve' <(head -n 1 "$CURL_LOG")
+ assert_eq "--local-port $ROUTER_DIRECT_PORTS --resolve example.com:8443:203.0.113.7" \
+  "$(tail -n 1 "$CURL_LOG" | grep -o -- '--local-port [^ ]* --resolve [^ ]*')" 'retry pinned to the WAN answer and bypass ports'
+ assert_eq 'nslookup example.com 192.0.2.53' "$(cat "$tmpdir/nslookup.log")" 'resolved against WAN DNS only'
+ assert_eq 1 "$(grep -c 'retrying directly' "$tmpdir/fetch.log")" 'fallback logged once'
+ assert_eq '' "$FETCH_ERROR" 'fallback success clears the error'
+
+ nslookup() { printf 'Name:\t%s\nAddress: 2001:db8::7\n' "$1"; }
+ : >"$CURL_LOG"
+ CURL_EXIT=7 CURL_BODY=data http_fetch https://example.com/s "$tmpdir/o" 100 10 0 || fail 'IPv6-only fallback'
+ assert_file_contains "$CURL_LOG" '--resolve example.com:443:[2001:db8::7]' 'IPv6 answer bracketed, default port'
+
+ # curl exit 1: a redirect to http (--proto-redir) is not a network failure, no retry.
+ : >"$CURL_LOG"
+ CURL_EXIT=1 http_fetch https://example.com/s "$tmpdir/o" 100 10 0 && fail 'redirect to http fails'
+ assert_eq invalid_url "$FETCH_ERROR" 'redirect to http is an invalid link'
+ assert_eq 1 "$(wc -l <"$CURL_LOG" | tr -d ' ')" 'no direct retry after a redirect to http'
+
+ : >"$CURL_LOG"
+ CURL_EXIT=7 CURL_DIRECT_EXIT=7 http_fetch https://example.com/s "$tmpdir/o" 100 10 0 && fail 'failed fallback fails'
+ assert_eq network "$FETCH_ERROR" 'failed fallback is a network error'
+ assert_false 'failed fallback leaves no output' test -e "$tmpdir/o"
+
+ : >"$CURL_LOG"
+ CURL_EXIT=7 CURL_BODY=data http_fetch https://203.0.113.9/s "$tmpdir/o" 100 10 0 || fail 'literal address fallback'
+ assert_file_contains "$CURL_LOG" "--local-port $ROUTER_DIRECT_PORTS" 'literal address still uses the bypass ports'
+ assert_file_not_contains "$CURL_LOG" '--resolve' 'literal address needs no resolve'
+
+ : >"$CURL_LOG"
+ CURL_EXIT=22 CURL_HEADERS='HTTP/1.1 404 Not Found\r\n' http_fetch https://example.com/s "$tmpdir/o" 100 10 0 && fail '404 fails'
+ assert_eq 1 "$(wc -l <"$CURL_LOG" | tr -d ' ')" 'HTTP errors are not retried directly'
+ : >"$CURL_LOG"
+ CURL_EXIT=63 http_fetch https://example.com/s "$tmpdir/o" 100 10 0 && fail 'too large fails'
+ assert_eq 1 "$(wc -l <"$CURL_LOG" | tr -d ' ')" 'too large is not retried directly'
+
+ : >"$DNS_AUTO_RESOLVFILE"
+ : >"$CURL_LOG"
+ CURL_EXIT=7 http_fetch https://example.com/s "$tmpdir/o" 100 10 0 && fail 'no WAN DNS'
+ assert_eq 1 "$(wc -l <"$CURL_LOG" | tr -d ' ')" 'no fallback without WAN DNS'
+)
+pass 'direct fallback after a network failure through the core'
+
 assert_eq "Личная 🚀" "$(subscription_decode_metadata_value 'base64:0JvQuNGH0L3QsNGPIPCfmoA=')" "UTF-8 decoded"
 assert_eq "abc" "$(subscription_decode_metadata_value 'base64:YWJj')" "unpadded quartet"
 assert_eq "plain text" "$(subscription_decode_metadata_value 'plain text')" "plain text kept"
@@ -176,32 +302,32 @@ ln -sf "$(command -v busybox)" "$tmpdir/bb/awk"
 
 fixture_header_test \
 	'HTTP/1.1 302 Found\r\nLocation: /next\r\nProfile-Title: Old Title\r\nsubscription-userinfo: upload=999\r\n\r\nHTTP/1.1 200 OK\r\nProfile-Title: New Title\r\nsubscription-userinfo: upload=100; download=200\r\n' \
-	'{"profile_title":"New Title","announce":"","support_url":"","web_page_url":"","header_interval":null,"upload":100,"download":200,"total":null,"expire":null}' \
+	'{"profile_title":"New Title","announce":"","support_url":"","web_page_url":"","header_interval":null,"upload":100,"download":200,"total":null,"expire":null,"refill_date":null}' \
 	"E7 fixture: redirect chain (two header blocks)"
 
 fixture_header_test \
-	'HTTP/1.1 200 OK\r\nprofile-title: CRLF Title\r\nsupport-url: https://help.example\r\nprofile-web-page-url: https://web.example\r\nprofile-update-interval: 24\r\nsubscription-userinfo: upload=10; download=20; total=30; expire=40\r\n' \
-	'{"profile_title":"CRLF Title","announce":"","support_url":"https://help.example","web_page_url":"https://web.example","header_interval":24,"upload":10,"download":20,"total":30,"expire":40}' \
+	'HTTP/1.1 200 OK\r\nprofile-title: CRLF Title\r\nsupport-url: https://help.example\r\nprofile-web-page-url: https://web.example\r\nprofile-update-interval: 24\r\nsubscription-userinfo: upload=10; download=20; total=30; expire=40\r\nsubscription-refill-date: 1800000000\r\n' \
+	'{"profile_title":"CRLF Title","announce":"","support_url":"https://help.example","web_page_url":"https://web.example","header_interval":24,"upload":10,"download":20,"total":30,"expire":40,"refill_date":1800000000}' \
 	"E7 fixture: CRLF"
 
 fixture_header_test \
 	'HTTP/1.1 200 OK\r\nProfile-Title: base64:0JvQuNGH0L3QsNGPIPCfmoA=\r\nannounce: base64:SGVsbG8gV29ybGQ=\r\n' \
-	'{"profile_title":"Личная 🚀","announce":"Hello World","support_url":"","web_page_url":"","header_interval":null,"upload":null,"download":null,"total":null,"expire":null}' \
+	'{"profile_title":"Личная 🚀","announce":"Hello World","support_url":"","web_page_url":"","header_interval":null,"upload":null,"download":null,"total":null,"expire":null,"refill_date":null}' \
 	"E7 fixture: base64 title and announce"
 
 fixture_header_test \
 	'HTTP/1.1 200 OK\r\nProfile-Title: \r\nprofile-update-interval: \r\nsubscription-userinfo: upload=; download=; total=; expire=\r\n' \
-	'{"profile_title":"","announce":"","support_url":"","web_page_url":"","header_interval":null,"upload":null,"download":null,"total":null,"expire":null}' \
+	'{"profile_title":"","announce":"","support_url":"","web_page_url":"","header_interval":null,"upload":null,"download":null,"total":null,"expire":null,"refill_date":null}' \
 	"E7 fixture: empty fields"
 
 fixture_header_test \
 	'HTTP/1.1 200 OK\r\nProfile-Title: Just Title\r\n' \
-	'{"profile_title":"Just Title","announce":"","support_url":"","web_page_url":"","header_interval":null,"upload":null,"download":null,"total":null,"expire":null}' \
+	'{"profile_title":"Just Title","announce":"","support_url":"","web_page_url":"","header_interval":null,"upload":null,"download":null,"total":null,"expire":null,"refill_date":null}' \
 	"E7 fixture: missing userinfo"
 
 fixture_header_test \
-	'HTTP/1.1 200 OK\r\nsubscription-userinfo:   expire=99999 ;  total=50000 ;  download=3000 ; upload=1000  \r\n' \
-	'{"profile_title":"","announce":"","support_url":"","web_page_url":"","header_interval":null,"upload":1000,"download":3000,"total":50000,"expire":99999}' \
+	'HTTP/1.1 200 OK\r\nsubscription-userinfo:   expire=99999 ;  total=50000 ;  download=3000 ; upload=1000  \r\nsubscription-refill-date: -5\r\n' \
+	'{"profile_title":"","announce":"","support_url":"","web_page_url":"","header_interval":null,"upload":1000,"download":3000,"total":50000,"expire":99999,"refill_date":null}' \
 	"E7 fixture: userinfo with spaces and odd order"
 
 # E7: one awk pass in subscription.sh, no fetch_header
@@ -211,112 +337,20 @@ pass "frozen subscription header fixtures and one awk pass"
 
 printf '%s\n' "$meta" >"$SUBSCRIPTION_META_FILE"
 assert_eq 12 "$(settings_subscription_interval)" "auto interval from provider header"
-fake_uci_set xraywrt.settings.subscription_auto_update 0
+fake_uci_set xraywrt.settings.subscription_interval never
 assert_eq 0 "$(settings_subscription_interval)" "explicit 0 disables"
 pass "auto interval"
 
 # E: concurrent downloads use their own temp files.
 grep -q 'fetch.headers.\$\$' "$XRAYWRT_LIB_DIR/fetch.sh" || fail "header dump must be per process"
-grep -q 'subscription.\$\$.json' "$XRAYWRT_LIB_DIR/subscription.sh" || fail "subscription candidate must be per process"
 pass "per-process temp files"
 
-# Subscription download bypasses Xray only while it runs.
 load_modules lists.sh nft.sh route.sh
-nft_log="$tmpdir/nft.log"
-: >"$nft_log"
-nft() { echo "nft $*" >>"$nft_log"; }
-nft_active() { true; }
-nslookup() { printf 'Server:\t\t127.0.0.1\nAddress:\t127.0.0.1:53\n\nName:\tsub.example.com\nAddress: 203.0.113.7\n\nName:\tsub.example.com\nAddress: 2001:db8::7\n'; }
+set_active_subscription https://sub.example.com/s
 with_lock() { "$@"; }
-config_install() { echo "fetch-order" >>"$nft_log"; echo '{"action":"saved"}'; }
+config_install() { echo '{"action":"saved"}'; }
 cron_update() { :; }
 lists_urls() { :; }
-http_fetch() { echo "download" >>"$nft_log"; mkdir -p "$(dirname "$2")"; cp "$ROOT_DIR/tests/fixtures/xray/src/single.json" "$2"; }
-settings_load() { SUBSCRIPTION_URL=https://sub.example.com/s; BYPASS_SUBSCRIPTION_DNS=1; }
-subscription_update >/dev/null
-assert_eq "nft add element inet xraywrt bypass_dst { 203.0.113.7 timeout 2m }
-nft add element inet xraywrt bypass_dst6 { 2001:db8::7 timeout 2m }
-download
-nft delete element inet xraywrt bypass_dst { 203.0.113.7 }
-nft delete element inet xraywrt bypass_dst6 { 2001:db8::7 }
-fetch-order" "$(cat "$nft_log")" "bypass added before download and removed right after"
-: >"$nft_log"
-settings_load() { SUBSCRIPTION_URL=https://sub.example.com/s; BYPASS_SUBSCRIPTION_DNS=0; }
-subscription_update >/dev/null
-assert_eq $'download\nfetch-order' "$(cat "$nft_log")" "no bypass when the toggle is off"
-pass "temporary subscription bypass"
-
-(
- settings_load() { SUBSCRIPTION_URL=https://sub.example.com/s; BYPASS_SUBSCRIPTION_DNS=1; }
- nslookup() { printf 'Name: sub.example.com\nAddress: 198.18.0.5\n'; }
- : >"$nft_log"
- subscription_update >/dev/null
- assert_file_not_contains "$nft_log" 'bypass_dst' 'fake-IP must never enter the temporary bypass'
- assert_eq '' "$(subscription_host_addresses 198.18.0.5)" 'literal fake-IP is filtered too'
- assert_eq '' "$(subscription_host_addresses 198.19.0.5)" 'upper half of the /15 fake-IP pool filtered'
- assert_eq 198.20.0.5 "$(subscription_host_addresses 198.20.0.5)" 'address outside FAKEIP_RANGE retained'
-)
-pass 'subscription fake-IP answers excluded from bypass'
-
-(
- load_modules dns.sh
- settings_load() { SUBSCRIPTION_URL="$(active_subscription_url)"; BYPASS_SUBSCRIPTION_DNS=1; }
- settings_require() { :; }
- dns_confdirs() { echo "$tmpdir/dnsmasq"; }
- dns_restart_dnsmasq() { :; }
- DNS_AUTO_RESOLVFILE="$tmpdir/resolv.auto"
- printf 'nameserver 192.0.2.53\n' >"$DNS_AUTO_RESOLVFILE"
- set_active_subscription https://old.example/sub
- touch "$RUNNING_MARKER"
- for outcome in success download_failure empty install_failure; do
-  http_fetch() {
-   assert_file_contains "$tmpdir/dnsmasq/$DNS_CONF_NAME" 'server=/new.example/192.0.2.53' 'new host DNS bypass installed before fetch'
-   case "$outcome" in
-   download_failure) FETCH_ERROR=network; return 1 ;;
-   empty) : >"$2" ;;
-   *) echo '{"outbounds":[]}' >"$2" ;;
-   esac
-  }
-  config_install() { [ "$outcome" != install_failure ] || return 1; echo '{"action":"saved"}'; }
-  if [ "$outcome" = success ]; then
-   subscription_update https://new.example/sub >/dev/null
-   set_active_subscription https://old.example/sub
-  else
-   assert_false "$outcome fails" subscription_update https://new.example/sub >/dev/null 2>"$tmpdir/dns-failure.err"
-   assert_file_contains "$tmpdir/dnsmasq/$DNS_CONF_NAME" 'server=/old.example/192.0.2.53' 'failed replacement restores saved host DNS bypass'
-   assert_file_not_contains "$tmpdir/dnsmasq/$DNS_CONF_NAME" 'server=/new.example/' 'failed host DNS bypass removed'
-  fi
- done
- # Stop may finish while the fetch is in progress or before the lock is acquired.
- for stop_at in fetch lock; do
-  touch "$RUNNING_MARKER"
-  with_lock() {
-   if [ "$stop_at" = lock ]; then
-    rm -f "$RUNNING_MARKER"
-    dns_cleanup
-   fi
-   "$@"
-  }
-  http_fetch() {
-   if [ "$stop_at" = fetch ]; then
-    rm -f "$RUNNING_MARKER"
-    dns_cleanup
-   fi
-   if [ -e "$tmpdir/dnsmasq/$DNS_CONF_NAME" ]; then
-    touch "$tmpdir/dns-rewritten"
-   fi
-   FETCH_ERROR=network
-   return 1
-  }
-  assert_false "failed fetch after stop at $stop_at" subscription_update https://new.example/sub >/dev/null 2>"$tmpdir/dns-stop.err"
-  assert_false 'stopped service has no DNS config before failed fetch returns' test -e "$tmpdir/dns-rewritten"
-  assert_false 'failed fetch must not recreate DNS config after stop' test -e "$tmpdir/dnsmasq/$DNS_CONF_NAME"
- done
- rm -f "$RUNNING_MARKER"
-)
-pass 'replacement host DNS prepared before fetch and restored only while running'
-
-
 # A broken metadata file must not break the subscription page.
 : >"$SUBSCRIPTION_META_FILE"
 subscription_json | jq -e '.url != null' >/dev/null || fail "empty metadata file must be ignored"
@@ -333,16 +367,16 @@ assert_eq Hello "$(subscription_decode_metadata_value Hello)" "plain metadata"
 set_active_subscription https://sub.example/x
 for auto in 1 0; do
  subscription_set https://sub.example/x "$auto"
- assert_eq "$auto" "$(uci_get subscription_auto_update)" "auto-update stored"
+ assert_eq "$([ "$auto" = 1 ] && echo provider || echo never)" "$(uci_get subscription_interval)" "auto-update stored"
 done
 assert_false "numeric interval rejected" subscription_set https://sub.example/x 5 2>"$tmpdir/set.err"
 assert_file_contains "$tmpdir/set.err" 'Auto-update must be 0 or 1' "auto-update validation message"
 pass "metadata limits and on/off setter"
 
 # A replacement URL is committed only after installation succeeds.
-settings_load() { SUBSCRIPTION_URL="$(active_subscription_url)"; BYPASS_SUBSCRIPTION_DNS=0; }
+settings_load() { SUBSCRIPTION_URL="$(active_subscription_url)"; }
 set_active_subscription https://old.example/sub
-http_fetch() { printf '%s\n' "$1" >"$tmpdir/request-url"; printf '{"outbounds":[]}\n' >"$2"; }
+http_fetch() { printf '%s\n' "$1" >"$tmpdir/request-url"; printf '{"outbounds":[{"protocol":"vless","settings":{"address":"vpn.example.net"}}]}\n' >"$2"; }
 config_install() { assert_eq https://old.example/sub "$(active_subscription_url)" 'old URL until install'; echo '{"action":"saved"}'; }
 subscription_update https://new.example/sub >/dev/null
 assert_eq https://new.example/sub "$(active_subscription_url)" 'successful URL saved'
@@ -357,6 +391,126 @@ assert_false 'invalid URL rejects' subscription_update javascript:evil >/dev/nul
 assert_eq https://new.example/sub "$(active_subscription_url)" 'invalid URL keeps old URL'
 pass 'replacement subscription URL transaction'
 
+# A response without a real server is the provider's refusal: nothing is installed
+# and the error carries the stub names (tests/fixtures/expired.* has the shape of a Remnawave answer).
+(
+ stubs() { # <remarks> <address>...: one profile per pair
+  jq -n --args '$ARGS.positional as $a | [range(0; $a | length; 2) | {remarks: $a[.], outbounds: [{protocol: "vless", settings: {vnext: [{address: $a[. + 1]}]}}, {protocol: "freedom"}]}]' "$@"
+ }
+ refuse() { # <body file> <headers> <expected error tail> <label>
+  cp "$1" "$tmpdir/refusal.body"
+  REFUSAL_HEADERS="$2"
+  : >"$tmpdir/refusal.install"
+  assert_false "$4 refused" subscription_update 2>"$tmpdir/refusal.err"
+  assert_eq "$3" "$(grep -o '\[E:.*' "$tmpdir/refusal.err")" "$4 reason"
+  assert_eq '' "$(cat "$tmpdir/refusal.install")" "$4 installs nothing"
+  assert_eq https://old.example/sub "$(active_subscription_url)" "$4 keeps the record"
+  assert_eq '{"profile_title":"old"}' "$(cat "$SUBSCRIPTION_META_FILE")" "$4 keeps the metadata"
+ }
+ http_fetch() { cp "$tmpdir/refusal.body" "$2"; FETCH_HDR="$6"; printf '%b' "$REFUSAL_HEADERS" >"$6"; }
+ config_install() { echo install >>"$tmpdir/refusal.install"; echo '{"action":"saved"}'; }
+ set_active_subscription https://old.example/sub
+ mkdir -p "${SUBSCRIPTION_META_FILE%/*}"
+ printf '{"profile_title":"old"}' >"$SUBSCRIPTION_META_FILE"
+ refuse "$ROOT_DIR/tests/fixtures/expired.body" "$(cat "$ROOT_DIR/tests/fixtures/expired.headers")" '[E:subscription_refused|⌛ Подписка истекла. Обратитесь в поддержку]' 'expired Remnawave user'
+ : >"$tmpdir/empty"
+ refuse "$tmpdir/empty" 'HTTP/2 200\r\n' '[E:subscription_empty]' 'empty body'
+ refuse "$tmpdir/empty" 'HTTP/2 200\r\nx-hwid-not-supported: true\r\nannounce: news\r\n' '[E:subscription_hwid]' 'unsupported device id'
+ refuse "$tmpdir/empty" 'HTTP/2 200\r\nX-Hwid-Max-Devices-Reached: true\r\n' '[E:subscription_device_limit]' 'device limit'
+ refuse "$tmpdir/empty" 'HTTP/2 200\r\nx-hwid-max-devices-reached: true\r\nannounce: base64:0JvQuNC80LjRgg==\r\n' '[E:subscription_refused|Лимит]' 'device limit with announce'
+ stubs 'Limit!' 0.0.0.0 'Лимит' '::' >"$tmpdir/stubs"
+ refuse "$tmpdir/stubs" 'HTTP/2 200\r\nx-hwid-max-devices-reached: true\r\nannounce: Лимит\r\n' '[E:subscription_refused|Limit! Лимит]' 'device limit stubs, announce not repeated'
+ stubs '' localhost >"$tmpdir/stubs"
+ refuse "$tmpdir/stubs" 'HTTP/2 200\r\nannounce: news\r\n' '[E:subscription_no_servers]' 'stub without remarks'
+ stubs 'a' 127.1.2.3 'b' '::1' >"$tmpdir/stubs"
+ refuse "$tmpdir/stubs" 'HTTP/2 200\r\n' '[E:subscription_refused|a. b]' 'loopback servers'
+ for address in 0.0.0.0 '::' '[::]' 0:0::0 127.0.0.1 '::1' ' [::1] ' '[ ::1 ]' '::ffff:127.0.0.1' '::ffff:0.0.0.0' localhost LOCALHOST. ''; do
+  stubs 'Stub' "$address" >"$tmpdir/stubs"
+  refuse "$tmpdir/stubs" 'HTTP/2 200\r\n' '[E:subscription_refused|Stub]' "stub address '$address'"
+ done
+
+ # One real address anywhere installs; announce alone is the panel's banner, not a refusal.
+ for address in vpn.example.net 198.51.100.1 2001:db8::1 '[2001:db8::1]' ' vpn.example.net ' vpn.example.net. VPN.Example.NET впн.пример.рф '::ffff:198.51.100.1'; do
+  stubs 'Stub' 0.0.0.0 'Real' "$address" >"$tmpdir/refusal.body"
+  REFUSAL_HEADERS='HTTP/2 200\r\nannounce: news\r\n'
+  : >"$tmpdir/refusal.install"
+  subscription_update >/dev/null || fail "server $address installs"
+  assert_eq install "$(cat "$tmpdir/refusal.install")" "server $address installs"
+ done
+ printf '{"outbounds":[{"protocol":"wireguard","settings":{"peers":[{"endpoint":"[2001:db8::2]:51820"}]}}]}' >"$tmpdir/refusal.body"
+ subscription_update >/dev/null || fail 'wireguard peer endpoint installs'
+ printf '{"outbounds":[{"protocol":"masque","settings":{"address":"masque.example.net","port":443}},{"protocol":"freedom"}]}' >"$tmpdir/refusal.body"
+ subscription_update >/dev/null || fail 'masque server installs'
+
+ # A first Add that is refused leaves no subscription behind.
+ fake_uci_reset
+ cp "$ROOT_DIR/tests/fixtures/expired.body" "$tmpdir/refusal.body"
+ : >"$tmpdir/refusal.install"
+ assert_false 'refused first add' subscription_add https://expired.example/sub 2>"$tmpdir/refusal.err"
+ assert_file_contains "$tmpdir/refusal.err" '[E:subscription_refused|⌛ Подписка истекла. Обратитесь в поддержку]' 'first add names the stubs'
+ assert_eq '' "$(subscription_ids)" 'refused first add saves no subscription'
+ assert_eq '' "$(cat "$tmpdir/refusal.install")" 'refused first add installs nothing'
+)
+pass 'a subscription without servers is refused'
+
+# The reason is untrusted: one line, no control characters, at most 4 parts and 450 bytes.
+(
+ long="a$(printf 'Ж%.0s' {1..300})"
+ jq -n '["a\u0000b\u0007\nc", "x|y]z", "a\u0000b\u0007\nc", "3", "4", "5"] | map({remarks: ., outbounds: [{protocol: "freedom"}]})' >"$tmpdir/remarks"
+ assert_eq '-a b c. x|y]z. 3. 4' "$(xraywrt-json refusal "$tmpdir/remarks")" 'remarks cleaned, deduplicated and capped at 4'
+ jq -n --arg long "$long" '[{remarks: $long, outbounds: []}]' >"$tmpdir/remarks"
+ reason="$(xraywrt-json refusal "$tmpdir/remarks")"
+ assert_eq 452 "$(printf '%s' "${reason#-}" | wc -c | tr -d ' ')" 'long remarks cut at a character boundary with an ellipsis'
+ printf '%s' "$reason" | iconv -f UTF-8 -t UTF-8 >/dev/null || fail 'cut reason is valid UTF-8'
+ assert_eq 'x / y / z [E:subscription_refused|x / y / z]' "$(err_code subscription_refused '%s' 'x | y ] z' 2>&1 | sed 's/^Error: //')" 'reason cannot break the error code'
+)
+pass 'refusal reason is bounded text'
+
+# A concurrent permanent move keeps the id but invalidates the download.
+(
+ http_fetch() {
+  set_active_subscription https://new.example/sub
+  printf '{"outbounds":[{"protocol":"vless","settings":{"address":"vpn.example.net"}}]}\n' >"$2"
+  FETCH_HDR="$6"
+  printf 'HTTP/2 301\r\nLocation: /stale\r\n\r\nHTTP/2 200\r\n' >"$6"
+ }
+ config_install() { touch "$tmpdir/stale-install"; echo '{"action":"saved"}'; }
+ for url in https://old.example/sub ''; do
+  set_active_subscription https://old.example/sub
+  assert_false 'same-id move rejects stale download' subscription_update "$url" 2>"$tmpdir/stale.err"
+  assert_file_contains "$tmpdir/stale.err" subscription_changed 'URL changed under the same id'
+  assert_false 'stale config never installed' test -e "$tmpdir/stale-install"
+  assert_eq https://new.example/sub "$(active_subscription_url)" 'concurrent move retained'
+ done
+)
+
+(
+ uci_set subscription_interval never
+ http_fetch() {
+  printf '{"outbounds":[{"protocol":"vless","settings":{"address":"vpn.example.net"}}]}\n' >"$2"
+  FETCH_HDR="$6"
+  printf 'HTTP/2 301\r\nLocation: https://new.example/sub\r\n\r\nHTTP/2 200\r\nprofile-update-interval: 12\r\n' >"$6"
+ }
+ config_install() { echo '{"action":"saved"}'; }
+ subscription_update https://old.example/sub >/dev/null
+ assert_eq 12 "$(jq .header_interval "$SUBSCRIPTION_META_FILE")" 'provider interval accepted'
+ assert_eq never "$(uci_get subscription_interval)" 'redirect back to saved URL preserves disabled auto-update'
+)
+
+# The active subscription can move to the requested link while Add downloads it.
+(
+ http_fetch() {
+  set_active_subscription "$1"
+  printf '{"outbounds":[{"protocol":"vless","settings":{"address":"vpn.example.net"}}]}\n' >"$2"
+  FETCH_HDR="$6"
+ }
+ xray_config_generate() { :; }
+ id="$(uci_get subscription)"
+ out="$(subscription_add https://claimed.example/sub)"
+ assert_eq "exists:$id" "$(jq -r '.action + ":" + .id' <<<"$out")" 'add returns concurrent owner'
+ assert_eq "$id" "$(subscription_ids)" 'no duplicate subscription created'
+)
+
 # Each subscription exit owns and removes its response headers.
 for outcome in download_failure empty install_failure success; do
  http_fetch() {
@@ -366,7 +520,7 @@ for outcome in download_failure empty install_failure success; do
   case "$outcome" in
   download_failure) FETCH_ERROR=network; return 1 ;;
   empty) : >"$2" ;;
-  install_failure | success) printf '{"outbounds":[]}\n' >"$2" ;;
+  install_failure | success) printf '{"outbounds":[{"protocol":"vless","settings":{"address":"vpn.example.net"}}]}\n' >"$2" ;;
   esac
  }
  config_install() { [ "$outcome" != install_failure ] || return 1; echo '{"action":"saved"}'; }
@@ -396,9 +550,13 @@ PKG_TMP_DIR="$root/tmp"
 PKG_STATE_DIR="$root/run"
 SUBSCRIPTION_META_FILE="$root/etc/subscription.json"
 RUNTIME_LOCK_FILE="$root/run/runtime.flock"
-settings_load() { SUBSCRIPTION_URL=https://same.example/sub; BYPASS_SUBSCRIPTION_DNS=0; }
-uci_get() { echo https://same.example/sub; }
-http_fetch() { printf '{"remarks":"%s","outbounds":[]}\n' "$identity" >"$2"; }
+settings_load() { SUBSCRIPTION_URL=https://same.example/sub; }
+uci_get() { echo s1; }
+subscription_option() { echo https://same.example/sub; }
+http_fetch() {
+ printf 'fetch %s\n' "${2##*/}" >>"$root/events"
+ printf '{"remarks":"%s","outbounds":[{"protocol":"vless","settings":{"address":"vpn.example.net"}}]}\n' "$identity" >"$2"
+}
 subscription_metadata_from_headers() { printf '{"profile_title":"%s"}\n' "$identity"; }
 config_install() {
  cp "$1" "$root/config.json"
@@ -420,6 +578,7 @@ SH
  job_pid=$!
  wait "$cli_pid" || fail 'CLI subscription update succeeds'
  wait "$job_pid" || fail 'job subscription update succeeds'
+ assert_eq 2 "$(grep -E '^fetch subscription\.[0-9]+\.json$' "$concurrent/events" | sort -u | wc -l | tr -d ' ')" 'concurrent downloads use distinct per-PID candidates'
  assert_eq 2 "$(grep -c 'depth=1 stage=subscription\.[0-9]*\.json$' "$concurrent/events" || true)" 'both metadata publications use per-PID staging under runtime lock'
  awk '
  /^install / { if (pending) exit 1; pending = $2; next }
@@ -435,12 +594,12 @@ pass 'concurrent CLI and job subscription publication serialized'
 # Never expose provider credentials while files are being filled or published.
 (
  umask 022
- settings_load() { SUBSCRIPTION_URL=https://same.example/sub; BYPASS_SUBSCRIPTION_DNS=0; }
+ settings_load() { SUBSCRIPTION_URL="$(active_subscription_url)"; }
  subscription_metadata_from_headers() { echo '{"profile_title":"private"}'; }
  http_fetch() {
   assert_eq 600 "$(stat -c %a "$2")" 'subscription candidate private before fetch'
   assert_eq 600 "$(stat -c %a "$6")" 'subscription headers private before fetch'
-  printf '{"outbounds":[]}\n' >"$2"
+  printf '{"outbounds":[{"protocol":"vless","settings":{"address":"vpn.example.net"}}]}\n' >"$2"
   FETCH_HDR="$6"
  }
  config_install() { assert_eq 600 "$(stat -c %a "$1")" 'downloaded subscription mode'; echo '{"action":"saved"}'; }
@@ -492,7 +651,7 @@ pass 'usage counters stay in tmpfs'
 
 # Failure creating the second staging file also cleans the first one.
 (
- settings_load() { SUBSCRIPTION_URL=https://same.example/sub; BYPASS_SUBSCRIPTION_DNS=0; }
+ settings_load() { SUBSCRIPTION_URL="$(active_subscription_url)"; }
  ln -s "$tmpdir/missing-parent/headers" "$PKG_TMP_DIR/subscription.$$.headers"
  http_fetch() { fail 'staging failure must not start a download'; }
  assert_false 'staging failure rejects update' subscription_update >/dev/null 2>"$tmpdir/staging.err"
@@ -500,20 +659,3 @@ pass 'usage counters stay in tmpfs'
  assert_false 'failed header staging path removed' test -L "$PKG_TMP_DIR/subscription.$$.headers"
 )
 pass 'subscription staging failure cleans partial files'
-
-# check-ip: the router's own address through the stubbed curl.
-(
- . "$XRAYWRT_LIB_DIR/fetch.sh"
-: >"$CURL_LOG"
-assert_eq '{"ip":"203.0.113.7","country":"NL"}' "$(CURL_BODY='{"ip":"203.0.113.7","country":"NL","city":"x"}' check_ip_json | jq -c .)" 'check-ip prints ip and country'
-assert_file_contains "$CURL_LOG" 'https://ipinfo.io/json' 'check-ip asks ipinfo.io'
-assert_file_contains "$CURL_LOG" '--max-time 10' 'check-ip has a 10 s limit'
-for bad in '{"ip":"203.0.113.7"}' 'not json' '{"ip":"<x>","country":"NL"}'; do
- out="$(CURL_BODY="$bad" check_ip_json 2>&1)" && fail "check-ip accepted: $bad"
- case "$out" in *'[E:check_ip]'*) ;; *) fail "check-ip code for $bad: $out" ;; esac
-done
-out="$(CURL_EXIT=7 check_ip_json 2>&1)" && fail 'check-ip accepted a network error'
-case "$out" in *'[E:check_ip]'*) ;; *) fail "check-ip network code: $out" ;; esac
-assert_eq '' "$(find "$PKG_TMP_DIR" -name 'check-ip.*')" 'check-ip leaves no temporary file'
-)
-pass 'check-ip'

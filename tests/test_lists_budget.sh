@@ -7,10 +7,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh xray-config.sh lists.sh
 setup_runtime_paths "$tmpdir"
-LIST_DIR="$tmpdir/lst"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src.txt"
-POLICY_CACHE_DIR="$tmpdir/cache"
+setup_list_paths "$tmpdir"
 lists_ensure_files
 mkdir -p "$POLICY_CACHE_DIR"
 awk 'BEGIN { for (i=0;i<131072;i++) print "9.9.9.9" }' >"$tmpdir/full"

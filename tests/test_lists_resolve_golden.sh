@@ -52,7 +52,7 @@ for dialect in gawk busybox; do
   # Restore the real source selector for provider/merge/own coverage.
   load_modules lists.sh
   RULES_FILE="$tmpdir/no-rules.txt"
-  POLICY_MODE=proxy-first
+  POLICY_MODE=core
   for PROFILE_FILE in "$ROOT_DIR"/tests/fixtures/generator/*.profile; do
    label="${PROFILE_FILE##*/}"
    for kind in dst direct; do compare_resolvers "$kind"; done

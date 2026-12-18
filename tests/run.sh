@@ -24,6 +24,13 @@ js_syntax_files=(
 	"$ROOT_DIR"/rootfs/www/luci-static/resources/xraywrt/*.js
 )
 
+# Run alone, after the parallel batch (TEST_JOBS > 1): timing assertions,
+# fixed ports 53 and 18947, and the shared /etc/init.d/cron stub.
+serial_tests=(
+	test_geodata_lock test_service_startup_race test_runtime_lock
+	test_rules_dns_order test_rules_ip_sniffing test_settings
+)
+
 check_js_syntax() {
 	node - "$@" <<'NODE'
 const fs = require('fs');
@@ -37,6 +44,55 @@ for (const file of process.argv.slice(2)) {
 	}
 }
 NODE
+}
+
+run_timed_test() {
+	local SECONDS=0 rc=0
+	bash "$1" || rc=$?
+	printf 'time %s %ss\n' "${1##*/}" "$SECONDS"
+	return "$rc"
+}
+
+# TEST_JOBS=N (N > 1) runs the shell tests N at a time, output grouped per file.
+run_shell_tests() {
+	local jobs="${TEST_JOBS:-1}" test_script name log_dir failed=0
+	local -a parallel=() serial=()
+
+	if [[ ! "$jobs" =~ ^[0-9]+$ ]] || ((jobs < 1)); then
+		printf 'TEST_JOBS must be a positive integer: %s\n' "$jobs" >&2
+		return 2
+	fi
+	if ((jobs == 1)); then
+		for test_script in "$ROOT_DIR"/tests/test_*.sh; do
+			run_timed_test "$test_script"
+		done
+		return
+	fi
+
+	for test_script in "$ROOT_DIR"/tests/test_*.sh; do
+		name="${test_script##*/}"
+		if [[ " ${serial_tests[*]/%/.sh} " == *" $name "* ]]; then
+			serial+=("$test_script")
+		else
+			parallel+=("$test_script")
+		fi
+	done
+	log_dir="$(mktemp -d)"
+	export TEST_LOG_DIR="$log_dir"
+	export -f run_timed_test
+	printf '%s\0' "${parallel[@]}" | xargs -0 -n1 -P "$jobs" bash -c \
+		'run_timed_test "$0" >"$TEST_LOG_DIR/${0##*/}.log" 2>&1 || : >"$TEST_LOG_DIR/${0##*/}.fail"'
+	for test_script in "${parallel[@]}"; do
+		name="${test_script##*/}"
+		printf '==> %s\n' "$name"
+		cat "$log_dir/$name.log"
+		[[ ! -e "$log_dir/$name.fail" ]] || { printf 'FAILED: %s\n' "$name"; failed=1; }
+	done
+	rm -rf "$log_dir"
+	((failed == 0)) || return 1
+	for test_script in "${serial[@]}"; do
+		run_timed_test "$test_script"
+	done
 }
 
 run_all_tests() {
@@ -73,9 +129,7 @@ run_all_tests() {
 	fi
 
 	printf '==> shell tests\n'
-	for test_script in "$ROOT_DIR"/tests/test_*.sh; do
-		bash "$test_script"
-	done
+	run_shell_tests
 
 	printf 'all tests passed\n'
 }

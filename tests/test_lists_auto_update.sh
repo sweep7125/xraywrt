@@ -7,13 +7,12 @@ trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh xray-config.sh lists.sh service.sh
 setup_runtime_paths "$tmpdir"
-LIST_DIR="$tmpdir/lst"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src.txt"
-POLICY_CACHE_DIR="$tmpdir/cache"
+setup_list_paths "$tmpdir"
 lists_ensure_files
 settings_load() { :; }
 subscription_due() { return 1; }
+# No core in the fixture: keep the hourly core repair out of the list ticks.
+package_update() { :; }
 LISTS_INTERVAL=1
 
 # Even the refresh stub must not run on a URL-free cron tick.
@@ -120,12 +119,12 @@ printf "1.1.1.1\n" >"$stale_guard2"
 (
  XRAY_CONFIG="$tmpdir/config-present"
  profile_ensure() { echo ensure >>"$tmpdir/ensure-calls"; }
- profile_get() { echo direct-first; }
+ profile_get() { echo fake-ip; }
  lists_source() { echo "$POLICY_MODE" >>"$tmpdir/modes"; }
  lists_rules_urls() { :; }
  lists_update_remote 0 >/dev/null
  assert_eq 1 "$(wc -l <"$tmpdir/ensure-calls" | tr -d ' ')" 'profile ensured once before URL snapshot'
- assert_eq 'direct-first' "$(sort -u "$tmpdir/modes")" 'URL sources use ensured profile mode'
+ assert_eq 'fake-ip' "$(sort -u "$tmpdir/modes")" 'URL sources use ensured profile mode'
 )
 pass 'profile is checked before URL discovery'
 printf "1.1.1.1\n" >"$stale_guard2"
@@ -136,29 +135,13 @@ printf "1.1.1.1\n" >"$stale_guard2"
 )
 pass 'rules read error preserves cache'
 
-# A failed discovery cannot justify deleting an existing hourly schedule.
 (
  settings_require() { :; }
- cron_sync() { printf '%s\n' "$2" >"$tmpdir/cron-enabled"; }
- SUBSCRIPTION_INTERVAL=0 SUBSCRIPTION_URL='' LISTS_INTERVAL=1 CRON_MINUTE=17
- printf 'existing\n' >"$tmpdir/cron-enabled"
- lists_urls() { printf '%s\n' 'https://partial.example/list'; return 1; }
- assert_false 'cron schedule reports discovery failure' cron_update
- assert_eq existing "$(cat "$tmpdir/cron-enabled")" 'failed discovery leaves cron untouched'
- lists_urls() { :; }
+ cron_sync() { assert_eq 1 "$2" 'nightly checks keep hourly cron'; }
+ SUBSCRIPTION_INTERVAL=0 LISTS_INTERVAL=0 CRON_MINUTE=17
  cron_update
- assert_eq 0 "$(cat "$tmpdir/cron-enabled")" 'empty list schedule is disabled'
- lists_urls() { echo called >"$tmpdir/unexpected-cron-discovery"; return 1; }
- SUBSCRIPTION_INTERVAL=1 SUBSCRIPTION_URL='https://subscription.example/'
- cron_update
- assert_eq 1 "$(cat "$tmpdir/cron-enabled")" 'subscription alone enables cron'
- assert_false 'subscription schedule needs no list discovery' test -e "$tmpdir/unexpected-cron-discovery"
- SUBSCRIPTION_INTERVAL=0 LISTS_INTERVAL=0
- cron_update
- assert_eq 0 "$(cat "$tmpdir/cron-enabled")" 'disabled intervals disable cron'
- assert_false 'disabled lists need no discovery' test -e "$tmpdir/unexpected-cron-discovery"
 )
-pass 'cron schedule preserves existing entry on discovery failure'
+pass 'nightly manifest check always scheduled'
 
 (
  source "$XRAYWRT_LIB_DIR/subscription.sh"

@@ -12,7 +12,7 @@ absent() {
 	[ "$rc" -eq 1 ]
 }
 
-expected="validate.sh settings.sh geodata.sh xray-config.sh fetch.sh subscription.sh lists.sh dns.sh nft.sh route.sh config.sh core.sh xray-api.sh service.sh pkg.sh status.sh migration.sh job.sh"
+expected="validate.sh settings.sh geodata.sh xray-config.sh fetch.sh subscription.sh lists.sh dns.sh nft.sh route.sh config.sh core.sh app.sh update.sh xray-api.sh service.sh pkg.sh status.sh migration.sh job.sh"
 assert_eq "$expected" "$XRAYWRT_MODULES" "runtime module order"
 assert_eq "$PKG_STATE_DIR/jobs" "$JOBS_DIR" 'jobs use volatile package state'
 assert_false "kernel.sh removed" test -e "$XRAYWRT_LIB_DIR/kernel.sh"
@@ -32,7 +32,7 @@ assert_true "tmpfs layout removed" absent -rnE 'layout_|cache_db|CACHE_DB|cache\
 for module in $XRAYWRT_MODULES; do
  assert_true "$module exists" test -f "$XRAYWRT_LIB_DIR/$module"
 done
-for name in CORE_TMP_DIR CORE_RELEASE_JSON_MAX_BYTES CORE_ASSET_MAX_BYTES; do
+for name in CORE_TMP_DIR CORE_ASSET_MAX_BYTES; do
  assert_true "$name defined" test -n "${!name}"
 done
 assert_true "ucode generator installed by package wildcard" grep -qF '$(CP) ./rootfs/usr/lib/xraywrt/* $(1)/usr/lib/xraywrt/' "$ROOT_DIR/Makefile"

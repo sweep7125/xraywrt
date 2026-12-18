@@ -2,32 +2,49 @@
 # XrayWRT installer: installs or updates the LuCI package (and the optional
 # Russian translation) with apk (OpenWrt 25.12+), and uses
 # /usr/bin/xraywrt to install or update the core from its release repository
-# (spec 4.5). SHA256SUMS comes only from github.com (or
-# XRAYWRT_RELEASE_URL); packages from github.com, then the GitHub proxies.
+# (spec 4.5). The app version, package URLs and sha256 come from the signed
+# update manifest, as for the app's own updater (update.sh).
 # Non-interactive: XRAYWRT_ACTION=install|remove XRAYWRT_LANGUAGE=en|ru
-set -eu
+# XRAYWRT_CHANNEL=stable|beta (default: the router's channel, stable on a fresh router).
+# Tests: XRAYWRT_RELEASE_URL serves <channel>-v1.json(.sig) and the APKs by file name;
+# XRAYWRT_UPDATE_KEYS replaces the embedded public keys.
+# -f: signed URL lists are split unquoted and must not undergo pathname expansion.
+set -euf
 
 REPO="sweep7125/xraywrt"
-RELEASE_URL="${XRAYWRT_RELEASE_URL:-https://github.com/$REPO/releases/latest/download}"
-# GITHUB_PROXIES of constants.sh (spec 4.1): package bodies only, never
-# SHA256SUMS; not for an XRAYWRT_RELEASE_URL mirror.
+RELEASE_URL="${XRAYWRT_RELEASE_URL:-}"
+# resolve_channel sets it in do_install.
+CHANNEL=stable
+# The updater's state (constants.sh): its "published" is the replay floor of its "channel".
+UPDATE_STATE="/etc/xraywrt/update.json"
+# GITHUB_PROXIES of constants.sh (spec 4.1); not for an XRAYWRT_RELEASE_URL mirror.
 GITHUB_PROXIES="gh-proxy.com ghproxy.net"
-[ -z "${XRAYWRT_RELEASE_URL:-}" ] || GITHUB_PROXIES=""
+[ -z "$RELEASE_URL" ] || GITHUB_PROXIES=""
 PKG="luci-app-xraywrt"
 I18N_PKG="luci-i18n-xraywrt-ru"
 CORE_PKG="xraywrt-core"
-DEPS="luci-base cgi-io nftables ucode ucode-mod-fs kmod-nft-tproxy curl ca-bundle"
+MIN_CORE="0.29.0-r1"
+# The first app whose core-update takes the core from the signed manifest; older
+# apps take the core repository's latest release.
+MANIFEST_APP="0.2.1-r1"
+DEPS="luci-base cgi-io nftables ucode ucode-mod-fs kmod-nft-tproxy curl ca-bundle usign"
 CORE="/opt/xraywrt/bin/xray"
 XRAYWRT_BIN="/usr/bin/xraywrt"
 FW4_BIN="/sbin/fw4"
 WORK=""
 EXT="apk"
+# install_packages keeps a newer installed app.
+APP_KEPT=0
+# The channel to put back when an update fails before its app is installed.
+OLD_CHANNEL=""
 
 log() { printf '%s\n' "$*"; }
 err() { printf 'Error: %s\n' "$*" >&2; }
 warn() { printf 'Warning: %s\n' "$*" >&2; }
 die() {
 	err "$*"
+	# A refused update leaves the channel as it was.
+	[ -z "$OLD_CHANNEL" ] || { CHANNEL="$OLD_CHANNEL"; save_channel || :; }
 	exit 1
 }
 
@@ -56,11 +73,6 @@ ask() {
 
 # Shared functions are verbatim copies of rootfs/usr/lib/xraywrt/pkg.sh (tests/test_pkg.sh checks parity);
 # pkg_installed, pkg_install and pkg_update are the installer's own.
-# Read names directly: no package-manager process or per-package queries.
-pkg_installed_names() {
-	[ -f /lib/apk/db/installed ] || return 0
-	awk '/^P:/ { print substr($0, 3) }' /lib/apk/db/installed
-}
 
 # pkg_installed <name>: apk also resolves virtual names.
 pkg_installed() {
@@ -74,9 +86,9 @@ pkg_version() {
 	awk -v p="P:$1" '$0 == p { f = 1 } f && /^V:/ { print substr($0, 3); exit } /^$/ { f = 0 }' /lib/apk/db/installed
 }
 
-# pkg_install_file <path>: a downloaded package file (apk needs --allow-untrusted).
+# pkg_install_file <path>...: a downloaded package file (apk needs --allow-untrusted).
 pkg_install_file() {
-	apk add --allow-untrusted "$1"
+	apk add --allow-untrusted "$@"
 }
 
 # pkg_install <name>...: packages from the configured feeds.
@@ -143,6 +155,24 @@ resolve_language() {
 	fi
 }
 
+# Updates keep the router's channel (settings.sh) unless XRAYWRT_CHANNEL says otherwise.
+resolve_channel() {
+	case "${XRAYWRT_CHANNEL:-}" in
+	stable | beta) echo "$XRAYWRT_CHANNEL" ;;
+	'') [ "$(uci -q get xraywrt.settings.update_channel 2>/dev/null)" = beta ] && echo beta || echo stable ;;
+	*) die "invalid XRAYWRT_CHANNEL: $XRAYWRT_CHANNEL" ;;
+	esac
+}
+
+# save_channel: the updater (settings.sh) reads only "beta"; stable is the absent option.
+save_channel() {
+	if [ "$CHANNEL" = beta ]; then
+		uci set xraywrt.settings.update_channel=beta
+	else
+		uci -q delete xraywrt.settings.update_channel || true
+	fi && uci commit xraywrt
+}
+
 free_kb() {
 	df -k "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'
 }
@@ -158,60 +188,135 @@ check_space() {
 		die "not enough flash: need $((need / 1024)) MiB, free $((free / 1024)) MiB"
 }
 
-# download_file <name> <out> [url]: fixed-name release asset.
+# download_file <url> <out> [curl option]...: the options override the defaults.
+# HTTPS cannot redirect to another protocol; other schemes are for local test
+# mirrors (file://).
 download_file() {
-	local name="$1" out="$2" url="${3:-$RELEASE_URL/$1}"
+	local url="$1" out="$2"
 
-	# Keep explicit non-HTTPS mirrors usable (for example local file:// assets).
-	set --
-	case "$RELEASE_URL" in
-	https://*) set -- --proto =https --proto-redir =https ;;
-	http://*) warn "XRAYWRT_RELEASE_URL uses plain HTTP; downloads and checksums are unauthenticated" ;;
-	esac
-	curl -fsSL "$@" --retry 3 --connect-timeout 15 --max-time 300 -o "$out" "$url"
+	shift 2
+	case "$url" in https://*) set -- --proto =https --proto-redir =https "$@" ;; esac
+	curl -fsSLg --retry 3 --connect-timeout 15 --max-time 300 "$@" -o "$out" "$url"
 }
 
-# fetch_asset <name> <out>: the release asset from RELEASE_URL, then via each
-# GitHub proxy; every body must match the SHA256SUMS line for <name>
-# ("<hash>  <name>"). A missing entry, or only mismatching bodies, abort;
-# returns 1 when no route served the file.
-fetch_asset() {
-	local name="$1" out="$2" url="$RELEASE_URL/$1" proxy="" want="" bad=0
+# write_keys <dir>: the usign public keys of rootfs/usr/share/xraywrt/keys,
+# named by fingerprint as usign -P expects (tests/test_install.sh checks parity).
+write_keys() {
+	mkdir -p "$1" &&
+		printf 'untrusted comment: signify public key\n%s\n' RWRoK6T2eZiCwpJzLp6HTQTtarkK6tKb7xLcd1Yc3qZ2vZvCUvLS1oq8 >"$1/682ba4f6799882c2" &&
+		printf 'untrusted comment: signify public key\n%s\n' RWS2sqt9UUAf5buBfEZQZP5NNofsRP+SnsZ6BEQ2HeJ08u3SJ9lhodKA >"$1/b6b2ab7d51401fe5"
+}
 
-	for proxy in "" $GITHUB_PROXIES; do
-		[ -z "$proxy" ] || url="https://$proxy/$RELEASE_URL/$name"
-		download_file "$name" "$out" "$url" || continue
-		want="$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1; exit }' "$WORK/SHA256SUMS")"
-		[ -n "$want" ] || die "no checksum for $name"
+# manifest_sources: update_sources of update.sh without provider mirrors, or
+# only the XRAYWRT_RELEASE_URL copy.
+manifest_sources() {
+	local name="$CHANNEL-v1.json" raw="https://raw.githubusercontent.com/$REPO/updates/$CHANNEL-v1.json" proxy=""
+
+	if [ -n "$RELEASE_URL" ]; then
+		echo "$RELEASE_URL/$name"
+		return 0
+	fi
+	echo "$raw"
+	echo "https://cdn.jsdelivr.net/gh/$REPO@updates/$name"
+	for proxy in $GITHUB_PROXIES; do echo "https://$proxy/$raw"; done
+}
+
+# manifest_plan <manifest> <lang>: the checks of xraywrt-json update-plan for the
+# app, with the channel and its published floor of $UPDATE_STATE; prints published, version, sha256 and URLs of the app package,
+# those of the Russian package when <lang> is ru and the manifest has it (else two empty lines), then the revoked app versions.
+manifest_plan() {
+	ucode -e '
+import { readfile } from "fs";
+function reject(msg) { warn(msg, "\n"); exit(1); }
+function has_control(s) { return index(s, "\x00") >= 0 || match(s, /[[:cntrl:]]/); }
+function version(v) { return type(v) == "string" && !has_control(v) && match(v, /^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$/); }
+function asset(a) {
+	return type(a?.sha256) == "string" && !has_control(a.sha256) && match(a.sha256, /^[a-f0-9]{64}$/) && type(a.urls) == "array" && length(a.urls) &&
+		!length(filter(a.urls, (u) => type(u) != "string" || has_control(u) ||
+			!match(u, /^https:\/\/[^[:space:]\/?#]+\/([^[:space:]?#]*\/)?[a-zA-Z0-9._+-]+\.apk$/)));
+}
+let m = null;
+try { m = json(readfile(ARGV[0])); } catch (e) { reject("release manifest is not valid JSON"); }
+let app = m?.app, pkg = app?.assets?.["luci-app-xraywrt"], ru = app?.assets?.["luci-i18n-xraywrt-ru"];
+if (m?.schema !== 1) reject("unsupported release manifest schema; use the latest installer");
+if (type(m.published) != "int" || m.published <= 0) reject("invalid release manifest");
+if (m.channel !== ARGV[3]) reject("release manifest of another update channel");
+// No state, an unreadable one or one of another channel is no floor.
+let state = null;
+try { state = json(readfile(ARGV[2])); } catch (e) {}
+if (state?.channel == ARGV[3] && type(state.published) == "int" && m.published < state.published)
+	reject("release manifest is older than the last one this router saw");
+if (!version(app?.version) || type(app.revoked) != "array" || length(filter(app.revoked, (v) => !version(v))) ||
+	app.version in app.revoked || !asset(pkg))
+	reject("invalid app release in the manifest");
+print(m.published, "\n", app.version, "\n", pkg.sha256, "\n", join(" ", pkg.urls), "\n");
+if (ARGV[1] == "ru" && asset(ru)) print(ru.sha256, "\n", join(" ", ru.urls), "\n"); else print("\n\n");
+print(join(" ", app.revoked), "\n");
+' "$1" "$2" "$UPDATE_STATE" "$CHANNEL"
+}
+
+# manifest_fetch <lang>: as update_fetch in update.sh, every source is asked and
+# the usign-verified manifest with the newest "published" wins; its
+# manifest_plan goes to $WORK/plan. No valid manifest: XrayWRT is not installed.
+manifest_fetch() {
+	local url="" file="$WORK/candidate" keys="${XRAYWRT_UPDATE_KEYS:-$WORK/keys}" published="" best=0
+
+	[ -n "${XRAYWRT_UPDATE_KEYS:-}" ] || write_keys "$keys" || die "cannot write the update keys"
+	for url in $(manifest_sources); do
+		download_file "$url" "$file" --max-filesize 65536 --retry 0 --max-time 30 || continue
+		download_file "$url.sig" "$file.sig" --max-filesize 4096 --retry 0 --max-time 30 || continue
+		usign -V -q -m "$file" -x "$file.sig" -P "$keys" </dev/null || continue
+		manifest_plan "$file" "$1" >"$file.plan" 2>>"$WORK/rejected" || continue
+		published="$(sed -n 1p "$file.plan")"
+		[ "$published" -gt "$best" ] || continue
+		best="$published"
+		mv "$file.plan" "$WORK/plan" || die "cannot save the release manifest"
+	done
+	[ "$best" = 0 ] || return 0
+	[ ! -s "$WORK/rejected" ] || die "$(tail -n 1 "$WORK/rejected"); XrayWRT was not installed or updated"
+	die "cannot download a verified release manifest; XrayWRT was not installed or updated"
+}
+
+# asset_routes <url>...: as github_routes in fetch.sh, all manifest URLs, then
+# github.com ones via each GitHub proxy; or only the XRAYWRT_RELEASE_URL copy.
+asset_routes() {
+	local url="" proxy=""
+
+	if [ -n "$RELEASE_URL" ]; then
+		echo "$RELEASE_URL/${1##*/}"
+		return 0
+	fi
+	for url in "$@"; do echo "$url"; done
+	for url in "$@"; do
+		case "$url" in https://github.com/*) for proxy in $GITHUB_PROXIES; do echo "https://$proxy/$url"; done ;; esac
+	done
+}
+
+# fetch_asset <out> <sha256> <url>...: every body must match the manifest
+# sha256; only mismatching bodies abort; returns 1 when no route served the file.
+fetch_asset() {
+	local out="$1" want="$2" name="${3##*/}" route="" host="" bad=0
+
+	shift 2
+	for route in $(asset_routes "$@"); do
+		host="${route#*://}"
+		host="${host%%/*}"
+		download_file "$route" "$out" || continue
 		if [ "$(sha256sum "$out" | awk '{ print $1 }')" = "$want" ]; then
-			[ -z "$proxy" ] || log "Downloaded $name via $proxy"
+			# A mirror is the only route: nothing to name.
+			[ "$route" = "$1" ] || [ -n "$RELEASE_URL" ] || log "Downloaded $name via $host"
 			return 0
 		fi
 		rm -f "$out"
 		bad=1
-		warn "sha256 mismatch for $name from ${proxy:-${RELEASE_URL%%/releases/*}}"
+		warn "sha256 mismatch for $name from ${host:-$route}"
 	done
-	[ "$bad" = 0 ] || die "sha256 mismatch for $name"
+	[ "$bad" = 0 ] || die "sha256 mismatch for $name; XrayWRT was not installed or updated"
 	return 1
 }
 
-# release_version: <version>-<release> from the versioned app package line of
-# SHA256SUMS whose hash equals the hash of the fixed-name app package
-# (luci-app-xraywrt-<ver>.apk).
-release_version() {
-	local hash="" name=""
-
-	hash="$(awk -v n="$PKG.$EXT" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1; exit }' "$WORK/SHA256SUMS")"
-	[ -n "$hash" ] || return 0
-	name="$(awk -v p="$PKG" -v fixed="$PKG.$EXT" -v e=".$EXT" -v h="$hash" '{ f = $2; sub(/^\*/, "", f) } $1 == h && f != fixed && index(f, p) == 1 && substr(f, length(f) - length(e) + 1) == e { print f; exit }' "$WORK/SHA256SUMS")"
-	name="${name#"$PKG"}"
-	name="${name#[-_]}"
-	name="${name%.apk}"
-	echo "$name"
-}
-
 install_packages() {
-	local lang="$1" version="" with_ru=0 dep="" missing=""
+	local lang="$1" version="" installed="" ru_sha="" with_ru=0 dep="" missing=""
 
 	for dep in $DEPS; do
 		dep_installed "$dep" || missing="${missing:+$missing }$dep"
@@ -225,18 +330,38 @@ install_packages() {
 	check_space
 
 	log "Downloading the latest XrayWRT release..."
-	download_file SHA256SUMS "$WORK/SHA256SUMS" || die "cannot download the release checksums"
-	fetch_asset "$PKG.$EXT" "$WORK/$PKG.$EXT" || die "cannot download $PKG.$EXT"
+	manifest_fetch "$lang"
+	version="$(sed -n 2p "$WORK/plan")"
+	installed="$(pkg_version "$PKG")"
+	# No downgrade (a return to stable keeps the newer beta) unless the manifest revokes the installed version, as in update.sh.
+	if [ -n "$installed" ] && [ "$(apk version -t "$installed" "$version")" = '>' ]; then
+		case " $(sed -n 7p "$WORK/plan") " in
+		*" $installed "*) ;;
+		*)
+			log "Keeping XrayWRT $installed: newer than the $CHANNEL release $version"
+			[ -z "${XRAYWRT_LANGUAGE:-}" ] || warn "XRAYWRT_LANGUAGE is not applied: the installed XrayWRT is kept"
+			# The app kept on this channel keeps it.
+			OLD_CHANNEL=""
+			APP_KEPT=1
+			return 0
+			;;
+		esac
+	fi
+	ru_sha="$(sed -n 5p "$WORK/plan")"
+	# shellcheck disable=SC2046 # manifest URLs have no whitespace
+	fetch_asset "$WORK/$PKG.$EXT" "$(sed -n 3p "$WORK/plan")" $(sed -n 4p "$WORK/plan") || die "cannot download $PKG.$EXT"
 	if [ "$lang" = ru ]; then
-		if fetch_asset "$I18N_PKG.$EXT" "$WORK/$I18N_PKG.$EXT"; then
+		# shellcheck disable=SC2046
+		if [ -n "$ru_sha" ] && fetch_asset "$WORK/$I18N_PKG.$EXT" "$ru_sha" $(sed -n 6p "$WORK/plan"); then
 			with_ru=1
 		else
 			warn "release has no Russian translation package"
 		fi
 	fi
 
-	version="$(release_version)"
-	log "Installing ${version:-the latest release}..."
+	# A failing apk add (postinst) can leave the new app installed: keep its channel.
+	OLD_CHANNEL=""
+	log "Installing $version..."
 	pkg_install_file "$WORK/$PKG.$EXT" >/dev/null || die "package installation failed"
 	if [ "$with_ru" = 1 ]; then
 		pkg_install_file "$WORK/$I18N_PKG.$EXT" >/dev/null || err "Russian translation failed to install"
@@ -248,43 +373,60 @@ install_packages() {
 core_compatible() {
 	local version="" comparison=""
 	version="$(pkg_version "$CORE_PKG")"
-	[ -n "$version" ] && comparison="$(apk version -t "$version" 0.27.1-r1)" || return 1
+	[ -n "$version" ] && comparison="$(apk version -t "$version" "$MIN_CORE")" || return 1
 	case "$comparison" in '=' | '>') return 0 ;; *) return 1 ;; esac
 }
 
-# Verify both features required by the app for manually installed cores.
-core_binary_compatible() {
-	"$CORE" run -test -c stdin: >/dev/null 2>&1 <<'EOF'
-{"api":{"tag":"api","listen":"/var/run/xraywrt/api.sock,0600","services":["HandlerService"]},"outbounds":[{"protocol":"dns","settings":{"rules":[{"action":"resolve"}]}}]}
-EOF
+# The packages are consistent either way: a service that cannot start is reported, not fatal.
+service_warn() {
+	local i=0 json=""
+
+	/etc/init.d/xraywrt enabled 2>/dev/null || return 0
+	while json="$("$XRAYWRT_BIN" service-state-json 2>/dev/null)"; do
+		case "$(printf '%s' "$json" | xraywrt-json get state 2>/dev/null)" in
+		starting) [ "$i" -lt 14 ] || return 0 ;; # at most 15 polls
+		failed) warn "the XrayWRT service is not running: $(printf '%s' "$json" | xraywrt-json get last_error empty)"; return 0 ;;
+		*) return 0 ;;
+		esac
+		sleep 1
+		i=$((i + 1))
+	done
 }
 
 do_install() {
 	local lang="" fresh=1 result="" reason="" before="" after="" core_updated=0
 
+	CHANNEL="$(resolve_channel)" || exit 1
 	lang="$(resolve_language)"
 	if pkg_installed "$PKG"; then
 		fresh=0
 		before="$(pkg_version "$PKG")"
 	fi
 	WORK="$(mktemp -d /tmp/xraywrt-install.XXXXXX)" || die "cannot create a temporary directory"
-	if [ -x "$CORE" ] && ! pkg_installed "$CORE_PKG" && ! core_binary_compatible; then
-		die "A compatible XrayWRT core 0.27.1 or newer is required; XrayWRT was not updated"
+	# An installed app's core-update below reads the target channel; a fresh router gets it after the app.
+	if [ "$fresh" = 0 ]; then
+		OLD_CHANNEL="$(XRAYWRT_CHANNEL='' resolve_channel)"
+		save_channel || die "cannot save the update channel"
 	fi
 	# Keep the running service on the old app until its managed core can be updated.
-	if [ "$fresh" = 0 ] && pkg_installed "$CORE_PKG"; then
+	# An app older than $MANIFEST_APP cannot install that core: the new app does it below.
+	if [ "$fresh" = 0 ] && pkg_installed "$CORE_PKG" && [ "$(apk version -t "$before" "$MANIFEST_APP")" != '<' ]; then
+		reason="Xray core $MIN_CORE or newer is required"
 		if [ -x "$XRAYWRT_BIN" ]; then
 			log "Updating the Xray core..."
-			"$XRAYWRT_BIN" core-update >/dev/null ||
-				die "Xray core update failed; XrayWRT was not updated"
-			core_updated=1
+			# A core that already meets MIN_CORE goes on: the new app's core-update below retries.
+			result="$("$XRAYWRT_BIN" core-update)" && core_updated=1 || reason="Xray core update failed"
+			# Another update holds the core lock: its app and core steps would race this install.
+			case "$result" in *core_busy*) die "another XrayWRT update is running; XrayWRT was not updated" ;; esac
 		fi
-		core_compatible || die "Xray core 0.27.1-r1 or newer is required; XrayWRT was not updated"
+		core_compatible || die "$reason; XrayWRT was not updated"
 	fi
 	install_packages "$lang"
+	# Before the core step: its updater reads the same channel.
+	[ "$fresh" = 0 ] || save_channel || die "cannot save the update channel"
 
 	# The default core source is the core package: install it, or update it.
-	if [ ! -x "$CORE" ] || { [ "$core_updated" = 0 ] && pkg_installed "$CORE_PKG"; }; then
+	if [ ! -x "$CORE" ] || [ "$core_updated" = 0 ]; then
 		log "Installing the Xray core..."
 		# stdout is the JSON; the backend's own "Error: ..." line stays on stderr.
 		result="$("$XRAYWRT_BIN" core-update)" || {
@@ -302,7 +444,7 @@ do_install() {
 		}
 	fi
 	if pkg_installed "$CORE_PKG" && ! core_compatible; then
-		die "XrayWRT is installed, but Xray core 0.27.1-r1 or newer is required; the service was not enabled"
+		die "XrayWRT is installed, but Xray core $MIN_CORE or newer is required; the service was not enabled"
 	fi
 	log ""
 	if [ "$fresh" = 1 ]; then
@@ -310,11 +452,14 @@ do_install() {
 		log "XrayWRT is installed. Open LuCI → Services → XrayWRT and connect your subscription."
 	else
 		after="$(pkg_version "$PKG")"
-		if [ -n "$before" ] && [ -n "$after" ] && [ "$before" != "$after" ]; then
+		if [ "$APP_KEPT" = 1 ]; then
+			log "XrayWRT $after is kept."
+		elif [ -n "$before" ] && [ -n "$after" ] && [ "$before" != "$after" ]; then
 			log "XrayWRT is updated."
 		else
 			log "XrayWRT is reinstalled (version unchanged)."
 		fi
+		service_warn
 	fi
 }
 

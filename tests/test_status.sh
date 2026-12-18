@@ -10,13 +10,12 @@ trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh lists.sh dns.sh nft.sh route.sh core.sh service.sh pkg.sh status.sh
 pkg_installed_names() { :; }
+pkg_version() { echo 0.29.0-r1; }
 setup_runtime_paths "$tmpdir"
 
 PKG_TMP_DIR="$tmpdir/tmp"
 RUNTIME_CONFIG="$tmpdir/runtime.json"
-LIST_DIR="$tmpdir/lst"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src"
+setup_list_paths "$tmpdir"
 lists_ensure_files
 printf '1.1.1.1 core\n# c\n2001:db8::1 core\n' >"$RULES_FILE"
 echo "mode: rule" >"$RUNTIME_CONFIG"
@@ -27,16 +26,23 @@ service_enabled() { true; }
 dns_probe() { true; }
 nft_active() { true; }
 route_active() { true; }
+route_rule_present() { [ "$1" = 4 ] || [ -n "${STATUS_IPV6_RULE:-}" ]; }
 core_version() { echo v1.19.32; }
 
 (
- export settings_uci_netbird_mark=bad settings_uci_subscription=evil
+ export settings_uci_subscription=evil
  status_json >"$tmpdir/poison-status.json" || fail 'status returns JSON with inherited snapshot variables'
  assert_false 'status with inherited snapshot variables creates no invalid marker' test -e "$CONFIG_INVALID_FILE"
- assert_eq "$NETBIRD_DEFAULT_MARK" "$NETBIRD_MARK" 'status ignores inherited NetBird mark'
  assert_eq '' "$SUBSCRIPTION_URL" 'status ignores inherited subscription URL'
 )
 pass 'status ignores inherited settings snapshot variables'
+# A new router (no subscription, no generated profile yet) still gets a profile: pages show a failed read as an error.
+(
+ rm -f "$PROFILE_FILE"
+ profile_json 2>"$tmpdir/fresh-profile.err" | jq -e '.mode == "core" and (.locked | length) == 0' >/dev/null || fail "fresh router full profile: $(cat "$tmpdir/fresh-profile.err")"
+ profile_json --compact | jq -e '.subscription.configured == false' >/dev/null || fail 'fresh router compact profile'
+)
+pass 'profile-json answers on a router without subscription or profile'
 
 echo ok >"$HEALTH_FILE"
 (
@@ -47,17 +53,19 @@ echo ok >"$HEALTH_FILE"
 )
 json="$(status_json)"
 assert_eq "true|true|true|null" "$(jq -r '"\(.running)|\(.dns_ok)|\(.policy_active)|\(.config_valid)"' <<<"$json")" "checklist flags"
-assert_eq 'false|false|true' "$(jq -r '"\(.flags.dns_hijack)|\(.flags.disable_quic)|\(.flags.enabled)"' <<<"$json")" 'support summary allowlisted flags'
+assert_eq false "$(jq .ipv6_policy_active <<<"$json")" 'IPv6 interception off without the IPv6 rule'
+assert_eq true "$(STATUS_IPV6_RULE=1 status_json | jq .ipv6_policy_active)" 'IPv6 interception on with the IPv6 rule'
+assert_eq 'true|true|true' "$(jq -r '"\(.flags.dns_hijack)|\(.flags.disable_quic)|\(.flags.enabled)"' <<<"$json")" 'support summary allowlisted flags'
 assert_eq '["9.9.9.9"]' "$(jq -c .custom_dns_servers <<<"$json")" "only global custom servers reported"
 assert_eq 2 "$(jq .lists.dst <<<"$json")" "list count ignores comments"
 assert_eq "v1.19.32" "$(jq -r .core <<<"$json")" "core version"
 # UX task 9: count only effective provider overrides, plus the explicit mode choice.
 (
- printf 'profile-schema 1\nfake-enabled 0\nmode proxy-first\nset disable_quic 0\n' >"$PROFILE_FILE"
- fake_uci_set xraywrt.settings.provider_override 'disable_quic bypass_ntp mode disable_quic'
+ printf 'profile-schema 1\nfake-enabled 0\nmode core\nset disable_quic 0\n' >"$PROFILE_FILE"
+ fake_uci_set xraywrt.settings.provider_override 'disable_quic discord_voice mode disable_quic'
  assert_eq 2 "$(status_json | jq .overrides)" 'provider overrides count excludes absent keys and duplicates'
  assert_eq 2 "$(profile_json | jq .overrides)" 'profile reports the same override count'
- fake_uci_set xraywrt.settings.provider_override bypass_ntp
+ fake_uci_set xraywrt.settings.provider_override discord_voice
  assert_eq 0 "$(status_json | jq .overrides)" 'router-only choices are not provider overrides'
  for reason in dns observatory; do
   printf '%s\n' "$reason" >"$DEGRADED_FILE"
@@ -92,6 +100,13 @@ for entry in 'http://p/x|true|http flagged' 'HTTP://p/x|true|case insensitive' '
 done
 [ "$subscription_failed" = false ] || fail 'status subscription security flags'
 
+assert_eq null "$(status_json | jq .subscription_error)" 'no failed scheduled update'
+mkdir -p "$PKG_STATE_DIR"
+printf 'Error: Expired [E:subscription_refused|Expired]\n' >"$SUBSCRIPTION_ERROR_FILE"
+assert_eq 'Expired [E:subscription_refused|Expired]' "$(status_json | jq -r .subscription_error)" 'status carries the failed scheduled update'
+rm -f "$SUBSCRIPTION_ERROR_FILE"
+pass 'status subscription error'
+
 echo fail >"$HEALTH_FILE"
 dns_probe() { fail "status must not probe DNS"; }
 assert_eq false "$(status_json | jq .dns_ok)" "failed DNS probe reported"
@@ -114,7 +129,73 @@ assert_eq "xray[1]: [Info] [8] handling DNS traffic to 127.0.0.1:9999/udp,xraywr
 assert_eq 4 "$(logs_json 10 full | jq '.lines | length')" 'detailed logs keep DNS messages'
 pass "logs hide watchdog probe"
 
-printf 'mode: rule\n' >"$XRAY_CONFIG"
+# The report log adds the system lines that explain failures; the page keeps only ours.
+logread() {
+	cat <<'LOG'
+Thu Dec 17 10:00:01 2026 daemon.info xraywrt: started
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: using nameserver 127.0.0.1#5353
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: query[A] visited.example from 192.168.1.20
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: forwarded visited.example to 127.0.0.1
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: reply visited.example is 203.0.113.9
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: cached visited.example is 203.0.113.9
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: config visited.example is NXDOMAIN
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: /tmp/hosts/dhcp.cfg01 visited.example 192.168.1.20
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: 17 192.168.1.20/51234 query[A] visited.example from 192.168.1.20
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: 17 192.168.1.20/51234 forwarded visited.example to 127.0.0.1
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: 17 192.168.1.20/51234 reply visited.example is 203.0.113.9
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: 17 192.168.1.20/51234 cached visited.example is 203.0.113.9
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: 18 192.168.1.20/51235 validation visited.example is INSECURE
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: dnssec-query[DS] visited.example to 127.0.0.1
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: nftset add visited.example 203.0.113.9
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: query[A] failed-error.example from 192.168.1.20
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: started, version 2.90 cachesize 150
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: compile time options: IPv6 GNU-getopt no-DBus UBus DHCP TFTP
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: UBus support enabled: connected to system bus
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: DNS service limited to local subnets
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: using only locally-known addresses for lan
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: reading /tmp/resolv.conf.d/resolv.conf.auto
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: read /etc/hosts - 4 names
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: cache size 150, 0/12 cache insertions re-used unexpired cache entries.
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: DHCP range 192.168.2.10 -- 192.168.2.20 is not consistent with netmask 255.255.255.0
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: failed to create listening socket for port 53
+Thu Dec 17 10:00:02 2026 daemon.warn dnsmasq[1234]: warning: ignoring resolv-file flag because no-resolv is set
+Thu Dec 17 10:00:02 2026 daemon.warn dnsmasq[1234]: Maximum number of concurrent DNS queries reached (max: 150)
+Thu Dec 17 10:00:02 2026 daemon.err dnsmasq[1234]: cannot read /etc/dnsmasq.servers: No such file or directory
+Thu Dec 17 10:00:02 2026 daemon.warn dnsmasq[1234]: nameserver 10.0.0.1 refused to do a recursive query
+Thu Dec 17 10:00:02 2026 daemon.err dnsmasq[1234]: bad address at /etc/hosts line 9
+Thu Dec 17 10:00:02 2026 daemon.warn dnsmasq[1234]: no servers found in /tmp/resolv.conf.d/resolv.conf.auto, will retry
+Thu Dec 17 10:00:02 2026 daemon.warn dnsmasq[1234]: possible DNS-rebind attack detected: node1.example.net
+Thu Dec 17 10:00:02 2026 daemon.info dnsmasq[1234]: exiting on receipt of SIGTERM
+Thu Dec 17 10:00:02 2026 daemon.info xraywrt[77]: ferrum 0.29.0 (Xray 26.1.13-0000 compatible) (rust linux/x86_64)
+Thu Dec 17 10:00:02 2026 daemon.info xraywrt[77]: A unified platform for anti-censorship.
+Thu Dec 17 10:00:02 2026 daemon.info xraywrt[77]: 2026/12/17 10:00:02.000000 [Info] infra/conf/serial: Reading config: &{Name:/tmp/xraywrt/config.json Format:json}
+Thu Dec 17 10:00:02 2026 daemon.info xraywrt[77]: 2026/12/17 10:00:02.000000 [Warning] core: Xray 26.1.13-0000 started
+Thu Dec 17 10:00:03 2026 daemon.info dnsmasq-dhcp[1234]: DHCPACK(br-lan) 192.168.1.20 aa:bb:cc:dd:ee:ff my-phone
+Thu Dec 17 10:00:04 2026 kern.warn kernel: [ 100.1] xray invoked oom-killer: gfp_mask=0x0
+Thu Dec 17 10:00:05 2026 kern.err kernel: [ 100.2] Out of memory: Killed process 4321 (xray)
+Thu Dec 17 10:00:06 2026 kern.info kernel: [ 100.3] oom_reaper: reaped process 4321
+Thu Dec 17 10:00:07 2026 kern.warn kernel: [ 100.4] nf_conntrack: nf_conntrack: table full, dropping packet
+Thu Dec 17 10:00:08 2026 daemon.notice netifd: Interface 'wan' is now down
+Thu Dec 17 10:00:09 2026 daemon.notice netifd: Network device 'eth1' link is up
+Thu Dec 17 10:00:10 2026 daemon.notice netifd: wan (5678): udhcpc: sending renew
+Thu Dec 17 10:00:11 2026 user.notice firewall: Reloading firewall due to ifup of wan (eth1)
+Thu Dec 17 10:00:12 2026 daemon.info procd: Instance xraywrt::instance1 s in a crash loop 6 crashes, 0 seconds since last crash
+Thu Dec 17 10:00:13 2026 daemon.info hostapd: phy0-ap0: STA aa:bb:cc:dd:ee:ff WPA: pairwise key handshake completed
+Thu Dec 17 10:00:14 2026 authpriv.info dropbear[99]: Password auth succeeded for 'root'
+LOG
+}
+assert_eq 8 "$(logs_json 100 | jq '.lines | length')" 'page log keeps only lines naming XrayWRT or Xray'
+report_log="$(logs_json 1000 full | jq -r '.lines[]')"
+for wanted in 'xraywrt: started' 'using nameserver' 'started, version' 'failed to create' 'warning: ignoring resolv-file' 'Maximum number of concurrent DNS queries reached' 'cannot read' 'refused to do a recursive query' 'bad address' 'no servers found' 'DNS-rebind' 'exiting on receipt' 'ferrum 0.29.0' 'core: Xray 26.1.13-0000 started' 'oom-killer' 'Out of memory' 'oom_reaper' 'table full' "'wan' is now down" "'eth1' link is up" 'Reloading firewall' 'crash loop'; do
+	assert_true "report log keeps: $wanted" grep -Fq "$wanted" <<<"$report_log"
+done
+for unwanted in 'visited.example' 'failed-error.example' 'compile time options' 'UBus support' 'limited to local subnets' 'locally-known' 'reading /tmp/resolv' 'read /etc/hosts' 'cache size' 'DHCP range' 'DHCPACK' 'anti-censorship' 'Reading config' 'udhcpc' 'hostapd' 'dropbear'; do
+	assert_false "report log drops: $unwanted" grep -Fq "$unwanted" <<<"$report_log"
+done
+pass "report log filter"
+
+printf '{"outbounds":[{}]}\n' >"$XRAY_CONFIG"
+profile_ensure() { :; } # Keep the hand-written profile records below.
 service_running() { false; }
 XRAY_BIN="$tmpdir/core"
 printf '#!/bin/sh\ntouch "%s"\n' "$tmpdir/core.called" >"$XRAY_BIN"
@@ -128,35 +209,30 @@ printf 'bad proxy type\n' >"$CONFIG_ERR_FILE"
 assert_eq 'false:bad proxy type' "$(status_json | jq -r '"\(.config_valid):\(.config_error)"')" "recorded error"
 touch -d '2000-01-01' "$CONFIG_ERR_FILE"
 assert_eq null "$(status_json | jq .config_valid)" "new config invalidates result"
-printf 'profile-schema 1\nfake-enabled 0\nmode proxy-first\ndns redir-host\nset disable_quic 0\nhas proxy-ips\nproxy-ip 1.2.3.4\n' >"$PROFILE_FILE"
+printf 'profile-schema 1\nfake-enabled 0\nmode core\ndns redir-host\nset disable_quic 0\nhas proxy-ips\nproxy-ip 1.2.3.4\n' >"$PROFILE_FILE"
 fake_uci_set xraywrt.settings.provider_override disable_quic
 profile_json | jq -e '.provider.disable_quic == "0" and .overrides == 1 and .targets == [] and .reserved == [] and .provider_lists == true' >/dev/null || fail "profile-json contract"
 (
- settings_load() { POLICY_MODE=proxy-first; SUBSCRIPTION_URL='https://secret.example/key'; PROFILE_NAME=''; }
+ settings_load() { POLICY_MODE=core; SUBSCRIPTION_URL='https://secret.example/key'; PROFILE_NAME=''; }
  settings_provider_entries() { printf 'disable_quic 0\n'; }
- settings_uci_get() { printf '0\n'; }
- status_netbird_present() { return 0; }
- provider_list_preview() { fail 'compact profile must not build provider previews'; }
+ uci_get() { printf 'never\n'; }
  XRAY_CONFIG_BACKUP="$tmpdir/compact-backup"
  touch "$XRAY_CONFIG_BACKUP"
  compact="$(profile_json --compact)"
- jq -e '.mode == "proxy-first" and .provider.disable_quic == "0" and .netbird == true and .subscription == {configured:true,config_backup:true,auto_update:false} and (has("provider_sources") | not)' <<<"$compact" >/dev/null || fail "compact profile contract: $compact"
+ jq -e '.mode == "core" and .provider.disable_quic == "0" and (has("quic_default") | not) and .subscription == {configured:true,config_backup:true,auto_update:false,effective_interval:0} and (has("provider_sources") | not)' <<<"$compact" >/dev/null || fail "compact profile contract: $compact"
  [[ "$compact" != *secret.example* ]] || fail 'compact profile exposes subscription URL'
  rm "$XRAY_CONFIG_BACKUP"
 )
 pass 'compact profile omits previews and credentials'
 (
  set_active_subscription 'https://secret.example/token'
- fake_uci_set xraywrt.settings.netbird_mark invalid
- fake_uci_set xraywrt.settings.netbird_interface ../..
- fake_uci_set xraywrt.settings.subscription_auto_update 0
+ fake_uci_set xraywrt.settings.lists_interval invalid
+ fake_uci_set xraywrt.settings.subscription_interval never
  XRAY_CONFIG_BACKUP="$tmpdir/compact-invalid-backup"; touch "$XRAY_CONFIG_BACKUP"
- status_netbird_present() { [ "$NETBIRD_INTERFACE" = "$NETBIRD_DEFAULT_IFACE" ]; }
  compact="$(profile_json --compact 2>"$tmpdir/compact-invalid.err")" || fail 'compact profile survives invalid settings'
- jq -e '.netbird == true and .subscription == {configured:true,config_backup:true,auto_update:false} and (has("mode") | not) and (has("provider") | not)' <<<"$compact" >/dev/null || fail "partial compact profile: $compact"
+ jq -e '.subscription == {configured:true,config_backup:true,auto_update:false,effective_interval:0} and (has("mode") | not) and (has("provider") | not)' <<<"$compact" >/dev/null || fail "partial compact profile: $compact"
  [[ "$compact" != *secret.example* && ! -s "$tmpdir/compact-invalid.err" ]] || fail 'compact profile leaked a secret or validation error'
- fake_uci_set xraywrt.settings.netbird_mark "$NETBIRD_DEFAULT_MARK"
- fake_uci_set xraywrt.settings.netbird_interface "$NETBIRD_DEFAULT_IFACE"
+ fake_uci_set xraywrt.settings.lists_interval 0
  set_active_subscription 'bad-secret-url'
  if profile_json >"$tmpdir/invalid-full.out" 2>"$tmpdir/invalid-full.err"; then fail 'full profile rejects malformed URL'; fi
  assert_file_contains "$tmpdir/invalid-full.err" 'Invalid subscription_url' 'full profile reaches URL validation'
@@ -167,26 +243,38 @@ pass 'compact profile omits previews and credentials'
 )
 pass 'compact profile keeps independent flags on invalid settings without leaking values'
 (
- have_command() { return 1; }
- for NETBIRD_INTERFACE in . ..; do
-  assert_false 'dot paths never imply NetBird present' status_netbird_present
- done
+ set_active_subscription 'https://sub.example/token'
+ SUBSCRIPTION_META_FILE="$tmpdir/subscription.json"
+ cp "$PROFILE_FILE" "$tmpdir/profile.keep"
+ printf 'locked subscription_interval\nlocked disable_quic\n' >>"$PROFILE_FILE"
+ rm -f "$SUBSCRIPTION_META_FILE"
+ assert_eq '["disable_quic"]' "$(profile_json --compact | jq -c .locked)" 'no interval header means no interval lock on the page'
+ echo '{"header_interval":6}' >"$SUBSCRIPTION_META_FILE"
+ assert_eq '["subscription_interval","disable_quic"]' "$(profile_json --compact | jq -c .locked)" 'provider interval header keeps the lock'
+ fake_uci_set xraywrt.settings.subscription_interval never
+ assert_eq 6 "$(profile_json --compact | jq -c .subscription.effective_interval)" 'a locked interval still updates when the user chose never'
+ rm -f "$SUBSCRIPTION_META_FILE"
+ cp "$tmpdir/profile.keep" "$PROFILE_FILE"
+ fake_uci_reset
 )
-pass 'NetBird presence rejects dot path components'
+pass 'compact profile shows the subscription interval lock only with a provider interval'
 printf 'mode-source auto\nsniff tls\ndirect-domains 2\n' >>"$PROFILE_FILE"
 profile_json | jq -e '.mode_source == "auto" and .sniff == "tls" and .direct_domains == 2' >/dev/null || fail 'profile mode source and direct domains'
 status_json | jq -e '.sniff == "tls" and .direct_domains == 2' >/dev/null || fail 'status direct domains'
 # The targets of My rules are what the generator recorded; reserved tags are named apart.
 printf 'rules-target proxy\nrules-target pool\nrules-reserved direct\n' >>"$PROFILE_FILE"
 profile_json | jq -e '.targets == ["proxy","pool"] and .reserved == ["direct"] and (has("lists") | not)' >/dev/null || fail 'profile targets and reserved tags'
+printf 'set hide_config 1\nrules-sniff-skipped-target secret\nwarn outbound "secret" [E:outbound_mark|secret|1|2]\n' >>"$PROFILE_FILE"
+profile_json | jq -e '.subscription.hide_config and (has("targets") or has("reserved") or has("sniff_skipped_targets") | not)' >/dev/null || fail 'hidden profile omits rule tags'
+status_json | jq -e 'tostring | contains("secret") | not' >/dev/null || fail 'hidden status omits outbound tags'
 pass "status check state, core not called and profile-json"
 
-printf 'profile-schema 1\nfake-enabled 0\nmode proxy-first\ndns redir-host\nset block_client_ipv6 1\n' >"$PROFILE_FILE"
+printf 'profile-schema 1\nfake-enabled 0\nmode core\ndns redir-host\nset block_client_ipv6 1\n' >"$PROFILE_FILE"
 fake_uci_set xraywrt.settings.block_client_ipv6 0
 fake_uci_set xraywrt.settings.provider_override block_client_ipv6
 profile_json | jq -e '.provider.block_client_ipv6 == "1" and .overrides == 1' >/dev/null || fail "client IPv6 provider value and override"
 for extra in '' 'ignored block-client-ipv6'; do
- printf 'profile-schema 1\nfake-enabled 0\nmode proxy-first\ndns redir-host\n%s\n' "$extra" >"$PROFILE_FILE"
+ printf 'profile-schema 1\nfake-enabled 0\nmode core\ndns redir-host\n%s\n' "$extra" >"$PROFILE_FILE"
  profile_json | jq -e '.provider | has("block_client_ipv6") | not' >/dev/null || fail "absent or invalid provider key not guessed"
 done
 uci delete xraywrt.settings.provider_override
@@ -204,25 +292,17 @@ touch "$XRAY_CONFIG_BACKUP"
 assert_eq true "$(status_json | jq .config_backup)" 'backup flag'
 pass 'status backup flag'
 
-# Home shows the NetBird flag only when NetBird is on the router.
-(
- fake_uci_set xraywrt.settings.netbird_interface "nb-missing-$$"
- have_command() { false; }
- assert_eq false "$(status_json | jq .netbird)" 'no NetBird interface or program'
- have_command() { [ "$1" = netbird ]; }
- assert_eq true "$(status_json | jq .netbird)" 'netbird program in PATH'
- have_command() { false; }
- fake_uci_set xraywrt.settings.netbird_interface lo
- assert_eq true "$(status_json | jq .netbird)" 'NetBird interface exists'
-)
-pass 'status netbird flag'
 
 # Home fetches balancers only when opened; the status says whether there is anything to show.
 (
  cp "$RUNTIME_CONFIG" "$tmpdir/runtime.keep"
  service_running() { true; }
  printf '{"routing":{"balancers":[{"tag":"b","selector":["a"]}]},"outbounds":[{"tag":"a"}]}\n' >"$RUNTIME_CONFIG"
- assert_eq true "$(status_json | jq .has_balancers)" 'configured balancers are reported'
+ assert_eq false "$(status_json | jq .has_balancers)" 'one server is not a choice'
+ printf '{"routing":{"balancers":[{"tag":"b=c","selector":["a"]}]},"outbounds":[{"tag":"a"},{"tag":"ab"}]}\n' >"$RUNTIME_CONFIG"
+ assert_eq false "$(status_json | jq .has_balancers)" 'unsettable groups are hidden'
+ sed -i 's/b=c/b/' "$RUNTIME_CONFIG"
+ assert_eq true "$(status_json | jq .has_balancers)" 'selectable servers are reported'
  service_running() { false; }
  assert_eq false "$(status_json | jq .has_balancers)" 'a stopped core has no balancers block'
  service_running() { true; }
@@ -236,7 +316,7 @@ pass 'status netbird flag'
 pass 'status balancers flag'
 
 # Diagnostics needs the stored flag next to the mode to say whether it has any effect.
-assert_eq false "$(status_json | jq .block_client_ipv6)" 'client IPv6 flag off by default'
+assert_eq true "$(status_json | jq .block_client_ipv6)" 'client IPv6 flag on by default'
 fake_uci_set xraywrt.settings.block_client_ipv6 1
 assert_eq true "$(status_json | jq .block_client_ipv6)" 'client IPv6 flag reported'
 uci delete xraywrt.settings.block_client_ipv6
@@ -251,10 +331,16 @@ assert_eq running "$(service_state)" 'alive running marker'
 rm "$RUNNING_MARKER"
 assert_eq starting "$(service_state)" 'alive without marker'
 service_running() { false; }
+pgrep() { [ "$*" = "-f $SUPERVISOR_PATTERN" ]; }
 assert_eq stopped "$(service_state)" 'user stop wins over error'
 rm "$USER_STOP_FILE"
 assert_eq failed "$(service_state)" 'dead with error'
 rm "$LAST_ERROR_FILE"
+assert_eq starting "$(service_state)" 'supervisor preparing without core'
+touch "$USER_STOP_FILE"
+assert_eq stopped "$(service_state)" 'user stop wins over a supervisor'
+rm "$USER_STOP_FILE"
+unset -f pgrep
 assert_eq stopped "$(service_state)" 'dead without error'
 pass 'service state table'
 
@@ -275,7 +361,10 @@ for health in ok fail missing; do
   uci() { fail 'cheap status must not call uci'; }
   json="$(service_state_json)"
   assert_eq "$expected" "$(jq .dns_ok <<<"$json")" 'cheap health snapshot'
-  jq -e '.running == false and (.enabled | type) == "boolean" and .state == "failed" and .last_error == "failure \"quoted\"" and (keys | length) == 7 and .degraded_reason == null' <<<"$json" >/dev/null || fail 'cheap JSON contract'
+  jq -e '.running == false and (.enabled | type) == "boolean" and .state == "failed" and .last_error == "failure \"quoted\"" and (keys | length) == 8 and .degraded_reason == null and .policy_active == true' <<<"$json" >/dev/null || fail 'cheap JSON contract'
+  # Home polls this: a CLI stop or failed start must not keep a stale "traffic is blocked".
+  nft_active() { false; }
+  assert_eq false "$(service_state_json | jq .policy_active)" 'cheap status reads interception'
  )
  json="$(status_json)"
  assert_eq "$expected" "$(jq .dns_ok <<<"$json")" 'full status health snapshot'
@@ -363,7 +452,7 @@ NODE
 pass 'byte-cut UTF-8 diagnostic survives real status JSON consumer'
 
 (
- DISCORD_VOICE=1 POLICY_MODE=direct-first
+ DISCORD_VOICE=1 POLICY_MODE=fake-ip
  NFT_APPLIED_FILE="$tmpdir/discord-applied"
  mkdir -p "$ROUTE_PROC_ROOT/sys/net/netfilter"
  echo 1 >"$ROUTE_PROC_ROOT/sys/net/netfilter/nf_conntrack_acct"
@@ -373,72 +462,88 @@ pass 'byte-cut UTF-8 diagnostic survives real status JSON consumer'
  echo 0 >"$ROUTE_PROC_ROOT/sys/net/netfilter/nf_conntrack_acct"
  status_warnings >"$tmpdir/discord-warning"
  assert_file_not_contains "$tmpdir/discord-warning" 'Discord Voice inactive' 'installed detector remains ready after accounting changes'
- POLICY_MODE=proxy-first
+ POLICY_MODE=core
  rm -f "$NFT_APPLIED_FILE.discord_voice"
  status_warnings >"$tmpdir/discord-warning"
- assert_file_not_contains "$tmpdir/discord-warning" 'Discord Voice inactive' 'proxy-first has no detector warning'
+ assert_file_not_contains "$tmpdir/discord-warning" 'Discord Voice inactive' 'core has no detector warning'
 )
 pass 'Discord Voice prerequisite warning'
 
 # A12.1: profile, core source, warnings, fake-IP domains and geodata (spec 15).
 CORE_JSON_FILE="$tmpdir/core.json"
-printf '{"channel":"Jolymmiles/Xray-core","tag":"v26.11.1-1424","source":"channel"}\n' >"$CORE_JSON_FILE"
 fake_uci_set xraywrt.settings.profile 'Fast'
 mkdir -p "$XRAY_SHARE_DIR"
 rm -f "$XRAY_SHARE_DIR"/*
 printf 'abc' >"$XRAY_SHARE_DIR/geosite.dat"
 touch -d '@1700000000' "$XRAY_SHARE_DIR/geosite.dat"
-printf '%s\n' 'profile-schema 1' 'mode direct-first' 'profile Main' 'warn profile "Fast" not found, using "Main"' 'ignored foo' \
+printf '%s\n' 'profile-schema 1' 'mode fake-ip' 'profile Main' 'warn profile "Fast" not found, using "Main"' 'ignored foo' \
 	'fake-domains 0' 'fake-enabled 0' 'geodata geosite.dat https://cdn.example.com/geosite.dat' 'geodata geoip.dat https://cdn.example.com/geoip.dat' \
 	'geodata-ref geosite.dat' 'geodata-ref ext.dat' >"$PROFILE_FILE"
 json="$(status_json)"
 jq -e '.profile == {name: "Fast", selected: "Main", pinned: false}' <<<"$json" >/dev/null || fail "profile: $(jq -c .profile <<<"$json")"
-jq -e '.core_source == {channel: "Jolymmiles/Xray-core", tag: "v26.11.1-1424", source: "channel", version: null}' <<<"$json" >/dev/null ||
-	fail "core source: $(jq -c .core_source <<<"$json")"
-assert_eq '["profile \"Fast\" not found, using \"Main\"","ignored invalid or unknown setting '"'"'foo'"'"' [E:setting_ignored|foo]","direct-first has no fake-IP domains: only proxy IP lists are intercepted [E:direct_no_domains]"]' \
+assert_eq '["profile \"Fast\" not found, using \"Main\"","ignored invalid or unknown setting '"'"'foo'"'"' [E:setting_ignored|foo]"]' \
 	"$(jq -c .warnings <<<"$json")" 'profile warnings'
 assert_eq 0 "$(jq .fake_domains <<<"$json")" 'fake-IP domains'
 assert_eq '[{"file":"ext.dat","asset":false,"referenced":true,"present":false,"size":null,"mtime":null},{"file":"geoip.dat","asset":true,"referenced":false,"present":false,"size":null,"mtime":null},{"file":"geosite.dat","asset":true,"referenced":true,"present":true,"size":3,"mtime":1700000000}]' \
 	"$(jq -c .geodata <<<"$json")" 'geodata'
-printf '%s\n' 'profile-schema 1' 'mode direct-first' 'fake-domains 2' 'fake-enabled 1' 'profile Main' 'profile-pinned 1' >"$PROFILE_FILE"
+fake_uci_set xraywrt.settings.lists_interval invalid
+status_json | jq -e '(.errors | length) > 0 and .profile.selected == "Main" and (.geodata | length) == 3' >/dev/null ||
+ fail 'invalid lists interval must not hide valid profile records'
+fake_uci_set xraywrt.settings.lists_interval 0
+cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.profile" "$PROFILE_FILE"
+status_json | jq -e '.warnings == []' >/dev/null || fail 'minimal DNS outbound adds no status warning'
+printf '%s\n' 'profile-schema 1' 'mode fake-ip' 'fake-domains 2' 'fake-enabled 1' 'profile Main' 'profile-pinned 1' >"$PROFILE_FILE"
 status_json | jq -e '.profile.pinned == true and .profile.selected == "Main"' >/dev/null || fail 'pinned profile in status'
-printf '%s\n' 'profile-schema 1' 'mode direct-first' 'fake-domains 2' 'fake-enabled 1' >"$PROFILE_FILE"
+printf '%s\n' 'profile-schema 1' 'mode fake-ip' 'fake-domains 2' 'fake-enabled 1' >"$PROFILE_FILE"
 json="$(status_json)"
 jq -e '.warnings == [] and .fake_domains == 2 and .geodata == [] and .profile == {name: "Fast", selected: null, pinned: false}' <<<"$json" >/dev/null || fail "plain profile: $json"
-printf '%s\n' 'profile-schema 1' 'mode direct-first' 'fake-domains 0' 'fake-enabled 1' >"$PROFILE_FILE"
+printf '%s\n' 'profile-schema 1' 'mode fake-ip' 'fake-domains 0' 'fake-enabled 1' >"$PROFILE_FILE"
 json="$(status_json)"
 jq -e '.fake_enabled == true and .fake_domains == 0 and .warnings == []' <<<"$json" >/dev/null || fail 'active zero-count FakeDNS has no inactive warning'
 jq -e '.fake_enabled == true' <<<"$(profile_json)" >/dev/null || fail 'profile exposes activation boolean'
-printf '%s\n' 'profile-schema 1' 'mode direct-first' 'fake-domains 0' 'fake-enabled 0' >"$PROFILE_FILE"
+printf '%s\n' 'profile-schema 1' 'mode fake-ip' 'fake-domains 0' 'fake-enabled 0' >"$PROFILE_FILE"
 jq -e '.fake_enabled == false' <<<"$(status_json)" >/dev/null || fail 'status exposes inactive boolean'
 jq -e '.fake_enabled == false' <<<"$(profile_json)" >/dev/null || fail 'profile exposes inactive boolean'
 rm -f "$CORE_JSON_FILE" "$PROFILE_FILE"
 uci delete xraywrt.settings.profile
 json="$(status_json)"
-jq -e '.core_source == {channel: null, tag: null, source: null, version: null} and .fake_domains == null and .profile == {name: null, selected: null, pinned: false}' <<<"$json" >/dev/null ||
+jq -e '.fake_domains == null and .profile == {name: null, selected: null, pinned: false}' <<<"$json" >/dev/null ||
 	fail "no core.json or profile: $json"
 # Production status no longer exposes source selection; old UCI is inert.
 jq -e 'has("core_channel") | not' <<<"$json" >/dev/null || fail 'channel selector schema remains'
 fake_uci_set xraywrt.settings.core_channel 'XTLS/Xray-core'
 jq -e 'has("core_channel") | not' <<<"$(status_json)" >/dev/null || fail 'legacy UCI restored channel selector'
 pkg_installed_names() { printf '%s\n' luci-app-xraywrt xraywrt-core; }
-# A package installed by hand (apk add, no core.json) is still the core package source.
-pkg_version() { [ "$1" = xraywrt-core ] && echo 0.23.0-r1; }
-jq -e '.core_source == {source: "package", channel: "core", tag: null, version: "0.23.0-r1"}' <<<"$(status_json)" >/dev/null || fail "hand-installed package source: $(status_json | jq -c .core_source)"
-jq -nc '{channel: "XTLS/Xray-core", tag: "v26.1.1", source: "channel"}' >"$CORE_JSON_FILE"
-jq -e '.core_source.source == "package" and .core_source.version == "0.23.0-r1"' <<<"$(status_json)" >/dev/null || fail "package over a stale channel core.json: $(status_json | jq -c .core_source)"
-jq -nc '{source: "package", channel: "core", tag: "v0.26.2-r1", version: "0.26.2-r1"}' >"$CORE_JSON_FILE"
-pkg_version() { [ "$1" = xraywrt-core ] && echo 0.26.5-r2; }
-jq -e '.core_source == {source: "package", channel: "core", tag: null, version: "0.26.5-r2"}' <<<"$(status_json)" >/dev/null ||
-	fail "package over a stale package core.json: $(status_json | jq -c .core_source)"
-jq '.tag = "v0.26.5-r2" | .version = "0.26.5-r2"' "$CORE_JSON_FILE" >"$CORE_JSON_FILE.new"
-mv "$CORE_JSON_FILE.new" "$CORE_JSON_FILE"
-jq -e '.core_source == {source: "package", channel: "core", tag: "v0.26.5-r2", version: "0.26.5-r2"}' <<<"$(status_json)" >/dev/null ||
-	fail "matching package metadata: $(status_json | jq -c .core_source)"
-unset -f pkg_version
-# Spec 15: the Core page shows "<version> (package)".
-jq -nc '{channel: "core", tag: "v0.2.0", version: "26.11.1-r1", source: "package"}' >"$CORE_JSON_FILE"
-jq -e '.core_source == {source: "package", channel: "core", tag: "v0.2.0", version: "26.11.1-r1"}' <<<"$(status_json)" >/dev/null || fail "package source: $(status_json | jq -c .core_source)"
+(
+ pkg_version() { echo "$installed"; }
+ for installed in 0.9.0-r1 0.27.1-r9 0.27.10-r2 0.28.0-r1 0.28.1-r1 0.28.10-r9; do
+  status_json | jq -e '.warnings == ["Update the Xray core to 0.29.0 or newer. [E:core_outdated|0.29.0]"]' >/dev/null || fail "missing outdated package warning: $installed"
+ done
+ # Empty package database with stale package metadata means an unmanaged core.
+ for installed in '' 0.29.0-r0 0.29.0-r1 0.29.1-r1 0.29.10-r1 1.0.0 1.0.0-r1; do
+  status_json | jq -e '.warnings == []' >/dev/null || fail "unexpected outdated package warning: $installed"
+ done
+ # The provider's minimum app version is compared at every status: an app update clears it.
+ installed=0.29.0-r1
+ cp "$PROFILE_FILE" "$tmpdir/profile.min" 2>/dev/null || : >"$tmpdir/profile.min"
+ echo 'min-version 0.3.0' >>"$PROFILE_FILE"
+ for app in 0.2.1 0.2.10 0.3.0 0.10.0 dev; do
+  case "$app" in 0.2.*) expected="[\"The provider's configuration is made for XrayWRT %s or newer. Installed: %s. [E:app_outdated|0.3.0|$app]\"]" ;; *) expected='[]' ;; esac
+  expected="$(printf '%s' "$expected" | sed "s/%s/0.3.0/; s/%s/$app/")"
+  PKG_VERSION="$app" status_json | jq -e --argjson w "$expected" '.warnings == $w' >/dev/null || fail "minimum app version with $app"
+ done
+ cp "$tmpdir/profile.min" "$PROFILE_FILE"
+ # Both core output formats are identified; only the old one is outdated.
+ rm -f "$CORE_VERSION_CACHE"
+ printf '#!/bin/sh\necho "Xray 26.11.10-1249 (Xray, Penetrates Everything.(Jolymmiles)) ferrum-0.28.1 (rust linux/aarch64)"\n' >"$XRAY_BIN"
+ installed=0.28.1-r1
+ status_json | jq -e '.core == "0.28.1" and .warnings == ["Update the Xray core to 0.29.0 or newer. [E:core_outdated|0.29.0]"]' >/dev/null || fail 'core 0.28.1 identified and outdated'
+ rm -f "$CORE_VERSION_CACHE"
+ printf '#!/bin/sh\necho "ferrum 0.29.0 (Xray 26.11.10-1249 compatible) (rust linux/x86_64)"\n' >"$XRAY_BIN"
+ installed=0.29.0-r1
+ status_json | jq -e '.core == "0.29.0" and .warnings == []' >/dev/null || fail 'core 0.29.0 identified and current'
+)
+load_modules pkg.sh
 rm -f "$CORE_JSON_FILE"
 unset -f pkg_installed_names
 uci delete xraywrt.settings.core_channel
@@ -452,43 +557,3 @@ for endpoint in status_json service_state_json; do
 done
 rm "$APPLY_WARNING_FILE"
 pass 'full and cheap status expose application warning independently of process state'
-
-(
- printf 'profile-schema 1\nfake-enabled 0\nmode direct-first\nhas proxy-ips\nhas direct-ips\nproxy-ip 192.0.2.1\nproxy-ip https://secret.example/token\nproxy-ip invalidSECRET\ndirect-ip 2001:db8::/32\ndirect-ip https://other.example/password\n' >"$PROFILE_FILE"
- printf "direct-ip 192.0.2.2;%s\n" "$(printf '443,%.0s' $(seq 1 120))443" >>"$PROFILE_FILE"
- for n in $(seq 1 55); do printf 'proxy-ip 198.51.100.%s\n' "$n" >>"$PROFILE_FILE"; done
- profile_ensure() { :; }
- json="$(profile_json)"
- assert_eq '192.0.2.1' "$(jq -r '.provider_sources.vpn.addresses[0]' <<<"$json")" 'provider VPN literal'
- assert_eq '2001:db8::/32' "$(jq -r '.provider_sources.direct.addresses[0]' <<<"$json")" 'provider direct literal'
- assert_eq '50:true:1:1' "$(jq -r '"\(.provider_sources.vpn.addresses | length):\(.provider_sources.vpn.truncated):\(.provider_sources.vpn.links):\(.provider_sources.direct.links)"' <<<"$json")" 'preview bounded and links counted separately'
- assert_eq '1:true' "$(jq -r '"\(.provider_sources.direct.addresses | length):\(.provider_sources.direct.truncated)"' <<<"$json")" 'oversized literal omitted with truncation indicator'
- assert_false 'provider preview does not expose links or invalid values' grep -Eq 'secret|password|invalidSECRET' <<<"$json"
-)
-pass 'profile provider list preview is bounded and private'
-
-(
- printf 'profile-schema 1\nfake-enabled 0\nhas proxy-ips\n' >"$PROFILE_FILE"
- printf 'proxy-ip 192.0.2.1;%s\nproxy-ip https://secret.example/token\n' "$(printf '443,%.0s' $(seq 1 120))443" >>"$PROFILE_FILE"
- for n in $(seq 1 150); do printf 'proxy-ip 198.51.100.%s\n' "$((n % 254 + 1))" >>"$PROFILE_FILE"; done
- lists_classify() { cat >"$tmpdir/preview-classify-input"; }
- output="$(provider_list_preview dst)"
- assert_true 'preview caps classification input count' test "$(wc -l <"$tmpdir/preview-classify-input")" -le 100
- assert_true 'preview filters long literals before classification' test "$(awk 'length > n { n=length } END { print n+0 }' "$tmpdir/preview-classify-input")" -le 256
- assert_true 'preview counts links and signals truncation' bash -c '[[ "$1" == *"links 1"* && "$1" == *"truncated 1"* ]]' _ "$output"
-)
-pass 'provider preview bounds normalization work'
-
-(
- printf 'profile-schema 1\nfake-enabled 0\nhas proxy-ips\nproxy-ip 192.0.2.1\n' >"$PROFILE_FILE"
- printf '{}' >"$XRAY_CONFIG"
- touch -d '2000-01-01' "$PROFILE_FILE"
- xray_config_generate() { return 1; }
- json="$(profile_json)"
- assert_eq null "$(jq -c .provider_sources <<<"$json")" 'failed stale profile rebuild makes preview unavailable'
- assert_false 'stale address not exposed by preview' grep -q '192.0.2.1' <<<"$json"
- rm "$XRAY_CONFIG"
- json="$(profile_json)"
- assert_eq null "$(jq -c .provider_sources <<<"$json")" 'missing source config makes preview unavailable'
-)
-pass 'profile preview rejects stale or missing source after failed rebuild'

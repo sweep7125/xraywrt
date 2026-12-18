@@ -13,9 +13,7 @@ setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh xray-config.sh lists.sh
 setup_runtime_paths "$tmpdir"
 
-LIST_DIR="$tmpdir/lst"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src.txt"
+setup_list_paths "$tmpdir"
 POLICY_CACHE_DIR="$tmpdir/flash/policy-cache"
 lists_ensure_files
 mkdir -p "$POLICY_CACHE_DIR"

@@ -1,0 +1,269 @@
+{
+  "api": {
+    "listen": "/var/run/xraywrt/api.sock,0600",
+    "services": [
+      "HandlerService",
+      "RoutingService",
+      "StatsService"
+    ],
+    "tag": "xraywrt-api"
+  },
+  "dns": {
+    "servers": [
+      {
+        "address": "fakedns",
+        "domains": [
+          "geosite:youtube",
+          "domain:example.com",
+          "full:api.example.org",
+          "keyword:tracker",
+          "regexp:^cdn[0-9]+\\.example\\.net$"
+        ],
+        "skipFallback": true
+      },
+      {
+        "address": "fakedns",
+        "domains": [
+          "geosite:netflix",
+          "domain:example.org"
+        ]
+      },
+      {
+        "address": "https://dns.example.net/dns-query",
+        "domains": [
+          "geosite:google"
+        ],
+        "skipFallback": true
+      },
+      "https://dns.example.com/dns-query"
+    ]
+  },
+  "geodata": {
+    "assets": [
+      {
+        "file": "geosite.dat",
+        "url": "https://geo.example.com/geosite.dat"
+      },
+      {
+        "file": "geoip.dat",
+        "url": "https://geo.example.com/geoip.dat"
+      }
+    ]
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 7894,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "fakedns"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-tproxy4"
+    },
+    {
+      "listen": "::1",
+      "port": 7894,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "fakedns"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-tproxy6"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 7895,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "fakedns"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-fakeip-direct"
+    },
+    {
+      "listen": "::1",
+      "port": 7895,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "fakedns"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-fakeip-direct6"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 7874,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp"
+      },
+      "tag": "xraywrt-dns-in"
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "node.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+                "id": "11111111-2222-3333-4444-555555555555"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "Zp5kpWj6hFWPhRDn0CNsc4nHLR8TxH0YdgW_QjDyUWs",
+          "serverName": "www.example.com",
+          "shortId": "6ba85179e30d4fc2"
+        },
+        "security": "reality",
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "proxy"
+    },
+    {
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "direct"
+    },
+    {
+      "protocol": "blackhole",
+      "streamSettings": {
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "block"
+    },
+    {
+      "protocol": "freedom",
+      "settings": {
+        "firewall": [
+          {
+            "action": "block",
+            "reply": {
+              "type": "reject"
+            }
+          }
+        ]
+      },
+      "streamSettings": {
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "xraywrt-direct"
+    },
+    {
+      "protocol": "dns",
+      "tag": "xraywrt-dns"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "inboundTag": [
+          "xraywrt-dns-in"
+        ],
+        "outboundTag": "xraywrt-dns"
+      },
+      {
+        "ip": [
+          "198.18.0.0/15",
+          "2001:2::/48"
+        ],
+        "outboundTag": "xraywrt-direct"
+      },
+      {
+        "inboundTag": [
+          "xraywrt-fakeip-direct",
+          "xraywrt-fakeip-direct6"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "domain": [
+          "geosite:netflix"
+        ],
+        "outboundTag": "proxy"
+      },
+      {
+        "ip": [
+          "geoip:private",
+          "geoip:ru"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "network": "tcp,udp",
+        "outboundTag": "direct"
+      }
+    ]
+  }
+}

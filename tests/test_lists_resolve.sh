@@ -8,10 +8,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh xray-config.sh lists.sh
 setup_runtime_paths "$tmpdir"
-LIST_DIR="$tmpdir/lst"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src.txt"
-POLICY_CACHE_DIR="$tmpdir/cache"
+setup_list_paths "$tmpdir"
 lists_ensure_files
 printf '1.1.1.1\n2001:db8::1\nAA:BB:CC:DD:EE:FF\n;53\n' >"$SRC_LIST_FILE"
 for n in {1..30}; do printf 'bad-%02d\n' "$n" >>"$SRC_LIST_FILE"; done

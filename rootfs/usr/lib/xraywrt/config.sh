@@ -7,13 +7,25 @@ config_temp_path_allowed() {
 	upload_path_allowed /tmp/xraywrt-config. "$1"
 }
 
+config_access_check() {
+	config_hidden "${1:-runtime}" || return 0
+	err_code config_hidden "The provider has hidden the configuration."
+	return 1
+}
+
+# The live config or an upload.
+config_path_check() {
+	[ "$1" = "$XRAY_CONFIG" ] || config_temp_path_allowed "$1" || {
+		err "Config path not allowed: $1"
+		return 1
+	}
+}
+
 config_read_json() {
 	local path="${1:-$XRAY_CONFIG}"
 
-	[ "$path" = "$XRAY_CONFIG" ] || config_temp_path_allowed "$path" || {
-		err "Config path not allowed: $path"
-		return 1
-	}
+	config_path_check "$path" || return 1
+	config_access_check source || return 1
 	if [ -r "$path" ]; then
 		# shellcheck disable=SC2094 # $path is only read
 		xraywrt-json build config --arg p "$path" <"$path"
@@ -28,6 +40,7 @@ runtime_config_json() {
 	# A preview is opened often; the real build at start logs the warnings.
 	local scratch="" rc=0 XRAYWRT_QUIET=1
 
+	config_access_check || return 1
 	if [ -r "$RUNTIME_CONFIG" ]; then
 		xraywrt-json build runtime --argjson generated false <"$RUNTIME_CONFIG"
 		return
@@ -59,10 +72,7 @@ config_profiles_json() {
 config_check_json() {
 	local path="${1:-$XRAY_CONFIG}" scratch="" error="" rc=0 XRAYWRT_QUIET=1
 
-	[ "$path" = "$XRAY_CONFIG" ] || config_temp_path_allowed "$path" || {
-		err "Config path not allowed: $path"
-		return 1
-	}
+	config_path_check "$path" || return 1
 	settings_load || return 1
 	ensure_dir "$PKG_TMP_DIR" || return 1
 	# Xray picks the config format by the .json extension.
@@ -81,17 +91,16 @@ config_check_json() {
 	return "$rc"
 }
 
-config_locked() {
-	with_lock "$@"
-}
-
 # The profile (mode, DNS, provider settings and lists) changed: re-apply
 # schedule and policy. A DNS mode switch also flushes the dnsmasq cache so
 # clients do not keep fake-IP answers.
 config_profile_apply() {
 	local old="$1" old_dns=""
 
-	cmp -s "$old" "$PROFILE_FILE" && [ ! -s "$APPLY_WARNING_FILE" ] && return 0
+	if [ -f "$old" ] && [ ! -s "$APPLY_WARNING_FILE" ] &&
+		(set -o pipefail; config_profile_content "$PROFILE_FILE" | cmp -s "$old" -); then
+		return 0
+	fi
 	# FakeDNS activation, including servers without domain restrictions.
 	[ ! -f "$old" ] || case "$(sed -n 's/^fake-enabled //p' "$old")" in
 	1) old_dns=fake-ip ;;
@@ -114,7 +123,7 @@ config_profile_apply() {
 config_install() {
 	local candidate="$1" runtime_candidate="$PKG_TMP_DIR/runtime.candidate.json"
 	local old_profile="$PKG_TMP_DIR/profile.old" old_config="$XRAY_CONFIG.previous.$$"
-	local action=saved inputs="" warning="" params="" XRAY_RULE_REMOTE=""
+	local action=saved guard="" inputs="" warning="" params="" XRAY_RULE_REMOTE=""
 
 	# Same bytes: spare the flash and the restart.
 	if [ -f "$XRAY_CONFIG" ] && cmp -s "$candidate" "$XRAY_CONFIG"; then
@@ -127,14 +136,15 @@ config_install() {
 	settings_load || return 1
 	ensure_dir "$PKG_TMP_DIR" || return 1
 	xray_config_prepare "$candidate"
-	if ! { xray_config_generate "$candidate" "$runtime_candidate" "" "$params" && xray_config_test "$runtime_candidate"; }; then
+	service_running && [ -f "$SUPERVISOR_PID_FILE" ] && guard=live
+	if ! { xray_config_generate "$candidate" "$runtime_candidate" "$params" "$guard" && xray_config_test "$runtime_candidate"; }; then
 		rm -f "$runtime_candidate" "$runtime_candidate.profile"
 		return 1
 	fi
 	# Also what a power cut during an earlier install left on the flash.
 	rm -f "$old_profile" "$XRAY_CONFIG".previous.*
 	if ! {
-		{ [ ! -f "$PROFILE_FILE" ] || cp "$PROFILE_FILE" "$old_profile"; } &&
+		{ [ ! -f "$PROFILE_FILE" ] || config_profile_content "$PROFILE_FILE" >"$old_profile"; } &&
 			{ [ ! -f "$XRAY_CONFIG" ] || ln -f "$XRAY_CONFIG" "$old_config" 2>/dev/null || cp -p "$XRAY_CONFIG" "$old_config"; }
 	}; then
 		rm -f "$old_profile" "$old_config" "$runtime_candidate" "$runtime_candidate.profile"
@@ -149,7 +159,7 @@ config_install() {
 	config_check_record ok
 	if cmp -s "$runtime_candidate" "$RUNTIME_CONFIG" && geodata_unchanged; then
 		# Only the xraywrt key changed: the core keeps running.
-		if ! { mv -f "$runtime_candidate.profile" "$PROFILE_FILE" && touch "$PROFILE_FILE"; }; then
+		if ! mv -f "$runtime_candidate.profile" "$PROFILE_FILE"; then
 			warning="$(apply_partial_message)"
 		fi
 		rm -f "$runtime_candidate" "$runtime_candidate.profile"
@@ -197,6 +207,7 @@ config_save() {
 		err "Config path not allowed: $tmp"
 		return 1
 	}
+	config_access_check source || { rm -f "$tmp"; return 1; }
 	if [ "$(wc -c <"$tmp")" -gt "$SUBSCRIPTION_MAX_BYTES" ]; then
 		err_code config_large "The config is larger than 8 MiB."
 		rm -f "$tmp"

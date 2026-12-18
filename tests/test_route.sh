@@ -46,6 +46,13 @@ ROUTE_PROC_ROOT="$tmpdir/proc"
 mkdir -p "$ROUTE_PROC_ROOT/net"
 rm -f "$ROUTE_PROC_ROOT/net/if_inet6"
 
+for duplicate in TABLE=254 PRIORITY=52; do
+ printf 'TABLE=200\nPRIORITY=51\n%s\n' "$duplicate" >"$ROUTE_STATE_FILE"
+ route_cleanup
+ assert_file_not_contains "$calls" 'route flush' "duplicate $duplicate prevents cleanup"
+done
+rm -f "$ROUTE_STATE_FILE"
+
 route_setup || fail "setup must succeed"
 assert_file_contains "$ROUTE_STATE_FILE" "TABLE=202" "first free table skips used ids"
 assert_file_contains "$ROUTE_STATE_FILE" "PRIORITY=51" "first free priority"

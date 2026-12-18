@@ -14,12 +14,13 @@ parity() {
 }
 text=$'quotes " slash / backslash \\ русский 😀\n\t\r\001\037'
 parity 'object escaping and key order' "$(jq -nc --arg name "$text" '{name:$name}')" build object --arg name "$text"
+parity 'object records stay literal' '{"records":"profile Main"}' build object --arg records 'profile Main'
 printf '%s\n\n' "$text" >"$tmpdir/raw"
 parity 'rawfile keeps trailing newlines' "$(jq -nc --rawfile content "$tmpdir/raw" '{content:$content}')" build object --rawfile content "$tmpdir/raw"
 # shellcheck disable=SC2094 # The path is metadata, never an output file.
 parity 'pretty config JSON' "$(jq -Rs --arg p "$tmpdir/raw" '{path:$p,content:.}' <"$tmpdir/raw")" build config --arg p "$tmpdir/raw" <"$tmpdir/raw"
 for number in '' 01 1.0 1e2 +2 .5 1. Infinity NaN -Infinity 1e999 9007199254740993 1.2345678901234567 '12x' '0x10' ' true '; do
- parity "tonumber parity [$number]" "$(jq -nc --arg interval "$number" '{profile_title:"",announce:"",support_url:"",web_page_url:"",header_interval:($interval|tonumber? // null),upload:null,download:null,total:null,expire:null}')" build metadata --arg interval "$number"
+ parity "tonumber parity [$number]" "$(jq -nc --arg interval "$number" '{profile_title:"",announce:"",support_url:"",web_page_url:"",header_interval:($interval|tonumber? // null),upload:null,download:null,total:null,expire:null,refill_date:null}')" build metadata --arg interval "$number"
 done
 for input in '{"a":1.0,"b":1e20,"c":1e-7,"d":9007199254740993,"e":1.2345678901234567}' '{"z":0,"a":"/тест","n":false}' '{}'; do
  parity 'merge number formatting and order' "$(jq -c '. + {now:2}' <<<"$input")" merge object --argjson now 2 <<<"$input"
@@ -43,8 +44,6 @@ done
 printf '%s\n' '{"id":"10-1","started":10,"state":"running"}' >"$tmpdir/history/active.json"
 parity 'history sort-prune orders numeric IDs and retains active' $'10-2\n10-3' history sort-prune "$tmpdir/history/"*.json
 parity 'history sort-last orders numeric IDs' '10-20' history sort-last "$tmpdir/history/"*.json
-parity 'history last' '10-20' history last <<< '[{"id":"10-3"},{"id":"10-20"}]'
-parity 'history prune keeps five terminal jobs' '1-1' history prune <<< '[{"id":"0-1","state":"running"},{"id":"1-1"},{"id":"2-1"},{"id":"3-1"},{"id":"4-1"},{"id":"5-1"},{"id":"6-1"}]'
 for input in '' '1 2' '{"n":1.0}' 'null' 'broken'; do
  printf '%s' "$input" >"$tmpdir/out"
  expected="$(jq -sc 'if length==1 then .[0] else null end' "$tmpdir/out" 2>/dev/null)" || expected=null
@@ -52,17 +51,19 @@ for input in '' '1 2' '{"n":1.0}' 'null' 'broken'; do
  assert_eq "$expected" "$actual" 'single job result slurp'
 done
 pass 'JSON helper: job result slurp'
-release='{"tag_name":"v1","assets":[{"name":"a","browser_download_url":"https://x/$(touch /tmp/injected)","size":1.0},{"name":"other"}]}'
-parity 'release assets text is never evaluated' "$(jq -r '.assets[]?|"\(.name)\t\(.digest // "")\t\(.size // "")"' <<<"$release")" assets <<<"$release"
+for channel in beta stable ''; do
+ expected=null
+ [ "$channel" != beta ] || expected='"beta"'
+ assert_eq "$expected" "$("$helper" build status --arg update_channel "$channel" | jq -c '.updates.channel')" "status update channel '$channel'"
+done
+pass 'status names only the beta update channel'
 # Exercise the documented 8 MiB cap without argv-size limits.
 awk 'BEGIN { for(i=0;i<131072;i++) print "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/" }' >"$tmpdir/large"
 "$helper" build object --rawfile content "$tmpdir/large" >"$tmpdir/actual"
 jq -nc --rawfile content "$tmpdir/large" '{content:$content}' >"$tmpdir/expected"
 assert_true 'large rawfile byte parity' cmp -s "$tmpdir/expected" "$tmpdir/actual"
 pass 'JSON helper: 8 MiB rawfile byte parity'
-parity 'status keeps a multiline settings error as one entry' "$(jq -nc '{apply_warning:null,observatory_signal:false,has_balancers:false,netbird:false,degraded_reason:null,overrides:0,running:false,enabled:false,state:"failed",last_error:"",version:"",core:"",core_installed:false,subscription_configured:false,subscription_insecure:false,config_valid:null,config_backup:false,config_error:"",dns_mode:"",dns_ok:null,policy_active:false,flags:{dns_hijack:null,disable_quic:null,bypass_ntp:null,bypass_subscription_dns:null,block_client_ipv6:false,enabled:false},mode:"",block_client_ipv6:false,interfaces:[],custom_dns_servers:[],lists:{dst:0,src:0,direct:0,direct_src:0},route:{table:"",priority:""},errors:["first\nsecond"],profile:{name:null,selected:null,pinned:false},core_source:{source:null,channel:null,tag:null,version:null},warnings:[],fake_enabled:false,fake_domains:null,direct_domains:null,sniff:"0",geodata:[]}')" build status --argjson running false --argjson enabled false --arg state failed --arg last_error '' --arg version '' --arg core '' --arg url '' --argjson config_valid null --argjson config_backup false --arg config_error '' --arg dns_mode '' --argjson dns_ok null --argjson policy false --arg mode '' --arg block_client_ipv6 0 --arg interfaces '' --arg custom '' --arg dst 0 --arg src 0 --arg direct 0 --arg direct_src 0 --arg table '' --arg priority '' --arg errors $'first\nsecond'
-parity 'empty history stream is silent' '' history last </dev/null
-parity 'empty pruning stream is silent' '' history prune </dev/null
+parity 'status keeps a multiline settings error as one entry' "$(jq -nc '{updates:{last_check:null,last_result:null,interval:null,lists_override:false,geodata_interval:null,lists_interval:null,lists_updated:null,geodata_cron:null},apply_warning:null,observatory_signal:false,has_balancers:false,degraded_reason:null,overrides:0,running:false,enabled:false,state:"failed",last_error:"",version:"",core:"",core_package:null,core_installed:false,subscription_configured:false,subscription_insecure:false,subscription_error:null,config_valid:null,config_backup:false,config_error:"",dns_mode:"",dns_ok:null,policy_active:false,ipv6_policy_active:false,flags:{dns_hijack:null,disable_quic:null,block_client_ipv6:false,enabled:false},mode:"",block_client_ipv6:false,interfaces:[],custom_dns_servers:[],lists:{dst:0,src:0,direct:0,direct_src:0},route:{table:"",priority:""},errors:["first\nsecond"],profile:{name:null,selected:null,pinned:false},warnings:[],fake_enabled:false,fake_domains:null,direct_domains:null,sniff:"0",geodata:[]}')" build status --argjson running false --argjson enabled false --arg state failed --arg last_error '' --arg version '' --arg core '' --arg url '' --argjson config_valid null --argjson config_backup false --arg config_error '' --arg dns_mode '' --argjson dns_ok null --argjson policy false --arg mode '' --arg block_client_ipv6 0 --arg interfaces '' --arg custom '' --arg dst 0 --arg src 0 --arg direct 0 --arg direct_src 0 --arg table '' --arg priority '' --arg errors $'first\nsecond'
 for bytes in '\xff\xc0\xaf' '\xe2\x82' '\xe2\x82A' '\xed\xa0\x80' '\xf4\x90\x80\x80' '\xe0\x80\x80' '\xf5\x80\x80\x80'; do
  printf '%b' "$bytes" >"$tmpdir/invalid"
  parity "rawfile invalid UTF-8 [$bytes]" "$(jq -nc --rawfile content "$tmpdir/invalid" '{content:$content}')" build object --rawfile content "$tmpdir/invalid"
@@ -109,8 +110,8 @@ status_args=(--argjson running false --argjson enabled false --arg state stopped
 "$helper" build status "${status_args[@]}" >"$tmpdir/lenient-status.json"
 assert_true 'status numeric snapshot leniency' jq -e '.lists == {dst:null,src:null,direct:0,direct_src:0}' "$tmpdir/lenient-status.json" >/dev/null
 pass 'JSON helper: empty and malformed status counts are null'
-parity 'empty profile has no targets' '{"mode":"proxy-first","mode_source":null,"fake_enabled":false,"direct_domains":null,"sniff":"0","dns":"redir-host","provider":{},"overrides":0,"targets":[],"sniff_skipped_targets":[],"reserved":[],"provider_lists":false,"provider_sources":{"vpn":{"addresses":[],"links":0,"truncated":false},"direct":{"addresses":[],"links":0,"truncated":false}}}' build profile --arg mode proxy-first --arg dns redir-host --arg provider '' --arg overrides '' --arg targets '' --arg reserved ''
-parity 'diagnostics omit unused ports' '{"conflicts":[],"flash_free_kb":null,"tmp_xraywrt_kb":null,"ram_available_kb":null,"xray_rss_kb":null,"router_model":null,"dns_guard_error":null,"config_test":{"valid":null,"output":[]}}' build diagnostics --arg ports ''
+parity 'empty profile has no targets' '{"locked":[],"mode":"core","mode_source":null,"fake_enabled":false,"direct_domains":null,"sniff":"0","dns":"redir-host","provider":{},"overrides":0,"targets":[],"sniff_skipped_targets":[],"reserved":[],"provider_lists":false}' build profile --arg mode core --arg dns redir-host --arg provider '' --arg overrides '' --arg targets '' --arg reserved ''
+parity 'diagnostics omit unused ports' '{"conflicts":[],"flash_free_kb":null,"tmp_xraywrt_kb":null,"ram_available_kb":null,"xray_rss_kb":null,"router_model":null,"dns_guard_error":null,"openwrt":null,"uptime_s":null,"xray_uptime_s":null,"local_time":null,"conntrack":{"count":null,"max":null},"flow_offloading":"off","wan_dns":[],"config_test":{"valid":null,"output":[]}}' build diagnostics --arg ports ''
 printf '%s\n' '{"id":"10-3","started":10,"state":"ok"}' >"$tmpdir/history-valid.json"
 printf '%s\n' '{"id":"10-x","started":10,"state":"ok"}' >"$tmpdir/history-invalid.json"
 parity 'non-numeric history id segment sorts as null' $'[\n  {\n    "id": "10-x",\n    "started": 10,\n    "state": "ok"\n  },\n  {\n    "id": "10-3",\n    "started": 10,\n    "state": "ok"\n  }\n]' history sort "$tmpdir/history-valid.json" "$tmpdir/history-invalid.json"
@@ -146,4 +147,4 @@ for i in "${!lax_inputs[@]}"; do
  pass "JSON helper: native leniency emits strict JSON [${lax_inputs[$i]}]"
 done
 
-parity 'profile targets of My rules and reserved tags' '{"mode":"direct-first","mode_source":null,"fake_enabled":false,"direct_domains":null,"sniff":"0","dns":"","provider":{},"overrides":0,"targets":["proxy","pool"],"sniff_skipped_targets":[],"reserved":["direct"],"provider_lists":false,"provider_sources":{"vpn":{"addresses":[],"links":0,"truncated":false},"direct":{"addresses":[],"links":0,"truncated":false}}}' build profile --arg mode direct-first --arg dns '' --arg provider '' --arg overrides '' --arg targets $'proxy\npool' --arg reserved direct
+parity 'profile targets of My rules and reserved tags' '{"locked":[],"mode":"fake-ip","mode_source":null,"fake_enabled":false,"direct_domains":null,"sniff":"0","dns":"","provider":{},"overrides":0,"targets":["proxy","pool"],"sniff_skipped_targets":[],"reserved":["direct"],"provider_lists":false}' build profile --arg mode fake-ip --arg dns '' --arg provider '' --arg overrides '' --arg targets $'proxy\npool' --arg reserved direct

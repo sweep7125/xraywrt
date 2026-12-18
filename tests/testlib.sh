@@ -5,7 +5,8 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 XRAYWRT_LIB_DIR="${XRAYWRT_LIB_DIR:-$ROOT_DIR/rootfs/usr/lib/xraywrt}"
 export XRAYWRT_LIB_DIR
-export PATH="$ROOT_DIR/rootfs/usr/bin:$PATH"
+# tests/bin/date pins the hour so nothing depends on when the suite runs.
+export PATH="$ROOT_DIR/tests/bin:$ROOT_DIR/rootfs/usr/bin:$PATH"
 
 XRAY_TEST_ASSETS="${XRAY_TEST_ASSETS:-/usr/local/share/xray-test}"
 
@@ -55,20 +56,12 @@ assert_file_not_contains() {
 	local needle="$2"
 	local message="$3"
 
+	[ -f "$file" ] || fail "$message: $file missing or not a regular file"
 	if grep -qF -- "$needle" "$file"; then
 		fail "$message"
+	else
+		[ "$?" -eq 1 ] || fail "$message: could not search $file"
 	fi
-}
-
-assert_symlink_target() {
-	local path="$1"
-	local expected="$2"
-	local message="$3"
-	local actual
-
-	[[ -L "$path" ]] || fail "$message: '$path' not symlink"
-	actual="$(readlink "$path")"
-	[[ "$actual" == "$expected" ]] || fail "$message: expected '$expected', got '$actual'"
 }
 
 # xray_test_bin <suite>: the pinned Go Xray of Dockerfile.test in
@@ -97,20 +90,9 @@ source_install_lib() {
 	rmdir "${fixture_path%/*}"
 }
 
-strip_xraywrt_cli_bootstrap() {
-	sed '/^check_required_file \/lib\/functions\.sh$/,/^unset XRAYWRT_HELPERS_AUTOLOAD$/d' \
-		"$ROOT_DIR/rootfs/usr/bin/xraywrt"
-}
-
-source_xraywrt_cli_lib() {
-	local fixture_path
-	fixture_path="$(make_temp_dir)/xraywrt.sh"
-	strip_xraywrt_cli_bootstrap |
-		sed '/^[[:space:]]*case "\$1" in$/,$d' >"$fixture_path"
-	# shellcheck disable=SC1090
-	source "$fixture_path"
-	rm -f "$fixture_path"
-	rmdir "${fixture_path%/*}"
+# The CLI as installed: its bootstrap loads modules from $XRAYWRT_LIB_DIR.
+xraywrt_cli_copy() {
+	cat "$ROOT_DIR/rootfs/usr/bin/xraywrt"
 }
 
 source_init_xraywrt_lib() {
@@ -164,6 +146,14 @@ delete)
 show)
 	grep "^${1:-}" "$FAKE_UCI_DB" || true
 	;;
+del_list)
+	name="${1%%=*}"
+	awk -v k="$name=" -v item="${1#*=}" '
+		index($0, k) != 1 { print; next }
+		{ sub(/^[^=]*=/, ""); for (i=1; i<=NF; i++) if ($i != item) out = out (out ? " " : "") $i; if (out) print k out }
+	' "$FAKE_UCI_DB" >"$FAKE_UCI_DB.tmp"
+	mv "$FAKE_UCI_DB.tmp" "$FAKE_UCI_DB"
+	;;
 add_list)
 	name="${1%%=*}"
 	old="$(awk -v k="$name=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$FAKE_UCI_DB")"
@@ -184,9 +174,21 @@ LOGGER
 	export PATH="$dir/bin:$PATH"
 }
 
+# wait_until <tries> <command...>: poll every 20 ms; the status of the last try.
+wait_until() {
+	local tries="$1" i
+
+	shift
+	for ((i = 0; i < tries; i++)); do
+		"$@" && return 0
+		sleep 0.02
+	done
+	"$@"
+}
+
 # Hold a kernel flock independently of the implementation under test.
 start_runtime_lock_holder() {
-	local lock="$1" ready="$2" i
+	local lock="$1" ready="$2"
 
 	rm -f "$ready"
 	RUNTIME_LOCK_FILE="$lock" ash -c '
@@ -197,11 +199,7 @@ start_runtime_lock_holder() {
 		exec sleep 300
 	' ash "$ready" &
 	LOCK_HOLDER_PID=$!
-	for i in {1..100}; do
-		[ ! -f "$ready" ] || return 0
-		sleep 0.02
-	done
-	fail "runtime lock holder did not become ready"
+	wait_until 100 test -f "$ready" || fail "runtime lock holder did not become ready"
 }
 
 # The active subscription as a UCI section (settings.subscription names it).
@@ -231,6 +229,7 @@ setup_runtime_paths() {
 	local dir="$1"
 
 	XRAY_CONFIG="$dir/source.json"
+	XRAY_DEFAULT_CONFIG="$ROOT_DIR/rootfs/opt/xraywrt/config.json"
 	PROFILE_FILE="$dir/profile"
 	XRAY_SHARE_DIR="$dir/share"
 	XRAY_SUBS_DIR="$dir/subs"
@@ -243,10 +242,14 @@ setup_runtime_paths() {
 	PKG_PERSIST_DIR="$dir/persist"
 	PKG_TMP_DIR="$dir/tmp"
 	PKG_STATE_DIR="$dir/run"
+	# Parallel fixtures must not contend on the shared runtime lock.
+	RUNTIME_LOCK_FILE="$PKG_STATE_DIR/runtime.flock"
+	PREPARE_RETRY_WAIT=0
 	HEALTH_FILE="$PKG_STATE_DIR/health"
 	DEGRADED_FILE="$PKG_STATE_DIR/degraded"
 	OBSERVATORY_FILE="$PKG_STATE_DIR/observatory"
 	LAST_ERROR_FILE="$PKG_STATE_DIR/last_error"
+	SUBSCRIPTION_ERROR_FILE="$PKG_STATE_DIR/subscription.error"
 	APPLY_WARNING_FILE="$PKG_STATE_DIR/apply_warning"
 	CONFIG_INVALID_FILE="$PKG_STATE_DIR/config.invalid"
 	CORE_VERSION_CACHE="$PKG_STATE_DIR/core.version"
@@ -256,6 +259,7 @@ setup_runtime_paths() {
 	RESTART_RESULT_FILE="$PKG_STATE_DIR/restart.result"
 	USER_STOP_FILE="$PKG_STATE_DIR/stopped"
 	CONFIG_TESTED_FILE="$PKG_STATE_DIR/config.tested"
+	CONFIG_REJECTED_FILE="$PKG_STATE_DIR/config.rejected"
 	CONFIG_OK_FILE="$PKG_STATE_DIR/config.ok"
 	CONFIG_ERR_FILE="$PKG_STATE_DIR/config.err"
 	NFT_APPLIED_FILE="$dir/nft.applied"
@@ -267,6 +271,14 @@ setup_runtime_paths() {
 	printf '0\n' >"$ROUTE_PROC_ROOT/sys/net/ipv6/conf/all/disable_ipv6"
 	printf '0\n' >"$ROUTE_PROC_ROOT/sys/net/ipv6/conf/lo/disable_ipv6"
 	mkdir -p "$PKG_STATE_DIR" "$PKG_TMP_DIR" "$PKG_PERSIST_DIR"
+}
+
+setup_list_paths() {
+	LIST_DIR="$1/lst"
+	RULES_FILE="$LIST_DIR/rules.txt"
+	SRC_LIST_FILE="$LIST_DIR/src.txt"
+	DIRECT_SRC_LIST_FILE="$LIST_DIR/direct_src.txt"
+	POLICY_CACHE_DIR="$1/cache"
 }
 
 # Evaluate package defines with GNU make, without loading the SDK build system.

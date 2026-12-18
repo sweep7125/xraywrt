@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
-# core_channel=pkgcore (spec 4.5): the xraywrt-core package from the latest
-# separate core release, sha256 from the API digest (or SHA256SUMS-core without
-# the API), apk add --allow-untrusted;
-# normal and tight-flash path with the old .apk as rollback; refusals of
-# core-check.
-
-# shellcheck disable=SC2030,SC2031,SC2154 # subshell stubs; tmpdir and asset_* come from core_fixture.sh
+# Verified package staging, tight flash, rollback and readiness.
+# shellcheck disable=SC2030,SC2031,SC2154 # subshell stubs; tmpdir comes from core_fixture.sh
 set -euo pipefail
 source "$(dirname "$0")/testlib.sh"
 source "$(dirname "$0")/core_fixture.sh"
@@ -28,6 +23,7 @@ cat >"$tmpdir/apk-bin/apk" <<'APK'
 d="$APK_TEST_DIR"
 echo "apk $*" >>"$d/apk.log"
 case "$1" in
+version) [ "$3" = "$4" ] && echo '=' || echo '<' ;;
 extract)
 	[ "$2" = --allow-untrusted ] && [ "$3" = --destination ] || exit 2
 	mkdir -p "$4/opt/xraywrt/bin"
@@ -43,7 +39,10 @@ add)
 	[ ! -e "$APK_TEST_BIN" ] || [ -f "$d/apk.installed" ] || { echo "ERROR: xraywrt-core-$v: trying to overwrite opt/xraywrt/bin/xray" >&2; exit 1; }
 	tail -n +3 "$3" >"$APK_TEST_BIN" && chmod 755 "$APK_TEST_BIN"
 	[ "${APK_ADD_MISMATCH:-}" != "$v" ] || sed -i "s/version)/version) echo Xray xcore-0.0.1; exit 0;; #/" "$APK_TEST_BIN"
+	[ "${APK_REV_MISMATCH:-}" != "$v" ] || v="${v%-r*}-r9"
 	echo "$v" >"$d/apk.installed"
+	[ "${APK_POST_SPACE:-}" != "$v" ] || { echo "ERROR: $3: No space left on device" >&2; exit 1; }
+	[ "${APK_POST_FAIL:-}" != "$v" ] || exit 1
 	;;
 del) [ "${APK_DEL_FAIL:-0}" = 0 ] || exit 1; [ "$2" = xraywrt-core ] && rm -f "$APK_TEST_BIN" "$d/apk.installed" ;;
 *) exit 2 ;;
@@ -53,15 +52,23 @@ chmod 755 "$tmpdir/apk-bin/apk"
 # Spec 4.5: the pkgcore asset follows the package architecture DISTRIB_ARCH.
 OPENWRT_RELEASE_FILE="$tmpdir/openwrt_release"
 arch_is() { printf "DISTRIB_ARCH='%s'\n" "$1" >"$OPENWRT_RELEASE_FILE"; }
+# Package architecture is kept exactly, never mapped to a Go release suffix.
+for arch in aarch64_cortex-a53 aarch64_generic aarch64_cortex-a72 aarch64_cortex-a76 x86_64 mipsel_24kc; do
+	arch_is "$arch"
+	assert_eq "$arch" "$(openwrt_arch)" "exact package architecture $arch"
+done
+rm -f "$OPENWRT_RELEASE_FILE"
+assert_eq '' "$(openwrt_arch)" 'missing architecture does not invent a fallback'
+pass 'exact package architecture without alternate-core fallback'
 arch_is aarch64_cortex-a53
 PATH="$tmpdir/apk-bin:$PATH"
 pkg_installed_names() { [ ! -f "$tmpdir/apk.installed" ] || echo xraywrt-core; }
 # The apk database (pkg.sh): the stub's one package and its version.
-pkg_version() { [ "$1" != xraywrt-core ] || [ ! -f "$tmpdir/apk.installed" ] || cat "$tmpdir/apk.installed"; }
+pkg_version() { if [ "$1" = luci-app-xraywrt ]; then echo 1.0.0-r1; fi; [ "$1" != xraywrt-core ] || [ ! -f "$tmpdir/apk.installed" ] || cat "$tmpdir/apk.installed"; }
 
 repo_url=https://github.com/sweep7125/xraywrt-core/releases/download
 legacy_url=https://github.com/sweep7125/xraywrt/releases/download
-new_version=0.25.1-r1 old_version=0.23.0-r1 release_tag=v0.2.0
+new_version=0.25.1-r1 old_version=0.23.0-r1 release_tag=v0.25.1
 new_asset="xraywrt-core_${new_version}_aarch64_cortex-a53.apk"
 old_asset="xraywrt-core_${old_version}_aarch64_cortex-a53.apk"
 make_core "$tmpdir/pkgcore-core" pkgcore
@@ -79,40 +86,34 @@ new_sha="$(sha256sum "$tmpdir/new.apk" | cut -d' ' -f1)"
 new_size="$(wc -c <"$tmpdir/new.apk" | tr -d ' ')"
 old_sha="$(sha256sum "$tmpdir/old.apk" | cut -d' ' -f1)"
 old_size="$(wc -c <"$tmpdir/old.apk" | tr -d ' ')"
-release_digest="sha256:$new_sha"
 old_available=1
-pkgcore_sums="$new_sha  xraywrt-core_0.25.1-r1_aarch64_generic.apk
-$new_sha  $new_asset
-$new_sha  xraywrt-core_0.25.1-r1_x86_64.apk
-$new_sha  luci-app-xraywrt.apk"
+load_modules update.sh
+settings_load() { :; }
+UPDATE_CHANNEL=stable
+UPDATE_MANIFEST="$tmpdir/manifest"
+UPDATE_STATE="$tmpdir/update.json"
+UPDATE_CORE=$new_version
+signed_pair() {
+	jq -n --arg v "$1" --arg url "$repo_url/$release_tag/$new_asset" --arg sha "$new_sha" '
+	{urls:[$url],sha256:$sha} as $a | {schema:1,published:1,channel:"stable",
+	app:{version:"1.0.0-r1",revoked:[],assets:{"luci-app-xraywrt":$a}},
+	core:{version:$v,revoked:[],assets:{"aarch64_cortex-a53":$a}}}' >"$tmpdir/manifest"
+}
+signed_pair "$new_version"
+usign() { :; }
 # Body routes: NEW_DOWN=1 fails github.com for the new .apk; gh-proxy.com
 # serves a bad body, ghproxy.net the real one.
 http_fetch() {
 	echo "$1" >>"$tmpdir/fetch.log"
 	case "$1" in
+	*stable-v1.json*) cp "$tmpdir/manifest" "$2" ;;
+	"https://assets.test/core.apk") cp "$tmpdir/old.apk" "$2" ;;
 	"https://gh-proxy.com/$repo_url/"*) echo bad >"$2" ;;
 	"https://ghproxy.net/$repo_url/$release_tag/$new_asset") cat "$tmpdir/new.apk" >"$2" ;;
-	"$repo_url/$release_tag/SHA256SUMS-core")
-		[ -z "${SUMS_ERROR:-}" ] || { FETCH_ERROR="$SUMS_ERROR"; return 1; }
-		printf '%s\n' "$pkgcore_sums" >"$2"
-		;;
-	https://api.github.com/repos/sweep7125/xraywrt-core/releases/latest)
-		[ -z "${API_ERROR:-}" ] || { FETCH_ERROR="$API_ERROR"; return 1; }
-		jq -nc --arg t "$release_tag" --arg d "$release_digest" --argjson s "$new_size" --arg n "$new_asset" --arg u "${NEW_URL:-$repo_url/$release_tag/$new_asset}" '{tag_name: $t, assets: [
-			{name: "luci-app-xraywrt.apk", browser_download_url: "https://example.com/luci-app-xraywrt.apk", digest: "sha256:00", size: 1},
-			{name: "xraywrt-core_0.25.1-r1_aarch64_generic.apk", browser_download_url: "https://example.com/generic.apk", digest: $d, size: $s},
-			{name: $n, browser_download_url: $u, digest: (if $d == "" then null else $d end), size: $s},
-			{name: "xraywrt-core_0.25.1-r1_x86_64.apk", browser_download_url: "https://example.com/x86_64.apk", digest: $d, size: $s}]}' >"$2"
-		;;
 	"$repo_url/$release_tag/$new_asset") [ "${NEW_DOWN:-0}" = 0 ] || { FETCH_ERROR=network; return 1; }; cat "$tmpdir/new.apk" >"$2" ;;
 	"$legacy_url/v0.1.0/$old_asset"|"$repo_url/v0.1.0/$old_asset") [ "$old_available" = 1 ] || { FETCH_ERROR=http_404; return 1; }; cat "$tmpdir/old.apk" >"$2" ;;
 	*) FETCH_ERROR=http_404; return 1 ;;
 	esac
-}
-github_latest_tag() {
-	echo "redirect $1" >>"$tmpdir/fetch.log"
-	[ -n "${REDIRECT_TAG-$release_tag}" ] || return 1
-	echo "${REDIRECT_TAG-$release_tag}"
 }
 # Service stubs (as the low-flash tests): start succeeds when the core on
 # flash carries $ready_with.
@@ -165,6 +166,14 @@ for invalid in '"evil/repo"' '""' 'null'; do
  assert_false 'invalid origin never fetched' test -e "$tmpdir/fetch.log"
 done
 pass 'rollback origin allowlist and legacy default'
+install_old_pkg
+jq '.asset="core.apk" | .urls="https://assets.test/core.apk"' "$tmpdir/old.json" >"$CORE_JSON_FILE"
+core_pkg_old_fetch || fail "manifest filename: $CORE_OLD_ERROR"
+jq '.urls="http://assets.test/core.apk"' "$CORE_JSON_FILE" >"$tmpdir/r" && mv "$tmpdir/r" "$CORE_JSON_FILE"
+reset_logs
+assert_false 'invalid saved URL' core_pkg_old_fetch
+assert_false 'invalid saved URL never fetched' test -e "$tmpdir/fetch.log"
+pass 'manifest rollback accepts arbitrary apk names but only verified URL syntax'
 
 # A manual APK upgrade can leave the rollback record pointing at an older core.
 install_old_pkg
@@ -175,7 +184,7 @@ assert_false 'stale rollback APK never fetched' test -e "$tmpdir/fetch.log"
 pass 'stale rollback record refused before downloading'
 
 # Candidate rejection must precede package mutation, even with a stopped service.
-export VERSION_LINE='Xray 26.11.1 xcore-0.25.1 (rust linux/aarch64)'
+export VERSION_LINE='xcore 0.25.1 (Xray 26.11.1 compatible) (rust linux/aarch64)'
 for state in 0 1; do
 	install_old_pkg
 	running="$state"
@@ -198,100 +207,111 @@ assert_old_pkg_kept 'normal unavailable rollback'
 assert_false 'rollback refusal never changes service' test -e "$tmpdir/svc.log"
 assert_false 'rollback refusal never mutates package' grep -qE '^apk (add|del)' "$tmpdir/apk.log"
 pass 'normal update requires rollback before replacement'
+for run in nightly update revoked; do
+	install_old_pkg
+	old_available=0
+	signed_pair "$new_version"
+	if [[ $run == nightly ]]; then
+		assert_false 'nightly needs the rollback copy' package_update nightly >/dev/null 2>&1
+		assert_old_pkg_kept 'nightly unavailable rollback'
+		continue
+	fi
+	op=update
+	if [[ $run == revoked ]]; then
+		op=nightly
+		jq --arg v "$old_version" '.core.revoked=[$v]' "$tmpdir/manifest" >"$tmpdir/r" && mv "$tmpdir/r" "$tmpdir/manifest"
+	fi
+	(
+		warn() { echo "$*" >>"$tmpdir/warn.log"; }
+		package_update "$op" | jq -e '.updated and .warnings==["The core was updated without a backup copy of the previous one. [E:core_no_backup]"]' >/dev/null
+	)
+	assert_eq "$new_version" "$(cat "$tmpdir/apk.installed")" "$run installs without the rollback copy"
+	assert_file_contains "$tmpdir/warn.log" 'installing without a rollback copy' "$run warns"
+	rm "$tmpdir/warn.log" "$UPDATE_STATE"
+done
+signed_pair "$new_version"
+pass 'rollback download failure blocks only a nightly update of a non-revoked core'
 
 install_old_pkg
-if VERSION_LINE='Xray 26.11.1 xcore-0.23.0 (rust linux/aarch64)' core_update 2>/dev/null; then fail 'mislabeled package binary accepted'; fi
+if VERSION_LINE='xcore 0.23.0 (Xray 26.11.1 compatible) (rust linux/aarch64)' core_update 2>/dev/null; then fail 'mislabeled package binary accepted'; fi
 assert_old_pkg_kept 'mismatched XrayWRT core version'
 pass 'package marker must match release package version'
 
-# Release lookup: asset xraywrt-core_<version>_<DISTRIB_ARCH>.apk, API digest only.
-core_pkg_resolve || fail "resolve: $CORE_ERROR"
-assert_eq "$release_tag:$new_asset:$new_version:$new_sha:$new_size" "$CORE_TAG:$CORE_ASSET:$CORE_PKG_VERSION:$CORE_SHA256:$CORE_SIZE" 'release, asset, version, sha256, size'
-assert_eq "$repo_url/$release_tag/$new_asset" "$CORE_URL" 'asset URL'
-arch_is x86_64; core_pkg_resolve || fail "resolve x86_64: $CORE_ERROR"
-assert_eq xraywrt-core_0.25.1-r1_x86_64.apk "$CORE_ASSET" 'asset of DISTRIB_ARCH'
-arch_is aarch64_generic; core_pkg_resolve || fail "resolve aarch64_generic: $CORE_ERROR"
-assert_eq xraywrt-core_0.25.1-r1_aarch64_generic.apk "$CORE_ASSET" 'each aarch64 package architecture has its own asset'
-arch_is cortex-a53; if core_pkg_resolve; then fail 'asset of a longer architecture accepted'; fi
-assert_eq "The core is not available for this router (cortex-a53); the current core is kept. [E:core_arch|cortex-a53]" "$CORE_ERROR" 'architecture matched whole, not as a suffix'
-arch_is mipsel_24kc; if core_pkg_resolve; then fail 'missing arch asset accepted'; fi
-assert_eq "The core is not available for this router (mipsel_24kc); the current core is kept. [E:core_arch|mipsel_24kc]" "$CORE_ERROR" 'no package for the arch'
-arch_is aarch64_cortex-a53
-if release_digest='' core_pkg_resolve; then fail 'package without digest accepted'; fi
-assert_eq "release sweep7125/xraywrt-core@v0.2.0 publishes no sha256 for $new_asset [E:core_no_checksum|release sweep7125/xraywrt-core@v0.2.0 publishes no sha256 for $new_asset]" "$CORE_ERROR" 'digest required'
-NEW_URL="http://example.com/$new_asset" core_pkg_resolve || fail "untrusted API URL should be ignored: $CORE_ERROR"
-assert_eq "$repo_url/$release_tag/$new_asset" "$CORE_URL" 'canonical HTTPS asset URL'
-if API_ERROR=http_401 core_pkg_resolve; then fail 'API failure accepted'; fi
-assert_eq 'cannot read the latest release of sweep7125/xraywrt-core (GitHub API: http_401) [E:core_download|cannot read the latest release of sweep7125/xraywrt-core (GitHub API: http_401)]' "$CORE_ERROR" 'other API errors: no fallback'
-if API_ERROR=http_404 core_pkg_resolve; then fail 'no release accepted'; fi
-assert_eq 'release sweep7125/xraywrt-core has no releases (GitHub API: http_404)' "$CORE_ERROR" 'no releases'
-pass 'pkgcore release lookup'
+install_old_pkg
+if UPDATE_CORE=0.25.1-r2 core_update 2>/dev/null; then fail 'wrong apk revision accepted'; fi
+assert_false 'wrong revision rejected before extraction' grep -q '^apk extract' "$tmpdir/apk.log"
+assert_old_pkg_kept 'wrong revision'
+pass 'full apk revision checked before staging'
 
-# API unavailable (spec 4.5): tag from the github.com redirect, sha256 from
-# the release's SHA256SUMS-core on github.com, size unknown.
-for err in network http_403 http_429 http_502; do
-	rm -f "$tmpdir/fetch.log"
-	API_ERROR="$err" core_pkg_resolve || fail "fallback on $err: $CORE_ERROR"
-	assert_eq "$release_tag:$new_asset:$new_version:$new_sha:" "$CORE_TAG:$CORE_ASSET:$CORE_PKG_VERSION:$CORE_SHA256:$CORE_SIZE" "fallback on $err"
-	assert_eq "$repo_url/$release_tag/$new_asset" "$CORE_URL" "fallback asset URL ($err)"
+for fault in APK_ADD_MISMATCH APK_REV_MISMATCH APK_POST_FAIL APK_ADD_FAIL APK_POST_SPACE; do
+	install_old_pkg
+	running=0
+	rm -f "$UPDATE_STATE"
+	export "$fault=$new_version"
+	assert_false "$fault" package_update nightly >/dev/null
+	unset "$fault"
+	assert_old_pkg_kept "$fault"
+	if [[ $fault == APK_ADD_FAIL || $fault == APK_POST_SPACE ]]; then
+		package_update nightly | jq -e '.updated' >/dev/null
+	else
+		package_update nightly | jq -e '.skipped=="core 0.25.1-r1"' >/dev/null
+	fi
 done
-assert_eq "https://api.github.com/repos/sweep7125/xraywrt-core/releases/latest
-redirect sweep7125/xraywrt-core
-$repo_url/$release_tag/SHA256SUMS-core" "$(cat "$tmpdir/fetch.log")" 'API, redirect, SHA256SUMS-core from github.com only'
-export API_ERROR=http_403
-arch_is x86_64; core_pkg_resolve || fail "fallback x86_64: $CORE_ERROR"
-assert_eq xraywrt-core_0.25.1-r1_x86_64.apk "$CORE_ASSET" 'fallback: line of DISTRIB_ARCH'
-arch_is aarch64_generic; core_pkg_resolve || fail "fallback aarch64_generic: $CORE_ERROR"
-assert_eq xraywrt-core_0.25.1-r1_aarch64_generic.apk "$CORE_ASSET" 'fallback: own aarch64 line'
-arch_is mipsel_24kc; if core_pkg_resolve; then fail 'fallback: missing arch accepted'; fi
-assert_eq "The core is not available for this router (mipsel_24kc); the current core is kept. [E:core_arch|mipsel_24kc]" "$CORE_ERROR" 'fallback: no line for the arch'
-arch_is 64; if core_pkg_resolve; then fail 'fallback: arch suffix of another arch accepted'; fi
-arch_is aarch64_cortex-a53
-if pkgcore_sums="$pkgcore_sums
-$old_sha  $old_asset" core_pkg_resolve; then fail 'fallback: two lines accepted'; fi
-assert_eq "release sweep7125/xraywrt-core@v0.2.0 lists more than one xraywrt-core_<version>_aarch64_cortex-a53.apk in SHA256SUMS-core" "$CORE_ERROR" 'fallback: one line only'
-if pkgcore_sums="$new_sha  xraywrt-core_1/../x_aarch64_cortex-a53.apk" core_pkg_resolve; then fail 'fallback: bad version accepted'; fi
-assert_eq 'release sweep7125/xraywrt-core@v0.2.0 has an invalid package version in xraywrt-core_1/../x_aarch64_cortex-a53.apk' "$CORE_ERROR" 'fallback: version checked'
-if pkgcore_sums="nothex  $new_asset" core_pkg_resolve; then fail 'fallback: bad hash accepted'; fi
-assert_eq "release sweep7125/xraywrt-core@v0.2.0 publishes no sha256 for $new_asset [E:core_no_checksum|release sweep7125/xraywrt-core@v0.2.0 publishes no sha256 for $new_asset]" "$CORE_ERROR" 'fallback: sha256 checked'
-if SUMS_ERROR=http_404 core_pkg_resolve; then fail 'fallback without SHA256SUMS-core accepted'; fi
-assert_eq 'release sweep7125/xraywrt-core@v0.2.0 has no SHA256SUMS-core (http_404); GitHub API unavailable (http_403): retry later' "$CORE_ERROR" 'fallback: no SHA256SUMS-core'
-if REDIRECT_TAG='' core_pkg_resolve; then fail 'fallback without the redirect accepted'; fi
-assert_eq 'cannot reach GitHub (API: http_403) [E:core_download|cannot reach GitHub (API: http_403)]' "$CORE_ERROR" 'fallback: GitHub unreachable'
-if REDIRECT_TAG='v1/../x' core_pkg_resolve; then fail 'fallback: bad tag accepted'; fi
-assert_eq 'release sweep7125/xraywrt-core has no valid release tag' "$CORE_ERROR" 'fallback: tag checked'
-unset API_ERROR
-pass 'pkgcore release lookup without the API'
+pass 'core rollback suppresses deterministic faults but retries space errors'
 
 # First install: no core, the package goes in, core.json describes it.
 running=0
 rm -f "$XRAY_BIN" "$CORE_JSON_FILE" "$tmpdir/apk.installed"
 reset_logs
 core_update || fail "first install: $CORE_ERROR"
-assert_eq "1:1:0:$new_version" "$CORE_UPDATED:$CORE_VERIFIED:$CORE_RESTARTED:$CORE_VERSION" 'first install state'
 assert_true 'package core installed' cmp -s "$tmpdir/pkgcore-core" "$XRAY_BIN"
 assert_file_contains "$tmpdir/apk.log" "apk add --allow-untrusted $CORE_TMP_DIR/new.apk" 'apk add --allow-untrusted'
 jq -e --arg a "$new_asset" --arg s "$new_sha" --argjson z "$new_size" --arg v "$new_version" \
-	'(keys | sort) == ["asset","installed_at","repo","sha256","size","source","tag","version"] and .tag == "v0.2.0" and .asset == $a and .sha256 == $s and .size == $z and .version == $v and .source == "package" and .repo == "sweep7125/xraywrt-core"' \
+	'(keys | sort) == ["asset","installed_at","repo","sha256","size","source","tag","urls","version"] and .tag == "v0.25.1" and .asset == $a and .sha256 == $s and .size == $z and .version == $v and .source == "package" and .repo == "sweep7125/xraywrt-core"' \
 	"$CORE_JSON_FILE" >/dev/null || fail "package core.json: $(cat "$CORE_JSON_FILE")"
 assert_false 'stopped service: no service calls' test -e "$tmpdir/svc.log"
 assert_false 'RAM stage removed' test -e "$CORE_TMP_DIR"
 reset_logs
 core_update || fail "up to date: $CORE_ERROR"
-assert_eq "0:$new_version" "$CORE_UPDATED:$CORE_VERSION" 'same package version is a no-op'
 assert_false 'up to date: no download' grep -q "$new_asset" "$tmpdir/fetch.log"
 pass 'pkgcore first install and up to date'
 
 # A package added by hand at the current version has no core.json: write it, so the next update has a rollback source.
 rm -f "$CORE_JSON_FILE"
 reset_logs
-core_update || fail "up to date without core.json: $CORE_ERROR"
-assert_eq "0:$new_version" "$CORE_UPDATED:$CORE_VERSION" 'up to date without core.json: still a no-op'
-assert_false 'up to date without core.json: no download' grep -q "$new_asset" "$tmpdir/fetch.log"
+(
+	atomic_write() { return 1; }
+	assert_false 'adoption without a rollback record' package_update update-check >/dev/null
+	assert_false 'failed adoption cleans staging' test -e "$CORE_TMP_DIR"
+)
+assert_false 'failed adoption has no record' test -f "$CORE_JSON_FILE"
+reset_logs
+package_update update-check >/dev/null || fail "adoption check"
+assert_false 'adoption downloads no package' grep -q "$new_asset" "$tmpdir/fetch.log"
 assert_false 'up to date without core.json: apk untouched' grep -qE '^apk (add|del)' "$tmpdir/apk.log"
-jq -e --arg a "$new_asset" --arg s "$new_sha" --argjson z "$new_size" --arg v "$new_version" \
-	'(keys | sort) == ["asset","installed_at","repo","sha256","size","source","tag","version"] and .tag == "v0.2.0" and .asset == $a and .sha256 == $s and .size == $z and .version == $v and .source == "package" and .repo == "sweep7125/xraywrt-core"' \
+jq -e --arg a "$new_asset" --arg s "$new_sha" --arg v "$new_version" \
+	'(keys | sort) == ["asset","installed_at","repo","sha256","size","source","tag","urls","version"] and .tag == "v0.25.1" and .asset == $a and .sha256 == $s and .size == null and .version == $v and .source == "package" and .repo == "sweep7125/xraywrt-core"' \
 	"$CORE_JSON_FILE" >/dev/null || fail "core.json written for the installed package: $(cat "$CORE_JSON_FILE" 2>&1)"
+pass 'adoption records the installed package without downloading it'
+# The adopted record has no size: the rollback copy is verified by SHA-256 and capped by free RAM.
+install_old_pkg
+jq '.size=null' "$tmpdir/old.json" >"$CORE_JSON_FILE"
+mkdir -p "$CORE_TMP_DIR"
+core_pkg_old_fetch || fail "rollback without size: $CORE_OLD_ERROR"
+assert_true 'rollback copy without size' cmp -s "$tmpdir/old.apk" "$CORE_TMP_DIR/old.apk"
+(
+	core_fetch_verified() { echo "$3:$5" >"$tmpdir/limit"; }
+	core_pkg_old_fetch
+	assert_eq "$CORE_ASSET_MAX_BYTES:" "$(cat "$tmpdir/limit")" 'rollback copy capped at the asset maximum'
+	printf 'MemAvailable:   16388 kB\n' >"$MEMINFO_FILE"
+	core_pkg_old_fetch
+	assert_eq 4096: "$(cat "$tmpdir/limit")" 'rollback copy capped by free RAM'
+	printf 'MemAvailable:   16384 kB\n' >"$MEMINFO_FILE"
+	assert_false 'no RAM for the rollback copy' core_pkg_old_fetch
+)
+printf 'MemAvailable:   200000 kB\n' >"$MEMINFO_FILE"
+rm -rf "$CORE_TMP_DIR"
+apk add --allow-untrusted "$tmpdir/new.apk"
 # An existing record is left alone.
 printf '{"source":"package","tag":"keep"}\n' >"$CORE_JSON_FILE"
 core_update || fail "up to date with core.json: $CORE_ERROR"
@@ -302,7 +322,7 @@ core_update || fail "same version after tag move: $CORE_ERROR"
 assert_eq '{"source":"package","tag":"keep"}' "$(cat "$CORE_JSON_FILE")" 'tag move does not rewrite legacy record'
 assert_false 'tag move does not reinstall' grep -qE '^apk (add|del)' "$tmpdir/apk.log"
 assert_false 'tag move does not download package' grep -q "$new_asset" "$tmpdir/fetch.log"
-release_tag=v0.2.0
+release_tag=v0.25.1
 pass 'same-version package without core.json gets its record'
 
 # Real apk add at the same version is a no-op, even with a missing binary.
@@ -312,7 +332,7 @@ running=1
 reset_logs
 core_update || fail "same-version repair: $CORE_ERROR"
 assert_true 'same-version repair restores binary' cmp -s "$tmpdir/pkgcore-core" "$XRAY_BIN"
-assert_eq "1:1:$new_version" "$CORE_UPDATED:$running:$(cat "$tmpdir/apk.installed")" 'repair reports success only with installed core'
+assert_eq "1:$new_version" "$running:$(cat "$tmpdir/apk.installed")" 'repair reports success only with installed core'
 assert_eq "apk del xraywrt-core
 apk add --allow-untrusted $CORE_TMP_DIR/new.apk" "$(grep -E '^apk (add|del)' "$tmpdir/apk.log")" 'repair forces remove then add'
 pass 'same-version package repair restores missing binary'
@@ -323,7 +343,6 @@ reset_logs
 if APK_ADD_FAIL="$new_version" core_update 2>/dev/null; then fail 'failed repair accepted'; fi
 assert_file_contains "$tmpdir/apk.log" "apk add --allow-untrusted $CORE_TMP_DIR/old.apk" 'repair rollback re-adds the staged package'
 case "$CORE_ERROR" in *'[E:core_restore'*) ;; *) fail "repair rollback code: $CORE_ERROR" ;; esac
-assert_eq 0 "$CORE_UPDATED" 'failed repair never reports success'
 pass 'failed same-version repair uses the staged rollback'
 
 install_old_pkg
@@ -331,14 +350,12 @@ running=0
 if APK_ADD_MISMATCH="$new_version" core_update 2>/dev/null; then fail 'post-install version mismatch accepted'; fi
 assert_old_pkg_kept 'post-install version mismatch'
 assert_eq 0 "$running" 'post-install mismatch preserves stopped state'
-assert_eq 0 "$CORE_UPDATED" 'post-install mismatch never reports update success'
 pass 'post-install version mismatch rolls back'
 
 
 # Normal path: apk add over the old package, restart, readiness.
 install_old_pkg
 core_update || fail "normal update: $CORE_ERROR"
-assert_eq '1:1' "$CORE_UPDATED:$CORE_RESTARTED" 'normal path restarts the service itself'
 assert_eq $'stop\nstart pkgcore' "$(cat "$tmpdir/svc.log")" 'restart waits for the new core'
 assert_eq "apk add --allow-untrusted $CORE_TMP_DIR/new.apk" "$(grep -E '^apk (add|del)' "$tmpdir/apk.log")" 'normal path: apk add over the old package'
 assert_file_contains "$tmpdir/apk.log" "apk adbdump $CORE_TMP_DIR/new.apk" 'installed-size from the package metadata'
@@ -348,7 +365,9 @@ pass 'pkgcore normal path'
 
 # Init distinguishes updater control from a user Stop; an updater start cannot clear Stop.
 (
- eval "$(sed -n '/^start_service() {/,/^}/p; /^stop_service() {/,/^}/p' "$ROOT_DIR/rootfs/etc/init.d/xraywrt")"
+ source_init_xraywrt_lib
+ setup_runtime_paths "$tmpdir/init"
+ SKIP_START_FILE="$tmpdir/init/skip-start"
  rm -f "$USER_STOP_FILE" "$SKIP_START_FILE"
  XRAYWRT_UPDATE_CONTROL=1 stop_service
  assert_false 'internal stop does not set user intent' test -e "$USER_STOP_FILE"
@@ -360,35 +379,10 @@ pass 'pkgcore normal path'
 )
 pass 'init distinguishes updater control from user Stop'
 
-# The service may become running during installation, requiring the outer fallback.
-install_old_pkg
 (
- eval "$(sed -n '/^start_service() {/,/^}/p; /^stop_service() {/,/^}/p' "$ROOT_DIR/rootfs/etc/init.d/xraywrt")"
- eval "real_$(declare -f pkg_install_file)"
- pkg_install_file() { real_pkg_install_file "$@" && : >"$tmpdir/fallback-running"; }
- service_running() { [ -f "$tmpdir/fallback-running" ]; }
- XRAYWRT_CLI=/bin/true
- procd_open_instance() { : >"$tmpdir/fallback-started"; }
- procd_set_param() { :; }
- procd_close_instance() { :; }
- function /etc/init.d/xraywrt {
-  [ "$1" = restart ] || return 1
-  XRAYWRT_UPDATE_CONTROL='' stop_service
-  : >"$tmpdir/fallback-dispatched"
-  stop_service
-  start_service
- }
- rm -f "$USER_STOP_FILE" "$SKIP_START_FILE" "$tmpdir/fallback-running" "$tmpdir/fallback-started" "$tmpdir/fallback-dispatched"
- result="$(core_update_locked)" || fail 'fallback update failed'
- assert_true 'fallback restart was dispatched' test -f "$tmpdir/fallback-dispatched"
- assert_eq true "$(printf '%s' "$result" | jq -r .updated)" 'fallback update completed'
- assert_true 'fallback restart preserves user Stop' test -f "$USER_STOP_FILE"
- assert_false 'fallback restart does not submit a start after user Stop' test -f "$tmpdir/fallback-started"
-)
-rm -f "$USER_STOP_FILE"
-pass 'fallback restart honors Stop before dispatch'
-(
- eval "$(sed -n '/^start_service() {/,/^}/p' "$ROOT_DIR/rootfs/etc/init.d/xraywrt")"
+ source_init_xraywrt_lib
+ setup_runtime_paths "$tmpdir/init"
+ SKIP_START_FILE="$tmpdir/init/skip-start"
  rm -f "$USER_STOP_FILE" "$SKIP_START_FILE"
  XRAYWRT_CLI="$tmpdir/prepare-stop"
  printf '#!/bin/sh\n: >"%s"\n' "$USER_STOP_FILE" >"$XRAYWRT_CLI"
@@ -406,8 +400,6 @@ install_old_pkg
 	eval "real_$(declare -f pkg_install_file)"
 	pkg_install_file() { real_pkg_install_file "$@" && : >"$USER_STOP_FILE"; }
 	core_update || fail "update with Stop during the install: $CORE_ERROR"
-	assert_eq 1 "$CORE_UPDATED" 'update with Stop completes'
-	assert_eq 0 "${CORE_RESTARTED:-0}" 'Stop during the install: no restart'
 	assert_false 'Stop during the install: the service is not started' grep -q '^start' "$tmpdir/svc.log"
 )
 rm -f "$USER_STOP_FILE"
@@ -442,7 +434,6 @@ free_kb="$tight_kb"
  eval "real_$(declare -f pkg_install_file)"
  pkg_install_file() { real_pkg_install_file "$@" && : >"$USER_STOP_FILE"; }
  core_update || fail "tight update with Stop: $CORE_ERROR"
- assert_eq 0 "${CORE_RESTARTED:-0}" 'tight Stop during install: no restart'
  assert_false 'tight Stop during install: no start' grep -q '^start' "$tmpdir/svc.log"
 )
 rm -f "$USER_STOP_FILE"
@@ -466,7 +457,6 @@ pass 'tight rollback honors Stop during failed install'
 install_old_pkg
 free_kb="$tight_kb"
 core_update || fail "tight update: $CORE_ERROR"
-assert_eq '1:1' "$CORE_UPDATED:$CORE_RESTARTED" 'tight path restarts the service itself'
 assert_eq "apk del xraywrt-core
 apk add --allow-untrusted $CORE_TMP_DIR/new.apk" "$(grep -E '^apk (add|del)' "$tmpdir/apk.log")" 'del old, then add new'
 assert_eq $'stop\nstart pkgcore' "$(cat "$tmpdir/svc.log")" 'stop before apk del'
@@ -524,7 +514,7 @@ install_old_pkg
 free_kb="$tight_kb" ready_with=pkgcoreold old_available=0
 if core_update --no-rollback 2>/dev/null; then fail 'no-rollback start failure must fail'; fi
 assert_eq 'new core failed to start; no rollback copy (--no-rollback) [E:core_no_rollback|new core failed to start]' "$CORE_ERROR" 'no-rollback text'
-assert_eq "1:$new_version" "$CORE_UPDATED:$(jq -r .version "$CORE_JSON_FILE")" 'no-rollback: new package stays and is recorded'
+assert_eq "$new_version" "$(jq -r .version "$CORE_JSON_FILE")" 'no-rollback: new package stays and is recorded'
 assert_false 'no-rollback: old .apk never fetched' grep -q "$old_asset" "$tmpdir/fetch.log"
 install_old_pkg
 free_kb=$((tight_kb - 64))
@@ -540,29 +530,6 @@ install_old_pkg
 )
 pass 'pkgcore tight flash refusals and --no-rollback'
 
-# A channel or file core is not owned by the package: removed before apk add,
-# a RAM copy is the rollback.
-replace_channel_core() {
-	rm -f "$tmpdir/apk.installed"
-	install_old
-	jq -nc '{channel: "Jolymmiles/Xray-core", tag: "v26.11.1-1424", source: "channel"}' >"$CORE_JSON_FILE"
-	running=1 ready_with=pkgcore free_kb=1000000
-	reset_logs
-}
-replace_channel_core
-core_update || fail "replace channel core: $CORE_ERROR"
-assert_true 'package core replaced the channel core' cmp -s "$tmpdir/pkgcore-core" "$XRAY_BIN"
-assert_eq package "$(jq -r .source "$CORE_JSON_FILE")" 'core.json: package'
-replace_channel_core
-ready_with=old
-if core_update 2>/dev/null; then fail 'replace: core that does not start accepted'; fi
-assert_eq 'new core failed to start, previous core restored [E:core_restored|new core failed to start]' "$CORE_ERROR" 'channel core restored'
-assert_true 'channel core back from RAM' cmp -s "$tmpdir/old" "$XRAY_BIN"
-assert_false 'package removed again' test -e "$tmpdir/apk.installed"
-assert_eq Jolymmiles/Xray-core "$(jq -r .channel "$CORE_JSON_FILE")" 'core.json still the channel'
-assert_eq $'stop\nstart pkgcore\nstop\nstart old' "$(cat "$tmpdir/svc.log")" 'old channel core started'
-pass 'pkgcore replaces a channel core'
-
 # Old UCI cannot redirect the package update.
 install_old_pkg
 running=0
@@ -573,58 +540,17 @@ core_update || fail "legacy UCI package update: $CORE_ERROR"
 assert_eq "$new_version" "$(cat "$tmpdir/apk.installed")" 'legacy UCI cannot select alternate core'
 pass 'no file install; legacy UCI cannot select a core'
 
-# core-check (spec 4.4): package missing or another version = update.
-check() {
-	rm -f "$CORE_VERSION_CACHE"
-	result="$(core_check_json)" && rc=0 || rc=$?
-}
-install_old_pkg
-check
-assert_eq 0 "$rc" 'pkgcore check succeeds'
-jq -e --arg v "$old_version" --arg n "$new_version" '.installed == {tag: "v0.1.0", source: "package", version: $v} and .latest.tag == "v0.2.0" and .latest.version == $n and .update_available == true and has("channel_changed") == false and .error == null' <<<"$result" >/dev/null ||
-	fail "older package: $result"
-core_update >/dev/null 2>&1 || fail "update for check: $CORE_ERROR"
-check
-jq -e '.update_available == false and .installed.version == .latest.version' <<<"$result" >/dev/null || fail "same version: $result"
-cp "$CORE_JSON_FILE" "$tmpdir/current.json"
-cp "$tmpdir/old.json" "$CORE_JSON_FILE"
-check
-jq -e --arg v "$new_version" '.installed == {tag: null, source: "package", version: $v} and .update_available == false' <<<"$result" >/dev/null ||
-	fail "same version with stale metadata: $result"
-mv "$tmpdir/current.json" "$CORE_JSON_FILE"
-mv "$XRAY_BIN" "$tmpdir/package-core.off"
-check
-jq -e '.update_available == true and .xray_version == null' <<<"$result" >/dev/null || fail "missing package binary: $result"
-mv "$tmpdir/package-core.off" "$XRAY_BIN"
-
-apk del xraywrt-core
-check
-jq -e '.update_available == true and .installed.version == null' <<<"$result" >/dev/null || fail "package missing: $result"
-replace_channel_core
-check
-jq -e '.update_available == true and has("channel_changed") == false' <<<"$result" >/dev/null || fail "channel core: $result"
-API_ERROR=http_401 check
-assert_eq 1 "$rc" 'pkgcore check failure'
-jq -e '.update_available == false and .error == "cannot read the latest release of sweep7125/xraywrt-core (GitHub API: http_401) [E:core_download|cannot read the latest release of sweep7125/xraywrt-core (GitHub API: http_401)]"' <<<"$result" >/dev/null || fail "check error: $result"
-install_old_pkg
-fake_uci_set xraywrt.settings.core_channel XTLS/Xray-core
-check
-assert_eq 0 "$rc" 'legacy UCI does not affect package check'
-jq -e '.update_available == true and .error == null' <<<"$result" >/dev/null || fail "legacy check: $result"
-fake_uci_set xraywrt.settings.core_channel pkgcore
-pass 'package core-check'
-
 # Spec 4.1/4.5: the .apk body over github.com, then each proxy, verified;
 # the hash never comes through a proxy.
 rm -f "$XRAY_BIN" "$CORE_JSON_FILE" "$tmpdir/apk.installed"
 reset_logs
-API_ERROR=http_403 NEW_DOWN=1 core_update || fail "update over a proxy: $CORE_ERROR"
+NEW_DOWN=1 core_update || fail "update over a proxy: $CORE_ERROR"
 assert_eq "$new_version" "$(cat "$tmpdir/apk.installed")" 'verified proxy body installed'
 assert_eq "$repo_url/$release_tag/$new_asset
 https://gh-proxy.com/$repo_url/$release_tag/$new_asset
 https://ghproxy.net/$repo_url/$release_tag/$new_asset" "$(grep -F "$new_asset" "$tmpdir/fetch.log" | grep -v SHA256SUMS)" 'github.com, bad gh-proxy.com body, then ghproxy.net'
 assert_false 'SHA256SUMS-core never via a proxy' grep -qE '(gh-proxy\.com|ghproxy\.net)/.*SHA256SUMS' "$tmpdir/fetch.log"
-assert_eq "$new_sha" "$(jq -r .sha256 "$CORE_JSON_FILE")" 'core.json sha256 from SHA256SUMS-core'
+assert_eq "$new_sha" "$(jq -r .sha256 "$CORE_JSON_FILE")" 'core.json sha256 from manifest'
 pass 'pkgcore .apk over GitHub proxies'
 
 # Rollback .apk: github.com, then proxies; the bad proxy body is rejected.
@@ -638,3 +564,10 @@ https://ghproxy.net/$legacy_url/v0.1.0/$old_asset" "$(grep -F "$old_asset" "$tmp
 assert_eq "cannot download the installed package $old_asset for a rollback (http_404); --no-rollback installs without it" "$CORE_ERROR" 'error of the github.com route'
 assert_old_pkg_kept 'old .apk routes'
 pass 'rollback .apk over GitHub proxies'
+
+# A failed redirection of the special builtin `exec` ends a non-interactive ash:
+# core_lock must fail instead, so the job still records a coded error.
+mkdir -p "$tmpdir/lock-state/core.flock"
+out="$(ash -c 'eval "$(sed -n "/^core_lock()/,/^}/p" "$1")"; ensure_dir() { :; }; PKG_STATE_DIR="$2"; core_lock 2>/dev/null; echo "survived rc=$?"' _ "$XRAYWRT_LIB_DIR/core.sh" "$tmpdir/lock-state")" || true
+assert_eq 'survived rc=1' "$out" 'core_lock fails instead of exiting the shell'
+pass 'core_lock survives an unopenable lock file'

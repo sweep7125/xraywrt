@@ -37,8 +37,6 @@ done
 pass 'production interfaces do not advertise alternate cores'
 json="$(xraywrt-json build status --arg core '')"
 assert_eq false "$(jq 'has("core_channel")' <<<"$json")" 'status does not expose selectable core channels'
-json="$(xraywrt-json build core-check)"
-assert_eq false "$(jq 'has("channel_changed") or (.installed | has("channel"))' <<<"$json")" 'core-check has no channel selection schema'
 pass 'production JSON schemas have no channel selectors'
 assert_file_not_contains "$ROOT_DIR/rootfs/www/luci-static/resources/view/xraywrt/updates.js" 'mw-core-file' 'Updates page has no core file upload'
 assert_file_not_contains "$ROOT_DIR/rootfs/usr/lib/xraywrt/core.sh" 'core_file_allowed' 'backend has no core file install'

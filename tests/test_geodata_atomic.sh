@@ -61,13 +61,13 @@ pass 'unused files warn, never claim validation'
 
 # A running config remains relevant when pending settings no longer use the file.
 printf '{"outbounds":[{"protocol":"freedom"}]}' >"$XRAY_CONFIG"
-printf 'mode proxy-first\n' >"$PROFILE_FILE"
+printf 'mode core\n' >"$PROFILE_FILE"
 printf broken >"$upload"
 RUNNING=1
 assert_false 'running config references still require validation' geodata_install_file "$upload" geosite.dat
 assert_eq "$old" "$(sha256sum <"$XRAY_SHARE_DIR/geosite.dat")" 'running asset preserved'
 pass 'both saved and running configurations checked'
-printf 'mode proxy-first\n' >"$RUNTIME_CONFIG.profile"
+printf 'mode core\n' >"$RUNTIME_CONFIG.profile"
 assert_false 'stale runtime profile cannot bypass actual running-config validation' geodata_install_file "$upload" geosite.dat
 assert_eq "$old" "$(sha256sum <"$XRAY_SHARE_DIR/geosite.dat")" 'actual runtime protects candidate independently of profile cache'
 printf 'geodata-ref geosite.dat\n' >"$RUNTIME_CONFIG.profile"
@@ -76,6 +76,28 @@ pass 'runtime reference detection does not trust a saved-profile cache'
 
 cp "$XRAY_TEST_ASSETS/geosite.dat" "$upload"
 printf old-live >"$XRAY_SHARE_DIR/geosite.dat"
+(
+ grep() {
+  case "${4:-}" in *.live-refs) return 2 ;; esac
+  command grep "$@"
+ }
+ assert_false 'live reference lookup failure aborts upload' geodata_install_file "$upload" geosite.dat
+ assert_eq old-live "$(cat "$XRAY_SHARE_DIR/geosite.dat")" 'lookup failure prevents publication'
+ assert_false 'lookup failure does not restart' test -e "$tmpdir/restarts"
+)
+(
+ grep() {
+  case "${4:-}" in
+   *.live-refs) return 1 ;;
+   *.pending-refs) return 2 ;;
+  esac
+  command grep "$@"
+ }
+ assert_false 'pending reference lookup failure aborts upload after a live miss' geodata_install_file "$upload" geosite.dat
+ assert_eq old-live "$(cat "$XRAY_SHARE_DIR/geosite.dat")" 'pending lookup failure prevents publication'
+ assert_false 'pending lookup failure does not restart' test -e "$tmpdir/restarts"
+)
+pass 'live and pending reference lookup failures prevent publication and restart'
 RUNNING=1 RESTART_FAIL=1
 assert_false 'failed apply reports failure' geodata_install_file "$upload" geosite.dat
 assert_eq "$(printf old-live | sha256sum)" "$(sha256sum <"$XRAY_SHARE_DIR/geosite.dat")" 'restart failure restores distinct old asset'
@@ -138,6 +160,16 @@ printf 'geodata a.dat https://example/a\ngeodata b.dat https://example/b\n' >"$P
 )
 pass 'publication failure rolls back the entire set'
 
+(
+ RUNNING=1
+ printf 'geodata-ref live.dat\ngeodata-ref a.dat\ngeodata-ref b.dat\n' >"$RUNTIME_CONFIG.profile"
+ touch "$XRAY_SHARE_DIR/live.dat"
+ xray_config_generate() { cp "$1" "$2"; printf 'geodata fresh.dat https://example/new\n' >"$2.profile"; }
+ http_fetch() { printf fresh >"$2"; }
+ geodata_update --force
+ assert_eq fresh "$(cat "$XRAY_SHARE_DIR/fresh.dat")" 'refresh uses newly generated profile'
+ assert_true 'refresh protects live references' test -e "$XRAY_SHARE_DIR/live.dat"
+)
 # Simulate process exit after the first rename; recover in a fresh ash process.
 printf new-a >"$upload"
 geodata_stage_begin

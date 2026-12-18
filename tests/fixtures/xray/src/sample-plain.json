@@ -1,0 +1,59 @@
+{
+  "dns": {
+    "hosts": {
+      "dns.google": ["8.8.8.8", "8.8.4.4"]
+    },
+    "servers": [
+      { "tag": "dns-proxy-in", "address": "8.8.8.8", "finalQuery": true },
+      { "tag": "dns-direct-in", "address": "https://1.1.1.1/dns-query", "domains": ["domain:example.net", "domain:example.com"] },
+      { "tag": "dns-direct-in", "address": "77.88.8.8", "domains": ["domain:example.net", "domain:example.com"] },
+      { "tag": "dns-direct-in", "address": "localhost", "domains": ["domain:example.net", "domain:example.com"], "finalQuery": true }
+    ],
+    "queryStrategy": "UseIPv4",
+    "enableParallelQuery": true,
+    "disableFallbackIfMatch": true
+  },
+  "log": {
+    "dnsLog": true,
+    "loglevel": "debug"
+  },
+  "routing": {
+    "rules": [
+      { "ruleTag": "dns-direct", "inboundTag": ["dns-direct-in"], "outboundTag": "direct" },
+      { "ruleTag": "dns-proxy", "inboundTag": ["dns-proxy-in"], "outboundTag": "proxy" },
+      { "port": "53", "network": "tcp,udp", "ruleTag": "dns-hijack", "outboundTag": "dns-out" },
+      { "process": ["self/", "xray", "app-direct"], "ruleTag": "direct-apps", "outboundTag": "direct" },
+      { "ip": ["10.0.0.0/8", "127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"], "ruleTag": "local", "outboundTag": "direct" },
+      { "port": "25", "network": "tcp,udp", "ruleTag": "smtp-block", "outboundTag": "block" },
+      { "port": "443", "network": "udp", "ruleTag": "quic-block", "outboundTag": "block" },
+      { "domain": ["domain:example.com", "example"], "ruleTag": "sites-proxy", "outboundTag": "proxy" },
+      { "ip": ["198.51.100.0/24"], "ruleTag": "nets-direct", "outboundTag": "direct" },
+      { "domain": ["domain:example.net"], "ruleTag": "sites-direct", "outboundTag": "direct" },
+      { "ip": ["0.0.0.0/0"], "ruleTag": "proxy-final", "outboundTag": "proxy" },
+      { "ip": ["::/0"], "ruleTag": "block-ipv6", "outboundTag": "block" }
+    ],
+    "domainStrategy": "IpOnDemand"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "port": 10808,
+      "listen": "127.0.0.1",
+      "protocol": "socks",
+      "settings": { "udp": true, "auth": "noauth" },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": false,
+        "ipsExcluded": ["192.0.2.0/24"],
+        "destOverride": ["http", "tls", "quic", "fakedns"],
+        "domainsExcluded": ["example.com"]
+      }
+    }
+  ],
+  "outbounds": [
+    { "tag": "direct", "protocol": "freedom", "settings": { "domainStrategy": "ForceIPv4" } },
+    { "tag": "block", "protocol": "blackhole" },
+    { "tag": "dns-out", "protocol": "dns" },
+    { "tag": "proxy", "protocol": "socks", "settings": { "servers": [{ "address": "192.0.2.1", "port": 1080 }] } }
+  ]
+}

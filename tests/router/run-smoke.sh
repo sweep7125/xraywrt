@@ -66,27 +66,51 @@ VM "cat > /tmp/mw-ru.apk" <"${RU_APK}"
 VM "apk add --allow-untrusted /tmp/mw-app.apk /tmp/mw-ru.apk" | tee "${LOG_DIR}/apk-install.log"
 VM "test -s /usr/lib/lua/luci/i18n/xraywrt.ru.lmo" || fail "Russian catalog missing"
 
+echo -n "[smoke] LuCI sessions: root reads the xraywrt UCI, the read-only group does not..."
+VM "sh -s" <<'EOF' || fail "rpcd ACL"
+uci_get() { ubus call uci get "{\"ubus_rpc_session\":\"$1\",\"config\":\"xraywrt\"}" >/dev/null; }
+# The login LuCI does: root gets the read and write sections of every ACL group.
+sid="$(ubus call session login '{"username":"root","password":""}' | jq -r .ubus_rpc_session)"
+uci_get "$sid" || { echo " root session cannot uci get xraywrt"; exit 1; }
+ubus call session destroy "{\"ubus_rpc_session\":\"$sid\"}"
+# Only the group's read section, granted as rpcd parses it (an array: objects with the "read" function).
+sid="$(ubus call session create '{"timeout":60}' | jq -r .ubus_rpc_session)"
+jq -c --arg sid "$sid" '."luci-app-xraywrt".read | to_entries[] | {ubus_rpc_session: $sid, scope: .key, objects:
+	(if (.value | type) == "array" then [.value[] | [., "read"]] else [.value | to_entries[] | .key as $o | .value[] | [$o, .]] end)}' \
+	/usr/share/rpcd/acl.d/luci-app-xraywrt.json | while read -r grant; do ubus call session grant "$grant" || exit 1; done || exit 1
+uci_get "$sid" 2>/dev/null && { echo " the read-only group can uci get xraywrt"; exit 1; }
+ubus call session destroy "{\"ubus_rpc_session\":\"$sid\"}"
+EOF
+echo " OK"
+
 # XRAY_TEST_CORE=installed: keep the core already in the guest (e.g. the
 # xraywrt-core package, which core-update --file must not replace).
 if [ "${XRAY_TEST_CORE:-}" = installed ]; then
   echo "[smoke] Using the installed core (XRAY_TEST_CORE=installed)..."
   VM "/usr/bin/xraywrt core-version-json" | tee "${LOG_DIR}/core-version.json" | grep -q '"installed":true' || fail "no installed core"
 else
-  CORE_APK="${DIST_DIR}/xraywrt-core_0.27.1-r1_x86_64.apk"
-  [ -f "$CORE_APK" ] || fail "build the XrayWRT core 0.27.1-r1 x86_64 VM package first"
-  echo "[smoke] Installing XrayWRT core 0.27.1-r1 VM package..."
+  CORE_APK="${DIST_DIR}/xraywrt-core_0.29.0-r2_x86_64.apk"
+  [ -f "$CORE_APK" ] || fail "build the XrayWRT core 0.29.0-r2 x86_64 VM package first"
+  echo "[smoke] Installing XrayWRT core 0.29.0-r2 VM package..."
   VM "cat > /tmp/core.apk" <"$CORE_APK"
   VM "apk add --allow-untrusted /tmp/core.apk" | tee "${LOG_DIR}/core-install.log"
-  VM "apk info -e 'xraywrt-core=0.27.1-r1' >/dev/null" || fail "core package version is not 0.27.1-r1"
+  VM "apk info -e 'xraywrt-core=0.29.0-r2' >/dev/null" || fail "core package version is not 0.29.0-r2"
 fi
 
-echo "[smoke] Deploying minimal provider config (direct only, WAN DNS)..."
-VM "cat > /opt/xraywrt/config.json" <<'EOF'
+# The minimal provider config: direct only, WAN DNS.
+deploy_config() {
+  VM "cat > /opt/xraywrt/config.json" <<'EOF'
 {
   "log": {"loglevel": "info"},
+  "dns": {"servers": ["localhost"]},
   "outbounds": [{"tag": "direct", "protocol": "freedom"}]
 }
 EOF
+}
+echo "[smoke] Deploying minimal provider config (direct only, WAN DNS)..."
+# A service left running by an earlier run would keep its old runtime config.
+VM "/etc/init.d/xraywrt stop" >/dev/null 2>&1 || :
+deploy_config
 
 wait_ready() {
   local i
@@ -118,9 +142,12 @@ VM "ip -4 rule | grep -q 0x8000000" || fail "no IPv4 rule"
 VM "[ ! -e /proc/net/if_inet6 ] || ip -6 rule | grep -q 0x8000000" || fail "no IPv6 rule"
 echo " OK"
 
-echo "[smoke] reload..."
+echo "[smoke] reload without provider DNS..."
+VM "sed -i '/\"dns\":/d' /opt/xraywrt/config.json"
 VM "/etc/init.d/xraywrt reload"
 wait_ready || fail "not ready after reload"
+VM "ls /tmp/dnsmasq.*.d/xraywrt.conf >/dev/null 2>&1" && fail "redirect left in passthrough"
+VM "nslookup -type=a example.org 127.0.0.1 | grep -q '^Name:'" || fail "no passthrough DNS answer"
 
 echo -n "[smoke] stop is synchronous..."
 VM "/etc/init.d/xraywrt stop"
@@ -130,26 +157,22 @@ VM "ip rule | grep -q 0x8000000" && fail "ip rule left after stop"
 echo " OK"
 
 if [ "${WATCHDOG}" = "--watchdog" ]; then
-  echo -n "[smoke] watchdog fail-open with frozen Xray..."
+  echo -n "[smoke] watchdog fail-closed with frozen Xray..."
+  # The passthrough row above removed provider DNS; the DNS redirect must stay closed too.
+  deploy_config
   VM "/etc/init.d/xraywrt start"
   wait_ready || fail "not ready before watchdog test"
   OLD_PID="$(VM 'cat /var/run/xraywrt/xray.pid' | tr -d '\r\n')"
   VM "kill -STOP ${OLD_PID}"
-  opened=0
   for i in $(seq 1 30); do
     sleep 3
-    if ! VM "ls /tmp/dnsmasq.*.d/xraywrt.conf >/dev/null 2>&1" &&
-      VM "/usr/bin/xraywrt status-json | jq -e '.state == \"degraded\" and (.policy_active | not)' >/dev/null"; then
-      opened=1
-      break
-    fi
+    VM "ls /tmp/dnsmasq.*.d/xraywrt.conf >/dev/null && nft list table inet xraywrt >/dev/null" || fail "policy lost"
+    NEW_PID="$(VM 'cat /var/run/xraywrt/xray.pid 2>/dev/null || :' | tr -d '\r\n')"
+    if [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ]; then break; fi
   done
-  [ "${opened}" = 1 ] || fail "DNS and policy did not fail open with frozen Xray after 90 s"
-  # Spec 9.2: a hung core is not restarted; 3 good probes restore the policy.
-  VM "kill -CONT ${OLD_PID}"
-  wait_ready || fail "policy not restored after the core recovered"
-  NEW_PID="$(VM 'cat /var/run/xraywrt/xray.pid' | tr -d '\r\n')"
-  [ "${NEW_PID}" = "${OLD_PID}" ] || fail "Xray was restarted instead of recovering in place"
+  [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ] || fail "hung core not restarted"
+  OLD_PID="$NEW_PID"
+  wait_ready || fail "not ready after watchdog restart"
   echo " OK"
   echo -n "[smoke] crashed Xray is respawned..."
   VM "kill -KILL ${OLD_PID}"
@@ -157,6 +180,32 @@ if [ "${WATCHDOG}" = "--watchdog" ]; then
   wait_ready || fail "not ready after the core crash"
   NEW_PID="$(VM 'cat /var/run/xraywrt/xray.pid' | tr -d '\r\n')"
   [ "${NEW_PID}" != "${OLD_PID}" ] || fail "Xray was not respawned"
+  echo " OK"
+
+  echo -n "[smoke] restart with a rejected config stays closed and retries..."
+  VM "sed -i 's/\"freedom\"/\"no-such-protocol\"/' /opt/xraywrt/config.json"
+  VM "/etc/init.d/xraywrt restart" >/dev/null 2>&1 || :
+  sleep 15
+  VM "ls /tmp/dnsmasq.*.d/xraywrt.conf >/dev/null && nft list table inet xraywrt >/dev/null" || fail "policy lost after a failed restart"
+  VM "ubus call service list '{\"name\":\"xraywrt\"}' | jq -e '.xraywrt.instances.instance1' >/dev/null" || fail "no supervisor instance after a failed restart"
+  VM "/usr/bin/xraywrt status-json | jq -e '.running | not' >/dev/null" || fail "Xray running with a rejected config"
+  echo " OK"
+
+  echo -n "[smoke] router download retries directly while Xray is down..."
+  FETCH_URL="https://downloads.openwrt.org/"
+  VM "curl -fsS --max-time 10 -o /dev/null ${FETCH_URL}" 2>/dev/null && fail "router traffic was not intercepted"
+  # Control: with the WAN answer pinned, only the source ports may get the download through.
+  FETCH_IP="$(VM "nslookup -type=a downloads.openwrt.org 10.0.2.3" | awk '/^Name:/ { n = 1 } n && /^Address/ && ip == "" { ip = $NF } END { print ip }' | tr -d '\r')"
+  [ -n "${FETCH_IP}" ] || fail "no WAN DNS answer for the control download"
+  VM "curl -fsS --max-time 10 --resolve downloads.openwrt.org:443:${FETCH_IP} -o /dev/null ${FETCH_URL}" 2>/dev/null && fail "router TCP was not intercepted"
+  VM ". /usr/lib/xraywrt/constants.sh && . /usr/lib/xraywrt/helpers.sh && xraywrt_load_modules && http_fetch ${FETCH_URL} /tmp/mw-direct.html 1048576 30 && test -s /tmp/mw-direct.html" || fail "direct fallback download failed"
+  VM "logread -e xraywrt | grep -q 'failed; retrying directly'" || fail "fallback not logged"
+  VM "nft list chain inet xraywrt mangle_output | grep -q 'tcp sport 61000-61999 counter packets [1-9]'" || fail "direct port rule not used"
+  echo " OK"
+
+  echo -n "[smoke] restoring the config recovers without Stop..."
+  deploy_config
+  wait_ready || fail "not ready after the config was restored"
   VM "/etc/init.d/xraywrt stop"
   echo " OK"
 fi

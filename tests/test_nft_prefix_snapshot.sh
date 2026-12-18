@@ -17,8 +17,13 @@ ip() { printf '%s\n' "$*" >>"$tmpdir/ip"; case "$*" in *'table main') echo '192.
 nft_line() { printf '%s\n' "$*" >>"$tmpdir/lines"; }
 nft_render() { nft_render_base; : >"$1"; }
 ensure_dir() { mkdir -p "$1"; }; nft_active() { return 1; }
-nft() { :; }; nft_discord_readiness_save() { :; }; nft_bypass_restore() { :; }; nft_fw4_input_apply() { :; }
+nft() { :; }; nft_discord_readiness_save() { :; }; nft_fw4_input_apply() { :; }
 atomic_write() { printf '%s\n' "$2" >"$1"; }
+(
+ NFT_PREFIXES_CAPTURED=1 NFT_PREFIXES_4='' NFT_PREFIXES_6=''
+ assert_eq 0 "$(nft_prefixes 4 | wc -c)" 'empty snapshot emits no prefix'
+ assert_eq 0 "$(nft_prefixes 6 | wc -c)" 'empty IPv6 snapshot emits no prefix'
+)
 nft_apply
 [ "$(wc -l <"$tmpdir/ip" | tr -d ' ')" = 4 ] || { echo 'expected four ip queries' >&2; exit 1; }
 grep -q 'localv4 { 192.0.2.0/24 }' "$tmpdir/lines"

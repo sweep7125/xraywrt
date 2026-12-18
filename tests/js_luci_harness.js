@@ -20,6 +20,7 @@ function createContext(globals = {}) {
 		Date,
 		Math,
 		Promise,
+		URL,
 		URLSearchParams,
 		clearTimeout,
 		setTimeout,
@@ -67,6 +68,35 @@ function extractBetween(source, start, end, label = start) {
 	return source.slice(startIndex, endIndex).trim();
 }
 
+// LuCI's uci.js: get/set/unset do nothing on a config that was not loaded, and set writes only into an existing section.
+function createUci(sections = { settings: {} }) {
+	const values = {};
+	const calls = [];
+	const uci = {
+		calls,
+		load: async (conf) => {
+			calls.push(['load', conf]);
+			values[conf] ??= JSON.parse(JSON.stringify(sections));
+		},
+		get: (conf, sid, opt) => values[conf]?.[sid]?.[opt] ?? null,
+		set: (conf, sid, opt, val) => {
+			const section = values[conf]?.[sid];
+			if (!section)
+				return;
+			const remove = val == null || val === '';
+			calls.push(remove ? ['unset', conf, sid, opt] : ['set', conf, sid, opt, val]);
+			if (remove)
+				delete section[opt];
+			else
+				section[opt] = val;
+		},
+		unset: (conf, sid, opt) => uci.set(conf, sid, opt, null),
+		save: async () => { calls.push(['save']); },
+		changes: async () => ({})
+	};
+	return uci;
+}
+
 function assert(condition, message) {
 	if (!condition) {
 		throw new Error(message);
@@ -82,6 +112,7 @@ module.exports = {
 	assert,
 	assertEq,
 	createContext,
+	createUci,
 	evaluateLuCIModule,
 	extractBetween,
 	readSource,

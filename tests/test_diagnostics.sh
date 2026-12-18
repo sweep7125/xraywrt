@@ -29,10 +29,20 @@ export PATH="$tmpdir/bin:$PATH"
 printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\n/dev/root 100000 48800 51200 49%% /\n' >"$tmpdir/df"
 printf 'MemTotal: 100000 kB\nMemAvailable: 30000 kB\n' >"$tmpdir/proc/meminfo"
 printf 'Name: xray\nVmRSS: 45000 kB\n' >"$tmpdir/proc/123/status"
+# comm with spaces and parentheses must not shift the starttime field (22).
+printf '123 (xray (a) b) S 1 123 123 0 -1 4194560 100 0 0 0 5 3 0 0 20 0 7 0 360000 50000000 11250\n' >"$tmpdir/proc/123/stat"
+printf '93784.52 180000.10\n' >"$tmpdir/proc/uptime"
+mkdir -p "$tmpdir/proc/sys/net/netfilter"
+echo 1234 >"$tmpdir/proc/sys/net/netfilter/nf_conntrack_count"
+echo 16384 >"$tmpdir/proc/sys/net/netfilter/nf_conntrack_max"
+printf "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='24.10.0'\nDISTRIB_ARCH='aarch64_cortex-a53'\nDISTRIB_TARGET='mediatek/filogic'\nDISTRIB_DESCRIPTION='OpenWrt 24.10.0 r28427-6df0e3d02a'\n" >"$tmpdir/openwrt_release"
+echo 'MSK-3' >"$tmpdir/TZ"
+printf 'nameserver 192.0.2.53\nnameserver 127.0.0.1\nnameserver 2001:db8::53\n' >"$tmpdir/resolv.conf.auto"
 echo 123 >"$tmpdir/pid"
-cp "$ROOT_DIR/tests/fixtures/xray/out/single.proxy-first.json" "$tmpdir/runtime.json"
-# Relocate kernel files and the temporary storage directory; run the real implementation under BusyBox ash/awk.
-sed "s|/proc/|$tmpdir/proc/|g" "$XRAYWRT_LIB_DIR/status.sh" >"$tmpdir/status.sh"
+cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$tmpdir/runtime.json"
+# Relocate the per-process status; run the real implementation under BusyBox ash/awk.
+sed -e "s|/proc/\$pid/st|$tmpdir/proc/\$pid/st|g" -e "s|/proc/uptime|$tmpdir/proc/uptime|; s|/proc/sys/|$tmpdir/proc/sys/|g; s|/etc/openwrt_release|$tmpdir/openwrt_release|" \
+	"$XRAYWRT_LIB_DIR/status.sh" >"$tmpdir/status.sh"
 sed "s|/lib/apk/db/installed|$tmpdir/apk-installed|g" "$XRAYWRT_LIB_DIR/pkg.sh" >"$tmpdir/pkg.sh"
 cat >"$tmpdir/diagnostics" <<'RUN'
 #!/bin/ash
@@ -41,9 +51,12 @@ cat >"$tmpdir/diagnostics" <<'RUN'
 . "$DIAG_FIXTURE/status.sh"
 . "$XRAYWRT_LIB_DIR/dns.sh"
 netstat() { printf '%s\n' "${DIAG_LISTENERS:-}"; }
-uci() { :; }
+uci() { [ "$*" != '-q get firewall.@defaults[0].flow_offloading' ] || printf '%s\n' "${DIAG_OFFLOAD:-}"; }
 . "$DIAG_FIXTURE/pkg.sh"
+SYSTEM_TZ_FILE="$DIAG_FIXTURE/TZ"
+DNS_AUTO_RESOLVFILE="$DIAG_FIXTURE/resolv.conf.auto"
 RUNTIME_CONFIG="$DIAG_FIXTURE/runtime.json"
+MEMINFO_FILE="$DIAG_FIXTURE/proc/meminfo"
 PKG_TMP_DIR="$DIAG_FIXTURE/pkgtmp"
 XRAY_CONFIG="$DIAG_FIXTURE/config.json"
 CONFIG_OK_FILE="$DIAG_FIXTURE/config.ok"
@@ -74,8 +87,16 @@ all|conflicts)
  pass 'diagnostics conflicts'
  ;;&
 all|resources)
- assert_eq '{"conflicts":[],"flash_free_kb":51200,"ram_available_kb":30000,"xray_rss_kb":45000}' "$(diag | jq -c 'del(.tmp_xraywrt_kb, .tmp_free_kb, .config_test, .dns_guard_error, .router_model)')" 'baseline diagnostics JSON unchanged except temporary storage fields'
+ assert_eq '{"conflicts":[],"flash_free_kb":51200,"ram_available_kb":30000,"xray_rss_kb":45000}' "$(diag | jq -c 'del(.tmp_xraywrt_kb, .tmp_free_kb, .config_test, .dns_guard_error, .router_model, .openwrt, .uptime_s, .xray_uptime_s, .local_time, .conntrack, .flow_offloading, .wan_dns)')" 'baseline diagnostics JSON unchanged except temporary storage and system facts'
  assert_eq '[51200,30000,45000]' "$(diag | jq -c '[.flash_free_kb,.ram_available_kb,.xray_rss_kb]')" 'resource snapshot'
+ assert_eq '"OpenWrt 24.10.0 r28427-6df0e3d02a mediatek/filogic aarch64_cortex-a53"' "$(diag | jq -c .openwrt)" 'OpenWrt release, target and architecture'
+ # Uptime 93784 s; Xray started at 360000 ticks = 3600 s after boot.
+ assert_eq '[93784,90184]' "$(diag | jq -c '[.uptime_s,.xray_uptime_s]')" 'router and Xray uptime in seconds'
+ assert_eq '{"count":1234,"max":16384}' "$(diag | jq -c .conntrack)" 'conntrack count and maximum'
+ assert_true 'local time carries the router zone' bash -c '[[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}\ MSK\ \(\+0300\)$ ]]' _ "$(diag | jq -r .local_time)"
+ assert_eq '["192.0.2.53","2001:db8::53"]' "$(diag | jq -c .wan_dns)" 'WAN DNS servers'
+ assert_eq '"off"' "$(diag | jq -c .flow_offloading)" 'flow offloading off by default'
+ assert_eq '"software"' "$(DIAG_OFFLOAD=1 diag | jq -c .flow_offloading)" 'software flow offloading'
  rm "$tmpdir/pid"
  assert_eq null "$(diag | jq .xray_rss_kb)" 'stopped Xray has no RSS'
  echo 123 >"$tmpdir/pid"
@@ -114,7 +135,7 @@ all|wrapper)
  assert_eq diagnostics-json "$(XRAYWRT_BACKEND=/bin/echo ash "$ROOT_DIR/rootfs/usr/bin/xraywrt-read" diagnostics-json)" 'read wrapper allows diagnostics'
  assert_false 'read wrapper rejects extra argument' env XRAYWRT_BACKEND=/bin/echo ash "$ROOT_DIR/rootfs/usr/bin/xraywrt-read" diagnostics-json extra
  assert_false 'read wrapper rejects empty argument' env XRAYWRT_BACKEND=/bin/echo ash "$ROOT_DIR/rootfs/usr/bin/xraywrt-read" diagnostics-json ''
- strip_xraywrt_cli_bootstrap >"$tmpdir/cli"
+ xraywrt_cli_copy >"$tmpdir/cli"
  sed -i '/^case "$cmd" in/i diagnostics_json() { echo diagnostics-dispatched; }' "$tmpdir/cli"
  assert_eq diagnostics-dispatched "$(ash "$tmpdir/cli" diagnostics-json)" 'CLI dispatches diagnostics'
  assert_false 'CLI rejects arguments' ash "$tmpdir/cli" diagnostics-json extra >/dev/null 2>&1

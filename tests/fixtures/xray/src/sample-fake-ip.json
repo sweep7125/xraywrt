@@ -1,0 +1,104 @@
+{
+  "dns": {
+    "hosts": {
+      "dns.example.org": ["192.0.2.53"]
+    },
+    "servers": [
+      {
+        "tag": "dns-direct-in",
+        "address": "https://dns.example.org/dns-query",
+        "domains": ["domain:example.net"],
+        "finalQuery": true,
+        "skipFallback": true,
+        "unexpectedIPs": ["10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16", "198.18.0.0/15", "fc00::/7"]
+      },
+      {
+        "address": "fakedns",
+        "domains": ["geosite:youtube", "geosite:telegram", "geosite:discord", "geosite:github", "full:www.example.com"],
+        "skipFallback": true,
+        "queryStrategy": "UseIPv4"
+      },
+      {
+        "tag": "dns-proxy-in",
+        "address": "1.1.1.1",
+        "domains": ["geosite:youtube", "geosite:telegram", "geosite:discord", "geosite:github", "full:www.example.com"],
+        "finalQuery": true,
+        "skipFallback": true,
+        "queryStrategy": "UseIPv4"
+      },
+      {
+        "tag": "dns-direct-in",
+        "address": "https://dns.example.org/dns-query",
+        "finalQuery": true,
+        "queryStrategy": "UseIPv4",
+        "unexpectedIPs": ["10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16", "198.18.0.0/15", "fc00::/7"]
+      }
+    ],
+    "serveStale": true,
+    "queryStrategy": "UseIP",
+    "enableParallelQuery": true
+  },
+  "geodata": {
+    "cron": "0 4 * * *",
+    "assets": [{ "url": "https://example.org/geosite.dat", "file": "geosite.dat" }]
+  },
+  "routing": {
+    "rules": [
+      { "inboundTag": ["dns-direct-in"], "outboundTag": "direct" },
+      { "inboundTag": ["dns-proxy-in"], "balancerTag": "auto" },
+      { "port": "443", "network": "udp", "outboundTag": "block" },
+      { "inboundTag": ["reroute-a"], "balancerTag": "only-a" },
+      { "inboundTag": ["reroute-b"], "balancerTag": "only-b" },
+      { "ip": ["0.0.0.0/0"], "balancerTag": "auto" },
+      { "ip": ["::/0"], "outboundTag": "block" }
+    ],
+    "balancers": [
+      { "tag": "auto", "selector": ["pick-"], "strategy": { "type": "leastPing" }, "fallbackTag": "pick-b" },
+      {
+        "tag": "only-b",
+        "selector": ["node-b"],
+        "strategy": { "type": "leastLoad", "settings": { "maxRTT": "3s", "expected": 1 } },
+        "fallbackTag": "block"
+      },
+      {
+        "tag": "only-a",
+        "selector": ["node-a"],
+        "strategy": { "type": "leastLoad", "settings": { "maxRTT": "3s", "expected": 1 } },
+        "fallbackTag": "block"
+      }
+    ],
+    "domainStrategy": "IPIfNonMatch"
+  },
+  "xraywrt": {
+    "mode": "direct-first",
+    "proxy-ips": ["https://example.org/proxy-ips.list"],
+    "direct-ips": [],
+    "dns-hijack": true,
+    "disable-quic": true,
+    "discord-voice": true,
+    "lists-interval": 24,
+    "router-profile": "auto",
+    "block-https-svcb": true,
+    "block-client-ipv6": true,
+    "dns-forward-other-types": true
+  },
+  "outbounds": [
+    { "tag": "block", "protocol": "blackhole" },
+    { "tag": "direct", "protocol": "freedom", "settings": { "domainStrategy": "ForceIPv4" } },
+    { "tag": "pick-a", "protocol": "loopback", "settings": { "inboundTag": "reroute-a" } },
+    { "tag": "pick-b", "protocol": "loopback", "settings": { "inboundTag": "reroute-b" } },
+    { "tag": "node-a", "protocol": "socks", "settings": { "servers": [{ "address": "192.0.2.1", "port": 1080 }] } },
+    { "tag": "node-b", "protocol": "socks", "settings": { "servers": [{ "address": "192.0.2.2", "port": 1080 }] } }
+  ],
+  "remnawave": {
+    "injectHosts": [
+      { "selector": { "type": "tagRegex", "pattern": "^node-a-host$" }, "tagPrefix": "node-a", "selectFrom": "NOT_HIDDEN" },
+      { "selector": { "type": "tagRegex", "pattern": "^node-b-host$" }, "tagPrefix": "node-b", "selectFrom": "NOT_HIDDEN" }
+    ],
+    "addVirtualHostAsOutbound": false
+  },
+  "burstObservatory": {
+    "pingConfig": { "timeout": "3s", "interval": "30s", "sampling": 1, "httpMethod": "GET", "destination": "https://example.org/generate_204" },
+    "subjectSelector": ["node-a", "node-b"]
+  }
+}

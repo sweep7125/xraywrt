@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# uninstall_cleanup (spec 12): remove the core, geodata, core.json and caches;
+# uninstall_cleanup (spec 12): remove geodata, core.json and caches;
 # keep config.json, lists and UCI; never touch MihoWRT files.
 
 set -euo pipefail
@@ -10,6 +10,7 @@ setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh settings.sh fetch.sh lists.sh subscription.sh service.sh pkg.sh core.sh
 pkg_installed_names() { :; }
 setup_runtime_paths "$tmpdir"
+setup_list_paths "$tmpdir"
 XRAY_BIN="$tmpdir/opt/xraywrt/bin/xray"
 XRAY_CONFIG="$tmpdir/opt/xraywrt/config.json"
 CORE_JSON_FILE="$PKG_PERSIST_DIR/core.json"
@@ -34,7 +35,7 @@ assert_false 'parked rule databases removed' test -e "$XRAY_SUBS_DIR/s1/share"
 assert_true 'parked config kept with its UCI section' test -f "$XRAY_SUBS_DIR/s1/config.json"
 assert_false 'a switch journal is not replayed after a reinstall' test -e "$XRAY_SUBS_DIR/.switch"
 assert_eq $'recover\ncleanup\nfw4-include\ncron '"$CRON_MARKER"' 0 ' "$(cat "$tmpdir/calls")" 'service stopped, policy, fw4 include and cron removed'
-for f in "$XRAY_BIN" "$XRAY_BIN.new" "$XRAY_BIN.old" "$XRAY_SHARE_DIR" "$CORE_JSON_FILE" "$PKG_PERSIST_DIR/subscription.json" \
+for f in "$XRAY_BIN.new" "$XRAY_BIN.old" "$XRAY_SHARE_DIR" "$CORE_JSON_FILE" "$PKG_PERSIST_DIR/subscription.json" \
 	"$POLICY_CACHE_DIR" "$PKG_TMP_DIR" "$PKG_STATE_DIR"; do
 	assert_false "removed: $f" test -e "$f"
 done

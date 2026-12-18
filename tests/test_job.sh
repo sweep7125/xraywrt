@@ -65,21 +65,7 @@ config_lock_check() {
 config_save() { config_lock_check || return 1; echo save >>"$JOB_TEST_DIR/order"; echo '{"action":"saved"}'; }
 config_restore() { config_lock_check || return 1; echo restore >>"$JOB_TEST_DIR/order"; echo '{"action":"restored"}'; }
 lists_apply() { echo '{"changed":false}'; }
-core_update_json() {
- echo "$*" >"$JOB_TEST_DIR/core-args"
- if [ "$(cat "$JOB_TEST_DIR/mode")" = core-restart ]; then
-  echo '{"updated":true,"version":"v1","error":null}'
- else
-  echo '{"updated":false,"version":"v1","error":null}'
- fi
-}
-core_check_locked() {
- case "$(cat "$JOB_TEST_DIR/mode")" in
- core-check-error) echo '{"latest":{"tag":null},"update_available":false,"error":"cannot reach GitHub"}'; return 1 ;;
- core-check-lock) err 'Core update is already running'; return 1 ;;
- *) echo '{"latest":{"tag":"v2"},"update_available":true,"error":null}' ;;
- esac
-}
+package_update() { echo '{"changes":"app core"}'; }
 geodata_update() {
  config_lock_check || return 1
  echo "$*" >"$JOB_TEST_DIR/geodata-args"
@@ -91,15 +77,11 @@ mkdir -p "$tmpdir/run"
 echo 0.3 >"$tmpdir/delay"; echo ok >"$tmpdir/mode"
 cli() { "$tmpdir/xraywrt" "$@"; }
 start_job() { local reply; reply="$(cli job-start "$@")"; id="$(jq -r .id <<<"$reply")"; [[ "$id" =~ ^[0-9]+-[0-9]+$ ]] || fail "invalid start reply: $reply"; }
-wait_job() {
- local i
- for i in {1..200}; do
-  status="$(cli job-status "$id")"
-  [[ "$(jq -r .state <<<"$status")" == running ]] || return 0
-  sleep 0.02
- done
- fail "job $id did not finish"
+job_settled() {
+ status="$(cli job-status "$id")"
+ [[ "$(jq -r .state <<<"$status")" != running ]]
 }
+wait_job() { wait_until 200 job_settled || fail "job $id did not finish"; }
 # Seed a live process id with an independent fake /proc command line.
 job_liveness_fixture() {
  mkdir -p "$tmpdir/run/jobs" "$tmpdir/proc/$$"
@@ -132,6 +114,22 @@ pass 'reused pid'
 )
 pass 'live job'
 
+(
+ export JOB_PROC_DIR="$tmpdir/proc"
+ job_liveness_fixture /usr/bin/xraywrt job-run 1-4242 update
+ sed -i s/update-lists/update/ "$tmpdir/run/jobs/1-4242.json"
+ printf '#!/bin/sh\nexit 1\n' >"$tmpdir/xraywrt-json"
+ chmod +x "$tmpdir/xraywrt-json"
+ PATH="$tmpdir:$PATH" assert_false 'poll fails during helper replacement' cli job-status 1-4242
+ assert_eq 1-4242 "$(readlink "$tmpdir/run/jobs/active")" 'live worker keeps slot'
+ assert_false 'another job rejected after helper recovery' cli job-start restore-config 2>"$tmpdir/busy.err"
+ assert_file_contains "$tmpdir/busy.err" operation_busy 'slot remains busy'
+ echo 99999999 >"$tmpdir/run/jobs/1-4242.pid"
+ assert_eq error "$(cli job-status 1-4242 | jq -r .state)" 'dead worker reconciled'
+ assert_false 'dead worker frees slot' test -L "$tmpdir/run/jobs/active"
+)
+pass 'failed status helper preserves live worker slot until worker dies'
+
 # polish: starter
 (
  set -e
@@ -149,6 +147,19 @@ wait_job
 jq -e '.state == "ok" and .result.changed == true and .error == null and .finished >= .started and .now >= .finished and (keys | sort) == (["id","op","state","started","finished","result","error","now"] | sort)' <<<"$status" >/dev/null || fail "finished status: $status"
 assert_eq 700 "$(stat -c %a "$tmpdir/run/jobs")" 'private jobs directory'
 pass 'start and finish'
+
+rm -f "$tmpdir/entered"
+echo 1 >"$tmpdir/delay"
+start_job update-lists
+wait_until 100 test -f "$tmpdir/entered" || fail 'delayed job did not start'
+kill -KILL "$(cat "$tmpdir/run/jobs/$id.pid")"
+wait_job
+jq -e '.state == "error" and (.error | contains("[E:operation_interrupted]"))' <<<"$status" >/dev/null || fail "killed job: $status"
+assert_false 'killed job frees slot' test -L "$tmpdir/run/jobs/active"
+sleep 1.5
+assert_eq "$(jq -c 'del(.now)' <<<"$status")" "$(cli job-status "$id" | jq -c 'del(.now)')" 'interrupted status after operation delay'
+echo 0.3 >"$tmpdir/delay"
+pass 'killing the recorded worker PID preserves interrupted status'
 
 echo error >"$tmpdir/mode"; start_job update-lists; wait_job
 assert_eq error "$(jq -r .state <<<"$status")" 'failed state'
@@ -175,6 +186,19 @@ rc=0; cli job-start geodata-update --file "$up" --name x.dat >"$tmpdir/busy.out"
 assert_eq 1 "$rc" 'busy rejected'
 assert_false 'rejected job drops its browser upload' test -e "$up"
 assert_eq 'Error: Another operation is running: update-lists [E:operation_busy|update-lists]' "$(cat "$tmpdir/busy.err")" 'busy error'
+assert_false 'busy rejects update' cli job-start update 2>"$tmpdir/busy.err"
+assert_file_contains "$tmpdir/busy.err" '[E:operation_busy|update-lists]' 'update shares the job slot'
+cfg_up="/tmp/xraywrt-config.t$$"; list_up="/tmp/xraywrt-policy-list.t$$"; : >"$cfg_up"; : >"$list_up"
+for other in "$cfg_up" "$list_up"; do
+ assert_false 'busy rejects geodata with a caller-owned file' cli job-start geodata-update --file "$other" --name x.dat 2>/dev/null
+ assert_true 'geodata rejection preserves other upload prefixes' test -f "$other"
+done
+rc=0; cli job-start save-config "$cfg_up" >/dev/null 2>&1 || rc=$?
+assert_eq 1 "$rc" 'busy rejects save-config'
+assert_false 'rejected save-config drops its config upload' test -e "$cfg_up"
+rc=0; cli job-start apply-lists "$list_up" - - >/dev/null 2>&1 || rc=$?
+assert_eq 1 "$rc" 'busy rejects apply-lists'
+assert_false 'rejected apply-lists drops its list upload' test -e "$list_up"
 wait_job
 pass 'detached stdio and busy slot'
 
@@ -228,7 +252,7 @@ done
 echo 0 >"$tmpdir/delay"
 pass 'concurrent dead slot reclamation'
 
-for bad in 'x' 'service reboot' 'connect' 'update-lists extra' 'update-subscription a b' 'apply-lists - -' 'apply-lists - - - -' 'save-config' 'save-config /etc/passwd' 'apply-lists /etc/passwd - -' 'apply-lists - - /etc/passwd' 'connect file:///tmp/x' 'update-subscription javascript:x' 'restore-config x' 'core-update x' 'core-update --file /etc/passwd' 'core-update --file /tmp/xraywrt-config.x' 'core-update --channel' 'core-update --file /tmp/xraywrt-core.job --channel a/b' 'geodata-update x' 'geodata-update --force --force' 'geodata-update --file /etc/passwd --name x.dat' 'geodata-update --file /tmp/nope --name x.dat'; do
+for bad in 'x' 'service reboot' 'connect' 'update-lists extra' 'update-subscription a b' 'apply-lists - -' 'apply-lists - - - -' 'save-config' 'save-config /etc/passwd' 'apply-lists /etc/passwd - -' 'apply-lists - - /etc/passwd' 'connect file:///tmp/x' 'update-subscription javascript:x' 'restore-config x' 'app-check' 'app-update' 'core-check' 'update-check x' 'update x' 'core-update x' 'core-update --file /etc/passwd' 'core-update --file /tmp/xraywrt-config.x' 'core-update --channel' 'core-update --file /tmp/xraywrt-core.job --channel a/b' 'geodata-update x' 'geodata-update --force --force' 'geodata-update --file /etc/passwd --name x.dat' 'geodata-update --file /tmp/nope --name x.dat'; do
  # shellcheck disable=SC2086
  assert_false "reject invalid operation: $bad" cli job-start $bad >/dev/null 2>"$tmpdir/invalid.err"
 done
@@ -304,26 +328,10 @@ assert_eq '{}' "$(jq -c .result <<<"$status")" 'service result'
 start_job restore-config; wait_job
 assert_eq ok "$(jq -r .state <<<"$status")" "restore holds runtime lock: $(jq -r .error <<<"$status")"
 assert_eq restored "$(jq -r .result.action <<<"$status")" 'restore result'
-start_job core-update; wait_job
-assert_eq false "$(jq -r .result.restarted <<<"$status")" 'core command result'
-echo core-restart >"$tmpdir/mode"; : >"$tmpdir/order"; start_job core-update; wait_job
-assert_eq true "$(jq -r .result.restarted <<<"$status")" 'core restart result'
-assert_eq 'init restart' "$(cat "$tmpdir/order")" 'core restart outside runtime and metadata locks'
-echo ok >"$tmpdir/mode"
-start_job core-update --no-rollback; wait_job
-assert_eq ok "$(jq -r .state <<<"$status")" "core job with no-rollback: $(jq -r .error <<<"$status")"
-assert_eq "--no-rollback" "$(cat "$tmpdir/core-args")" 'core job forwards its option'
-assert_false 'removed channel job rejected' cli job-start core-update --channel Jolymmiles/Xray-core >/dev/null 2>&1
-assert_false 'core file install rejected' cli job-start core-update --file /tmp/xray >/dev/null 2>&1
-start_job core-check; wait_job
-assert_eq true "$(jq -r .result.update_available <<<"$status")" "core-check job result: $(jq -r .error <<<"$status")"
-echo core-check-error >"$tmpdir/mode"; start_job core-check; wait_job
-assert_eq ok "$(jq -r .state <<<"$status")" 'a failed check is still a job result'
-assert_eq 'cannot reach GitHub' "$(jq -r .result.error <<<"$status")" 'failed check keeps its own error'
-echo core-check-lock >"$tmpdir/mode"; start_job core-check; wait_job
-assert_eq error "$(jq -r .state <<<"$status")" 'check without any output is a job error'
-echo ok >"$tmpdir/mode"
-assert_false 'core-check takes no arguments' cli job-start core-check x >/dev/null 2>&1
+start_job update-check; wait_job
+assert_eq 'app core' "$(jq -r .result.changes <<<"$status")" 'check returns pair'
+assert_false 'update-check takes no arguments' cli job-start update-check x >/dev/null 2>&1
+assert_false 'update takes no arguments' cli job-start update --no-rollback >/dev/null 2>&1
 start_job geodata-update --force; wait_job
 assert_eq ok "$(jq -r .state <<<"$status")" "geodata job holds runtime lock: $(jq -r .error <<<"$status")"
 assert_eq '--force' "$(cat "$tmpdir/geodata-args")" 'geodata job forwards --force'
@@ -336,7 +344,19 @@ echo ok >"$tmpdir/mode"
 start_job apply-lists - - -; wait_job
 assert_eq false "$(jq -r .result.changed <<<"$status")" 'apply result'
 config_file="$(mktemp /tmp/xraywrt-config.XXXXXX)"
-: >"$tmpdir/order"; start_job save-config "$config_file"; wait_job
+exec 7>>"$tmpdir/run/runtime.flock"
+flock 7
+: >"$tmpdir/order"; start_job save-config "$config_file"
+rc=0; cli job-start save-config "$config_file" 2>"$tmpdir/busy.err" || rc=$?
+assert_eq 1 "$rc" 'duplicate save-config rejected'
+assert_file_contains "$tmpdir/busy.err" operation_busy 'duplicate sees the accepted job'
+other_file="$(mktemp /tmp/xraywrt-config.XXXXXX)"
+assert_false 'second save-config rejected' cli job-start save-config "$other_file" 2>/dev/null
+assert_false 'unowned upload still removed' test -e "$other_file"
+flock -u 7
+exec 7>&-
+assert_true 'duplicate preserves accepted upload' test -f "$config_file"
+wait_job
 rm -f "$config_file"
 assert_eq ok "$(jq -r .state <<<"$status")" "save holds runtime lock: $(jq -r .error <<<"$status")"
 assert_eq saved "$(jq -r .result.action <<<"$status")" 'save result'
@@ -395,7 +415,7 @@ const h = require(require('path').join(process.argv[2], 'tests/js_luci_harness.j
 let n = 0;
 const sent = [];
 const view = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/traffic.js', {
-	api: { text: () => [], errorText: (e) => e.stack, notifyResult() {}, upload: async (prefix) => `/tmp/${prefix}.${++n}`, job: async (...args) => sent.push(...args), notify() {} },
+	api: { guardView: v => v, text: () => [], errorText: (e) => e.stack, notifyResult() {}, upload: async (prefix) => `/tmp/${prefix}.${++n}`, job: async (...args) => sent.push(...args), notify() {} },
 	view: { extend: (v) => v }, form: {}, ui: {}, uci: { changes: async () => ({}) }, rpc: { declare: () => () => Promise.resolve({}) }
 }).module;
 view.lists = { rules: 'a', src: 'b', direct_src: 'c' };
@@ -412,3 +432,26 @@ NODE
 fi
 
 assert_false 'removed channel rejected' cli job-start core-update --channel a/b
+
+# Replace the job's installed helper, not the one used by status polling.
+cp "$(command -v xraywrt-json)" "$tmpdir/xraywrt-json"
+sed -i "s|/usr/bin/xraywrt-json|$tmpdir/xraywrt-json|g" "$tmpdir/lib/job.sh"
+cat >>"$tmpdir/lib/pkg.sh" <<'APP'
+package_update() {
+ printf '#!/bin/sh\nexit 1\n' >"$JOB_TEST_DIR/xraywrt-json"
+ touch "$JOB_TEST_DIR/replaced"
+ xraywrt-json build object --argjson updated true --arg version 0.2.1-r1
+}
+APP
+assert_false 'direct app-update rejected' cli app-update 2>"$tmpdir/usage"
+assert_file_contains "$tmpdir/usage" 'Usage: xraywrt' 'obsolete app-update rejected'
+# Only the detached job sees the replaceable helper first on PATH.
+sed -i "/XRAYWRT_PACKAGE_HARDEN/a [ \"\$1\" != job-run ] || PATH=$tmpdir:\$PATH" "$tmpdir/xraywrt"
+echo ok >"$tmpdir/mode"
+start_job update; wait_job
+assert_true 'helper replaced' test -f "$tmpdir/replaced"
+jq -e '.op == "update" and .state == "ok" and .result.updated and .result.version == "0.2.1-r1"' <<<"$status" >/dev/null || fail "$status"
+assert_false 'update releases slot' test -L "$tmpdir/run/jobs/active"
+helper_removed() { ! compgen -G "$tmpdir/run/jobs/bin.*" >/dev/null; }
+wait_until 100 helper_removed || fail 'update left staged helper behind'
+pass 'update job publishes final status after JSON helper replacement'

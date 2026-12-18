@@ -25,6 +25,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Require update keys
+        run: tools/check-update-keys.sh rootfs/usr/share/xraywrt/keys
+
       - name: Check tag against PKG_VERSION
         if: startsWith(github.ref, 'refs/tags/')
         id: version
@@ -56,9 +59,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') && steps.version.outputs.prerelease == '0'
         run: |
           set -eu
-          case "$GITHUB_REF_NAME" in
-            *-rc*) exit 0 ;;
-          esac
           git fetch --depth=100 origin main:refs/remotes/origin/main
           if ! git merge-base --is-ancestor HEAD origin/main; then
             echo "Tag $GITHUB_REF_NAME commit $(git rev-parse HEAD) is not an ancestor of origin/main" >&2
@@ -78,7 +78,7 @@ jobs:
             set -- "$@" -f branch=main
           fi
           echo "Waiting for test workflow on commit $sha."
-          for attempt in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             result="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs" "$@" --jq '.workflow_runs[0] | if . == null then "missing" elif .status == "completed" then .conclusion else "pending" end')"
             case "$result" in
               success) echo "CI passed for $sha."; exit 0 ;;
@@ -183,20 +183,13 @@ jobs:
             while read -r file mode; do
               [ -n "$file" ] || continue
               case "$file" in
-                etc/init.d/xraywrt)
-                  found_init=1
-                  case "$mode" in
-                    07[57][57]|0555) echo "OK: $file executable mode $mode" ;;
-                    *) echo "ERROR: $file has non-executable mode $mode" >&2; exit 1 ;;
-                  esac
-                  ;;
-                usr/bin/*)
-                  found_usr_bin=1
-                  case "$mode" in
-                    07[57][57]|0555) echo "OK: $file executable mode $mode" ;;
-                    *) echo "ERROR: $file has non-executable mode $mode" >&2; exit 1 ;;
-                  esac
-                  ;;
+                etc/init.d/xraywrt) found_init=1 ;;
+                usr/bin/*) found_usr_bin=1 ;;
+                *) continue ;;
+              esac
+              case "$mode" in
+                07[57][57]|0555) echo "OK: $file executable mode $mode" ;;
+                *) echo "ERROR: $file has non-executable mode $mode" >&2; exit 1 ;;
               esac
             done <<< "$file_modes"
 

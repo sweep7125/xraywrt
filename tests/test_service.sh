@@ -10,6 +10,17 @@ trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh lists.sh nft.sh route.sh dns.sh subscription.sh xray-api.sh service.sh
 setup_runtime_paths "$tmpdir"
+core_package_installed() { :; }
+xray_api() { :; }
+
+(
+ SERVICE_PID_FILE="$tmpdir/test.pid"
+ XRAY_BIN=bash
+ printf '%s\n' "$$" >"$SERVICE_PID_FILE"
+ assert_true 'single live PID accepted' service_pid >/dev/null
+ printf '\nextra' >>"$SERVICE_PID_FILE"
+ assert_false 'extra nonempty PID line rejected' service_pid >/dev/null
+)
 
 # The include is inert while stopped: recovery leaves it (no flash write, no reload).
 (
@@ -27,6 +38,14 @@ setup_runtime_paths "$tmpdir"
 )
 pass 'full recovery keeps the inert fw4 input include'
 
+(
+ stop=1
+ XRAY_API_SOCKET="$tmpdir/not-ready.sock"
+ sleep() { fail 'wait_for_ready slept after a stop request'; }
+ assert_false 'wait_for_ready aborts on stop' wait_for_ready "$$"
+)
+pass 'wait_for_ready honours stop'
+
 # Watchdog DNS probe: an A query straight to the core DNS inbound, past dnsmasq (spec 7.6).
 (
  nslookup() { printf '%s\n' "$*" >>"$tmpdir/nslookup.calls"; return "${NSLOOKUP_RC:-0}"; }
@@ -34,6 +53,12 @@ pass 'full recovery keeps the inert fw4 input include'
  assert_eq "-type=a -port=$XRAY_DNS_PORT -timeout=5 -retry=1 $WATCHDOG_PROBE_DOMAIN 127.0.0.1" "$(cat "$tmpdir/nslookup.calls")" 'probe asks the core DNS port on loopback'
  NSLOOKUP_RC=1
  assert_false 'probe fails on no answer, REFUSED or timeout' dns_probe
+ echo dns-passthrough >"$tmpdir/passthrough.profile"
+ xray_api() { [ "$*" = "statsquery $XRAY_API_TIMEOUT" ] && return "$api_rc"; }
+ api_rc=1
+ PROFILE_FILE="$tmpdir/passthrough.profile" assert_false 'passthrough detects frozen core' dns_probe
+ api_rc=0
+ PROFILE_FILE="$tmpdir/passthrough.profile" assert_true 'passthrough checks bounded API instead of DNS' dns_probe
 )
 pass 'dns_probe queries the core DNS inbound'
 
@@ -71,7 +96,7 @@ mkdir -p "$PKG_STATE_DIR"
 XRAY_BIN="$tmpdir/xray-core"
 printf '#!/bin/sh\n[ ! -e /proc/$$/fd/9 ] || touch "%s"\nexec sleep 30\n' "$tmpdir/core-lock-leaked" >"$XRAY_BIN"
 chmod +x "$XRAY_BIN"
-cp "$ROOT_DIR/tests/fixtures/xray/out/single.proxy-first.json" "$RUNTIME_CONFIG"
+cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$RUNTIME_CONFIG"
 
 # Watchdog flaps and stop keep the inert include; only uninstall removes it.
 for stop_lock in available busy; do
@@ -81,7 +106,7 @@ for stop_lock in available busy; do
   WATCHDOG_FAILS=1
   WATCHDOG_INTERVAL=0.01
   SOURCE_INTERFACES=br-guest
-  POLICY_MODE=direct-first
+  POLICY_MODE=fake-ip
   probe_count=0
   service_recovery_schedule() { policy_reapply_ready && rm -f "$DEGRADED_FILE" "$LAST_ERROR_FILE"; }
   before=''
@@ -134,10 +159,11 @@ for stop_lock in available busy; do
    # Recovery needs three good probes (2-4); probe 5 sees the recovered state.
    if [ "$probe_count" -le 4 ]; then
     assert_true 'watchdog degraded before recovery' test -f "$DEGRADED_FILE"
-    assert_false 'degradation deletes our table' test -e "$cycle/table"
+    assert_true 'degradation retains our table' test -e "$cycle/table"
    else
     assert_false 'watchdog recovered' test -e "$DEGRADED_FILE"
     assert_true 'recovery restores our table' test -e "$cycle/table"
+    touch "$USER_STOP_FILE"
     stop=1
    fi
    return 0
@@ -226,6 +252,49 @@ pass 'one last-error prefix stripping site'
 )
 pass 'orphan killed after grace'
 
+# Stop during a retry rebuild: procd signals the supervisor pid only, the
+# download subshell keeps its command line and must not keep interception on.
+(
+ set -e
+ rm -f "$RUNNING_MARKER" "$tmpdir/subshell.cleanup"
+ : >"$tmpdir/subshell.kills"
+ touch "$USER_STOP_FILE"
+ pgrep() {
+  [ "$1" != -P ] || { [ "$2" != 4343 ] || echo 5151; return 0; }
+  grep -qx -- '-9 4343' "$tmpdir/subshell.kills" && return 1
+  echo 4343
+ }
+ kill() { printf '%s\n' "$*" >>"$tmpdir/subshell.kills"; return 0; }
+ sleep() { :; }
+ service_running() { return 1; }
+ service_pid() { :; }
+ policy_cleanup() { touch "$tmpdir/subshell.cleanup"; }
+ with_lock() { "$@"; }
+ service_wait_stopped || fail 'orphan subshell stop failed'
+ assert_file_contains "$tmpdir/subshell.kills" '-9 5151' 'orphan subshell child killed'
+ assert_file_contains "$tmpdir/subshell.kills" '-9 4343' 'orphan supervisor subshell killed'
+ assert_true 'stop clears interception after an orphan subshell' test -f "$tmpdir/subshell.cleanup"
+ rm -f "$USER_STOP_FILE"
+)
+pass 'orphan supervisor subshell killed after stop'
+
+# A Start during a slow Stop launches a new supervisor once the old one is gone.
+(
+ set -e
+ rm -f "$RUNNING_MARKER"
+ : >"$tmpdir/newstart.kills"; : >"$tmpdir/newstart.pgrep"
+ pgrep() { echo >>"$tmpdir/newstart.pgrep"; [ "$(wc -l <"$tmpdir/newstart.pgrep")" -gt 1 ] && echo 4545; }
+ kill() { printf '%s\n' "$*" >>"$tmpdir/newstart.kills"; return 0; }
+ sleep() { :; }
+ service_running() { return 1; }
+ service_pid() { :; }
+ policy_cleanup() { :; }
+ with_lock() { "$@"; }
+ service_wait_stopped || fail 'new start stop failed'
+ assert_file_not_contains "$tmpdir/newstart.kills" '-9' 'supervisor of a new Start not killed'
+)
+pass 'supervisor of a new start survives stop'
+
 # polish: supervisor alive no kill
 (
  set -e
@@ -296,8 +365,9 @@ pass 'last error published atomically'
 pass 'empty settings failure has message'
 
 # A supervisor entered with an inherited lock must drop both fd and depth.
+echo '{}' >"$tmpdir/supervisor-runtime.json"
 env PKG_STATE_DIR="$PKG_STATE_DIR" HEALTH_FILE="$HEALTH_FILE" DEGRADED_FILE="$DEGRADED_FILE" LAST_ERROR_FILE="$LAST_ERROR_FILE" \
-CHECK_FILE="$tmpdir/supervisor-closed" RUNTIME_LOCK_FILE="$PKG_STATE_DIR/runtime.flock" ash -c '
+RUNTIME_CONFIG="$tmpdir/supervisor-runtime.json" CHECK_FILE="$tmpdir/supervisor-closed" RUNTIME_LOCK_FILE="$PKG_STATE_DIR/runtime.flock" ash -c '
  . "$XRAYWRT_LIB_DIR/helpers.sh"
  . "$XRAYWRT_LIB_DIR/validate.sh"
  . "$XRAYWRT_LIB_DIR/service.sh"
@@ -354,7 +424,7 @@ probe_script="000"
 rc=0
 run_service 2>/dev/null || rc=$?
 assert_eq 1 "$rc" "watchdog exits 1 so procd respawns a dead core"
-assert_eq $'apply\ncleanup\ncleanup' "$(cat "$events")" "policy cleaned on fail-open and again at exit"
+assert_eq apply "$(cat "$events")" "policy retained on degradation and exit"
 assert_eq "Xray exited unexpectedly" "$(cat "$LAST_ERROR_FILE")" "dead core error recorded"
 
 # A core that dies between ticks ends the watchdog sleep at once.
@@ -373,7 +443,7 @@ assert_eq "Xray exited unexpectedly" "$(cat "$LAST_ERROR_FILE")" "dead core erro
 pass 'watchdog notices a dead core at once'
 [[ ! -e "$RUNNING_MARKER" ]] || fail "running marker removed"
 assert_false "Xray does not inherit fd 9" test -e "$tmpdir/core-lock-leaked"
-pass "watchdog fails open"
+pass "watchdog fails closed"
 
 # shellcheck disable=SC2030 # probe_count is per run_service subshell
 (
@@ -384,7 +454,7 @@ pass "watchdog fails open"
  rc=0
  run_service 2>/dev/null || rc=$?
  assert_eq 7 "$probe_count" "two failures reset by a success"
- assert_eq $'apply\ncleanup@6\ncleanup@7' "$(cat "$events")" "third consecutive failure triggers fail-open"
+ assert_eq apply "$(cat "$events")" "failure retains policy"
  assert_eq 1 "$rc" "dead core exits 1"
 )
 pass "watchdog tolerates transient failures"
@@ -412,22 +482,14 @@ pass "watchdog tolerates transient failures"
  probe_script="00001111111"
  rc=0
  run_service 2>/dev/null || rc=$?
- assert_eq $'apply@0\nbusy:0@3\ncleanup@4\nbusy:0@7\napply@10\ncleanup@12' "$(cat "$events")" "busy lock skips degrade and recovery without waiting"
+ assert_eq $'apply@0\nbusy:0@3\nbusy:0@7\napply@10' "$(cat "$events")" "busy lock skips degrade and recovery without waiting"
  assert_eq 1 "$rc" "dead core exits 1"
 )
 pass "watchdog never waits for the runtime lock"
 
-reset_events
-wait_for_ready() { return 1; }
-rc=0
-run_service 2>/dev/null || rc=$?
-assert_eq 1 "$rc" "start failure"
-assert_eq "cleanup" "$(cat "$events")" "no apply when Xray is not ready"
-assert_eq "core did not become ready; router stays on direct routing" "$(cat "$LAST_ERROR_FILE")" "startup error recorded"
-pass "not ready cleans up"
-
 # A core left by a SIGKILLed supervisor is killed before the new one starts.
 (
+ wait_for_ready() { return 1; }
  pgrep() { [ "$2" = "^$XRAY_BIN run -c $RUNTIME_CONFIG\$" ] && echo 4242; }
  kill() { case "$*" in -9\ 4242) echo "$*" >>"$tmpdir/orphan.kills" ;; *) builtin kill "$@" ;; esac; }
  eval "$(declare -f core_spawn | sed '1s/core_spawn/real_core_spawn/')"
@@ -435,8 +497,31 @@ pass "not ready cleans up"
  run_service 2>/dev/null || :
  assert_eq $'-9 4242\nspawn' "$(cat "$tmpdir/orphan.kills")" 'orphan core killed before the new core starts'
 )
-assert_file_contains "$ROOT_DIR/rootfs/etc/init.d/xraywrt" 'procd_set_param respawn 300 5 5' 'procd gives up only after 5 short runs in a row'
+assert_file_contains "$ROOT_DIR/rootfs/etc/init.d/xraywrt" 'procd_set_param respawn 300 5 0' 'procd retries indefinitely'
 pass "respawn kills an orphan core"
+
+# The core runs geodata.cron in the router's zone: TZ from /etc/TZ, none without it.
+(
+ mkdir -p "$PKG_STATE_DIR"
+ geodata_snapshot() { :; }
+ XRAY_BIN="$tmpdir/tz-core"
+ cat >"$XRAY_BIN" <<EOF
+#!/bin/sh
+echo "\${TZ-unset}" >"$tmpdir/tz-core.env"
+EOF
+ chmod +x "$XRAY_BIN"
+ SYSTEM_TZ_FILE="$tmpdir/TZ"
+ echo '<+03>-3' >"$SYSTEM_TZ_FILE"
+ export TZ=UTC
+ core_spawn
+ wait "$pid"
+ assert_eq '<+03>-3' "$(cat "$tmpdir/tz-core.env")" 'core gets TZ from /etc/TZ'
+ rm "$SYSTEM_TZ_FILE"
+ core_spawn
+ wait "$pid"
+ assert_eq unset "$(cat "$tmpdir/tz-core.env")" 'core gets no TZ without /etc/TZ'
+)
+pass 'core runs in the router time zone'
 
 load_modules service.sh
 nft_apply() { echo nft >>"$events"; }
@@ -449,8 +534,8 @@ reset_events
 rc=0
 policy_apply || rc=$?
 assert_eq 1 "$rc" "apply failure reported"
-assert_eq $'nft\nroute-fail\ndns-clean\nnft-clean\nroute-clean' "$(cat "$events")" "partial apply rolled back"
-pass "apply failure cleans"
+assert_eq $'nft\nroute-fail' "$(cat "$events")" "partial policy retained"
+pass "apply failure retains policy"
 
 (
  route_setup() { echo route >>"$events"; }
@@ -459,9 +544,9 @@ pass "apply failure cleans"
  rc=0
  policy_apply || rc=$?
  assert_eq 1 "$rc" 'DNS failure after nft apply reported'
- assert_eq $'nft\nroute\ndns-fail\ndns-clean\nnft-clean\nroute-clean' "$(cat "$events")" 'DNS failure still cleans partial policy'
+ assert_eq $'nft\nroute\ndns-fail' "$(cat "$events")" 'DNS failure retains partial policy'
 )
-pass 'DNS apply failure still cleans'
+pass 'DNS apply failure retains'
 
 # A rejected nft transaction leaves the old live policy alone: no cleanup,
 # route/DNS mutation, retry, or compensating delete.
@@ -496,7 +581,7 @@ pass 'failed nft transaction preserves live policy'
  cron_update() { :; }
  xray_config_generate() {
   cp "$RUNTIME_CONFIG" "$2"
-  printf 'profile-schema 1\nfake-enabled 1\nmode direct-first\nfake-domains 2\n' >"$2.profile"
+  printf 'profile-schema 1\nfake-enabled 1\nmode fake-ip\nfake-domains 2\n' >"$2.profile"
  }
  xray_config_key() { return 1; }
  xray_config_test() { fail 'policy-only flag must not test the core'; }
@@ -510,7 +595,7 @@ pass 'failed nft transaction preserves live policy'
   cp "$2" "$tmpdir/policy-only.nft"
   echo "nft:$BLOCK_CLIENT_IPV6" >>"$events"
  }
- printf 'profile-schema 1\nfake-enabled 1\nmode direct-first\nfake-domains 2\n' >"$PROFILE_FILE"
+ printf 'profile-schema 1\nfake-enabled 1\nmode fake-ip\nfake-domains 2\n' >"$PROFILE_FILE"
  rm -f "$NFT_APPLIED_FILE"
  for flag in 1 0; do
   fake_uci_set xraywrt.settings.block_client_ipv6 "$flag"
@@ -523,6 +608,20 @@ pass 'failed nft transaction preserves live policy'
    assert_file_not_contains "$tmpdir/policy-only.nft" client_ipv6_egress 'policy-only flag disables boundary'
   fi
  done
+ # The live table is current: the supervisor's reload after startup must not log it again.
+ nft() {
+  [ "$1" = -f ] || return 0
+  echo "nft:$1" >>"$events"
+ }
+ log() { echo "log:$*" >>"$events"; }
+ reset_events
+ service_reload
+ assert_eq $'route\ndns' "$(cat "$events")" 'unchanged reload does not log Policy applied'
+ # A policy-only setting saved before the reload is still applied and logged.
+ fake_uci_set xraywrt.settings.dns_hijack 0
+ reset_events
+ service_reload
+ assert_eq $'nft:-f\nroute\ndns\nlog:Policy applied (fake-ip)' "$(cat "$events")" 'changed DNS hijack setting applies and logs the policy'
 )
 pass 'policy-only flag apply skips core test and reload'
 
@@ -541,7 +640,7 @@ http_fetch() {
 	lock_seen="$lock_seen ${LOCK_DEPTH:-0}"
 	assert_false "network download leaves lock free" lock_busy
 	mkdir -p "$(dirname "$2")"
-	printf '{"outbounds":[]}\n' >"$2"
+	printf '{"outbounds":[{"protocol":"vless","settings":{"address":"vpn.example.net"}}]}\n' >"$2"
 }
 config_install() {
 	[ "${LOCK_DEPTH:-0}" -gt 0 ] || fail "config_install must run under the lock"
@@ -552,6 +651,7 @@ subscription_metadata_from_headers() { echo '{}'; }
 FETCH_HDR="$tmpdir/headers"
 lists_urls() { :; }
 SUBSCRIPTION_META_FILE="$tmpdir/etc/sub.json"
+set_active_subscription https://sub.example/x
 settings_load() { SUBSCRIPTION_URL=https://sub.example/x; SUBSCRIPTION_INTERVAL=1; LISTS_INTERVAL=1; }
 subscription_update >/dev/null
 assert_eq " 0" "$lock_seen" "subscription download runs without the lock"
@@ -571,7 +671,7 @@ probe_count=0
 probe_script="0"
 WATCHDOG_FAILS=1
 run_service 2>/dev/null || true
-assert_eq "cleanup marker=no" "$(grep cleanup "$events" | sort -u)" "marker removed before cleanup"
+assert_eq apply "$(cat "$events")" "failure does not clean policy"
 WATCHDOG_FAILS=3
 pass "marker removed before cleanup"
 
@@ -582,41 +682,35 @@ reset_events
 start=$(date +%s)
 probe_script="$(printf '1%.0s' {1..200})"
 probe_count=0
-( sleep 1; kill -TERM $$ ) &
+( sleep 1; touch "$USER_STOP_FILE"; kill -TERM $$ ) &
 run_service 2>/dev/null || true
 elapsed=$(( $(date +%s) - start ))
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || true
 [ "$elapsed" -lt 25 ] || fail "stop took ${elapsed}s with a busy lock (procd kills at 30s)"
 assert_file_contains "$events" "cleanup" "cleanup still happens without the lock"
+rm -f "$USER_STOP_FILE"
 pass "stop does not wait on a busy lock"
 
-# J: a stop request during startup aborts the wait.
-grep -q 'stop:-0}" -eq 0 ] || return 1' "$XRAYWRT_LIB_DIR/service.sh" || fail "wait_for_ready must honour stop requests"
-pass "startup honours stop"
-
-# C: WAN ifup restarts an enabled service that procd gave up on.
-grep -q '/etc/init.d/xraywrt enabled' "$ROOT_DIR/rootfs/etc/hotplug.d/iface/90-xraywrt" || fail "hotplug must re-arm a stopped enabled service"
-pass "hotplug re-arms service"
-
 # M: list upload paths cannot escape /tmp.
-mkdir -p /tmp/xraywrt-policy-list.dir
-: >/tmp/xraywrt-policy-list.dir/x
-if lists_apply /tmp/xraywrt-policy-list.dir/x /tmp/xraywrt-policy-list.dir/x /tmp/xraywrt-policy-list.dir/x 2>/dev/null; then fail "nested list path must be rejected"; fi
-rm -rf /tmp/xraywrt-policy-list.dir
+nested="/tmp/xraywrt-policy-list.$$.dir"
+mkdir -p "$nested"
+: >"$nested/x"
+if lists_apply "$nested/x" "$nested/x" "$nested/x" 2>/dev/null; then fail "nested list path must be rejected"; fi
+rm -rf "$nested"
 pass "list path check"
 
 # Lists saved from LuCI rebuild nft with the full settings (interfaces etc.).
 (
 	load_modules settings.sh
-	NETBIRD_INTERFACE=""
-	fake_uci_set xraywrt.settings.netbird_interface wt9
+	SOURCE_INTERFACES=""
+	fake_uci_set xraywrt.settings.source_network_interfaces br-custom
 	service_ready() { return 0; }
 	lists_install() { echo 1; }
 	lists_update_remote() { :; }
-	nft_apply() { echo "nft:$NETBIRD_INTERFACE" >>"$events"; }
+	nft_apply() { echo "nft:$SOURCE_INTERFACES" >>"$events"; }
 	reset_events
 	lists_apply - /tmp/xraywrt-policy-list.b /tmp/xraywrt-policy-list.c >/dev/null
-	assert_file_contains "$events" "nft:wt9" "apply-lists must load settings before nft_apply"
+	assert_file_contains "$events" "nft:br-custom" "apply-lists must load settings before nft_apply"
 )
 pass "apply-lists loads settings"
 
@@ -625,13 +719,10 @@ pass "apply-lists loads settings"
 (
  load_modules settings.sh lists.sh nft.sh
  setup_runtime_paths "$tmpdir/partial-lists"
- LIST_DIR="$tmpdir/partial-lists/lists"
- RULES_FILE="$LIST_DIR/rules.txt"
- SRC_LIST_FILE="$LIST_DIR/src.txt"
- POLICY_CACHE_DIR="$tmpdir/partial-lists/cache"
+ setup_list_paths "$tmpdir/partial-lists"
  lists_ensure_files
  fake_uci_reset
- printf 'profile-schema 1\nfake-enabled 0\nmode direct-first\n' >"$PROFILE_FILE"
+ printf 'profile-schema 1\nfake-enabled 0\nmode fake-ip\n' >"$PROFILE_FILE"
  service_ready() { return 0; }
  cron_update() { :; }
  ip() { return 0; }
@@ -695,11 +786,11 @@ dns_probe() {
   exec 8<&-
   assert_eq ok "$(cat "$HEALTH_FILE")" "successful probe written"
   assert_true 'one good probe leaves degraded policy' test -f "$DEGRADED_FILE"
-  assert_eq $'apply\ncleanup:no' "$(cat "$events")" 'f,f,f,ok,f does not reapply'
+  assert_eq apply "$(cat "$events")" 'f,f,f,ok,f does not reapply'
  fi
  if [ "$probe_count" = 8 ]; then
   assert_true 'two consecutive good probes leave degraded policy' test -f "$DEGRADED_FILE"
-  assert_eq $'apply\ncleanup:no' "$(cat "$events")" 'failure resets recovery counter'
+  assert_eq apply "$(cat "$events")" 'failure resets recovery counter'
  fi
  if [ "$probe_count" = 9 ]; then
   assert_false "recovery clears degraded file" test -e "$DEGRADED_FILE"
@@ -717,7 +808,7 @@ assert_eq 11 "$probe_count" "loop continues after three consecutive good probes"
 assert_false "exit removes health" test -e "$HEALTH_FILE"
 assert_false "exit removes degraded" test -e "$DEGRADED_FILE"
 assert_eq "Xray exited unexpectedly" "$(cat "$LAST_ERROR_FILE")" "watchdog error recorded"
-assert_eq $'apply\ncleanup:no\napply\ncleanup:no\ncleanup:no' "$(cat "$events")" "degrade cleans, recovery reapplies, a new degrade and the exit clean again"
+assert_eq $'apply\napply' "$(cat "$events")" "only recovery reapplies"
 pass "watchdog degrades in place and restores policy and marker"
 
 exec 9>>"$tmpdir/init-inherited.flock"
@@ -755,6 +846,11 @@ assert_file_contains "$tmpdir/prepare.err" 'Invalid lists_interval: x' 'prepare 
 assert_file_contains "$tmpdir/prepare.log" 'Invalid lists_interval: x' 'prepare reason logged'
 assert_eq 'Invalid lists_interval: x' "$(cat "$LAST_ERROR_FILE")" 'prepare error strips prefix'
 assert_false 'failed prepare removes temporary file' test -e "$LAST_ERROR_FILE.tmp.$$"
+# A Start while the supervisor prepares after boot fails on the lock, not on the configuration.
+printf '#!/bin/sh\necho "The router is busy with another task (process 7). Try again in a minute. [E:runtime_busy]" >"%s"\nexit 1\n' "$LAST_ERROR_FILE" >"$XRAYWRT_CLI"
+: >"$tmpdir/prepare.log"
+if start_service 2>"$tmpdir/prepare.err"; then fail 'busy prepare must fail'; fi
+assert_eq '-p daemon.err -t xraywrt Start failed: The router is busy with another task (process 7). Try again in a minute. [E:runtime_busy]' "$(cat "$tmpdir/prepare.log")" 'busy Start logs only the real reason'
 printf '#!/bin/sh\necho "XrayWRT could not start. See the system log. [E:service_start]" >"%s"\nexit 1\n' "$LAST_ERROR_FILE" >"$XRAYWRT_CLI"
 if start_service 2>"$tmpdir/prepare.err"; then fail 'empty prepare failure must fail'; fi
 assert_eq 'XrayWRT could not start. See the system log. [E:service_start]' "$(cat "$LAST_ERROR_FILE")" 'empty prepare error has fallback'
@@ -764,46 +860,8 @@ start_service
 assert_false 'successful prepare clears error' test -e "$LAST_ERROR_FILE"
 assert_false 'successful prepare clears temporary file' test -e "$LAST_ERROR_FILE.tmp.$$"
 pass 'prepare last error'
-# Rewrite constants and absolute device paths, then execute real hotplug logic.
-mkdir -p "$tmpdir/lib"
-sed -e "s|/var/run/xraywrt|$tmpdir/hotplug|g" -e "s|/usr/bin/xraywrt|$tmpdir/cli|g" \
- "$XRAYWRT_LIB_DIR/constants.sh" >"$tmpdir/lib/constants.sh"
-sed -e "s|/usr/lib/xraywrt/constants.sh|$tmpdir/lib/constants.sh|g" -e "s|/etc/init.d/xraywrt|$tmpdir/init-hotplug|g" \
- -e "s|/usr/bin/xraywrt|$tmpdir/cli|g" "$ROOT_DIR/rootfs/etc/hotplug.d/iface/90-xraywrt" >"$tmpdir/hotplug.sh"
-printf '#!/bin/sh\n[ ! -e /proc/$$/fd/6 ] && [ ! -e /proc/$$/fd/9 ] || touch "%s"\n[ "$1" != start ] || touch "%s"\n' "$tmpdir/hotplug-init-lock-leaked" "$tmpdir/hotplug.started" >"$tmpdir/init-hotplug"
-chmod +x "$tmpdir/init-hotplug"
-printf '#!/bin/sh\nexit 1\n' >"$tmpdir/bin/pgrep"
-chmod +x "$tmpdir/bin/pgrep"
-mkdir -p "$tmpdir/hotplug"
-touch "$tmpdir/hotplug/stopped"
-ACTION=ifup sh "$tmpdir/hotplug.sh"
-sleep 0.1
-assert_false "hotplug respects Stop" test -f "$tmpdir/hotplug.started"
-rm "$tmpdir/hotplug/stopped"
-exec 6>>"$tmpdir/hotplug-start-net.flock"
-exec 9>>"$tmpdir/hotplug-start-runtime.flock"
-ACTION=ifup sh "$tmpdir/hotplug.sh"
-exec 6>&-
-exec 9>&-
-for i in {1..50}; do [ ! -e "$tmpdir/hotplug.started" ] || break; sleep 0.02; done
-assert_true "hotplug starts when not stopped" test -f "$tmpdir/hotplug.started"
-assert_false 'hotplug init calls close fd 6 and fd 9' test -f "$tmpdir/hotplug-init-lock-leaked"
-pass "sticky Stop and hotplug"
-
-printf '#!/bin/sh\n[ ! -e /proc/$$/fd/6 ] && [ ! -e /proc/$$/fd/9 ] || exit 1\nprintf "%%s\\n" "$*" >"%s"\n' "$tmpdir/hotplug.calls" >"$tmpdir/cli"
-touch "$tmpdir/hotplug/running"
-INTERFACE=loopback ACTION=ifupdate sh "$tmpdir/hotplug.sh"
-sleep 0.1
-assert_false 'loopback ifupdate runs no command' test -e "$tmpdir/hotplug.calls"
-exec 6>>"$tmpdir/hotplug-net.flock"
-exec 9>>"$tmpdir/hotplug.flock"
-INTERFACE=wan ACTION=ifupdate sh "$tmpdir/hotplug.sh"
-exec 6>&-
-exec 9>&-
-for i in {1..50}; do [ ! -e "$tmpdir/hotplug.calls" ] || break; sleep 0.02; done
-assert_eq net-refresh "$(cat "$tmpdir/hotplug.calls")" 'wan ifupdate refreshes without inherited fd 6 or fd 9'
 assert_false 'old refresh command removed from runtime' grep -R -E 'dns[-_]refresh' "$ROOT_DIR/rootfs"
-pass 'hotplug'
+pass 'old refresh command removed'
 
 # Execute the actual renamed CLI dispatch with the real DNS/nft apply functions.
 (
@@ -811,10 +869,7 @@ pass 'hotplug'
  setup_runtime_paths "$tmpdir/refresh"
  RUNNING_MARKER="$PKG_STATE_DIR/running"
  RUNTIME_LOCK_FILE="$PKG_STATE_DIR/runtime.flock"
- LIST_DIR="$tmpdir/refresh/lists"
- RULES_FILE="$LIST_DIR/rules.txt"
- SRC_LIST_FILE="$LIST_DIR/src.txt"
- POLICY_CACHE_DIR="$tmpdir/refresh/cache"
+ setup_list_paths "$tmpdir/refresh"
  lists_ensure_files
  fake_uci_reset
  fake_uci_set dhcp.cfg01 dnsmasq
@@ -1032,6 +1087,8 @@ pass 'reload skips generation for the same inputs'
 pass 'reload rollback'
 
 (
+ # No core in the fixture: keep the hourly core repair out of these ticks.
+ package_update() { :; }
  settings_load() { LISTS_INTERVAL=0; }
  subscription_due() { return 0; }
  subscription_update() { err 'subscription failed'; return 1; }
@@ -1052,6 +1109,47 @@ pass 'reload rollback'
 )
 pass 'auto-update accumulates update and apply failures'
 
+start_test_supervisor() {
+ local dir="$1" body="$2" name paths=""
+ mkdir -p "$dir/run"
+ PKG_STATE_DIR="$dir/run"
+ RUNTIME_LOCK_FILE="$dir/run/lock"
+ SERVICE_PID_FILE="$dir/run/xray.pid"
+ SUPERVISOR_PID_FILE="$dir/run/supervisor.pid"
+ RESTART_RESULT_FILE="$dir/run/restart.result"
+ RUNNING_MARKER="$dir/run/running"
+ LAST_ERROR_FILE="$dir/run/last_error"
+ HEALTH_FILE="$dir/run/health"
+ DEGRADED_FILE="$dir/run/degraded"
+ RUNTIME_CONFIG="$dir/runtime.json"
+ XRAY_BIN="$dir/core"
+ cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$RUNTIME_CONFIG"
+ printf '#!/bin/sh\necho "$*" >>"%s/spawns"\nexec sleep 30\n' "$dir" >"$XRAY_BIN"
+ chmod +x "$XRAY_BIN"
+ # The supervisor re-reads constants.sh; hand it the same paths.
+ for name in PKG_STATE_DIR RUNTIME_LOCK_FILE SERVICE_PID_FILE SUPERVISOR_PID_FILE RESTART_RESULT_FILE \
+  RUNNING_MARKER LAST_ERROR_FILE HEALTH_FILE DEGRADED_FILE RUNTIME_CONFIG XRAY_BIN; do
+  paths="$paths$name='${!name}'
+"
+ done
+ SUP="$dir" PATHS="$paths" ash -c '
+  for m in constants helpers validate geodata service; do . "$XRAYWRT_LIB_DIR/$m.sh"; done
+  eval "$PATHS"
+  core_package_installed() { :; }
+  WATCHDOG_INTERVAL=0.2
+  settings_load() { :; }
+  policy_reapply_ready() { :; }
+  policy_cleanup() { :; }
+  nft_fw4_input_cleanup() { :; }
+  dns_probe() { return 0; }
+  wait_for_ready() { :; }
+  eval "$1"
+  run_service
+ ' ash "$body" 2>"$dir/err" &
+ supervisor=$!
+ wait_until 250 test -s "$SUPERVISOR_PID_FILE" || fail 'supervisor did not publish its pid'
+}
+
 # Spec 9.3: core_restart asks the real supervisor (SIGUSR1) to restart Xray
 # on the published runtime and reports whether it became ready.
 (
@@ -1059,44 +1157,11 @@ pass 'auto-update accumulates update and apply failures'
  # supervisor would inherit and could not trap.
  trap - USR1
  sup="$tmpdir/supervisor"
- mkdir -p "$sup/run"
- PKG_STATE_DIR="$sup/run"
- RUNTIME_LOCK_FILE="$sup/run/lock"
- SERVICE_PID_FILE="$sup/run/xray.pid"
- SUPERVISOR_PID_FILE="$sup/run/supervisor.pid"
- RESTART_RESULT_FILE="$sup/run/restart.result"
- RUNNING_MARKER="$sup/run/running"
- LAST_ERROR_FILE="$sup/run/last_error"
- HEALTH_FILE="$sup/run/health"
- DEGRADED_FILE="$sup/run/degraded"
- RUNTIME_CONFIG="$sup/runtime.json"
- XRAY_BIN="$sup/core"
- cp "$ROOT_DIR/tests/fixtures/xray/out/single.proxy-first.json" "$RUNTIME_CONFIG"
- printf '#!/bin/sh\necho "$*" >>"%s/spawns"\nexec sleep 30\n' "$sup" >"$XRAY_BIN"
- chmod +x "$XRAY_BIN"
- # The supervisor re-reads constants.sh; hand it the same paths.
- paths=""
- for name in PKG_STATE_DIR RUNTIME_LOCK_FILE SERVICE_PID_FILE SUPERVISOR_PID_FILE RESTART_RESULT_FILE \
-  RUNNING_MARKER LAST_ERROR_FILE HEALTH_FILE DEGRADED_FILE RUNTIME_CONFIG XRAY_BIN; do
-  paths="$paths$name='${!name}'
-"
- done
- SUP="$sup" PATHS="$paths" ash -c '
-  for m in constants helpers validate geodata service; do . "$XRAYWRT_LIB_DIR/$m.sh"; done
-  eval "$PATHS"
-  WATCHDOG_INTERVAL=0.2
-  settings_load() { :; }
-  policy_reapply_ready() { :; }
-  policy_cleanup() { :; }
-  nft_fw4_input_cleanup() { :; }
-  dns_probe() { return 0; }
-  wait_for_ready() { [ ! -f "$SUP/fail-ready" ]; }
-  run_service
- ' 2>"$sup/err" &
- supervisor=$!
- for _ in {1..100}; do [ ! -s "$SUPERVISOR_PID_FILE" ] || break; sleep 0.05; done
+ start_test_supervisor "$sup" 'wait_for_ready() { [ ! -f "$SUP/fail-ready" ]; }'
  assert_eq "$supervisor" "$(cat "$SUPERVISOR_PID_FILE")" 'supervisor publishes its pid'
+ wait_until 250 test -s "$SERVICE_PID_FILE" || fail 'core did not publish its pid'
  first="$(cat "$SERVICE_PID_FILE")"
+ assert_true 'core pid is numeric' is_uint "$first"
  assert_true 'restart of a ready core succeeds' core_restart
  assert_eq 2 "$(wc -l <"$sup/spawns" | tr -d ' ')" 'restart spawns the core again'
  assert_eq "run -c $RUNTIME_CONFIG" "$(tail -n1 "$sup/spawns")" 'restart runs the published runtime'
@@ -1116,34 +1181,10 @@ pass 'core_restart through the supervisor'
 (
  trap - USR1
  sup="$tmpdir/late-usr1"
- mkdir -p "$sup/run"
- PKG_STATE_DIR="$sup/run" RUNTIME_LOCK_FILE="$sup/run/lock" SERVICE_PID_FILE="$sup/run/xray.pid"
- SUPERVISOR_PID_FILE="$sup/run/supervisor.pid" RESTART_RESULT_FILE="$sup/run/restart.result"
- RUNNING_MARKER="$sup/run/running" LAST_ERROR_FILE="$sup/run/last_error" HEALTH_FILE="$sup/run/health"
- DEGRADED_FILE="$sup/run/degraded" RUNTIME_CONFIG="$sup/runtime.json" XRAY_BIN="$sup/core"
- cp "$ROOT_DIR/tests/fixtures/xray/out/single.proxy-first.json" "$RUNTIME_CONFIG"
- printf '#!/bin/sh\nexec sleep 30\n' >"$XRAY_BIN"
- chmod +x "$XRAY_BIN"
- paths=""
- for name in PKG_STATE_DIR RUNTIME_LOCK_FILE SERVICE_PID_FILE SUPERVISOR_PID_FILE RESTART_RESULT_FILE \
-  RUNNING_MARKER LAST_ERROR_FILE HEALTH_FILE DEGRADED_FILE RUNTIME_CONFIG XRAY_BIN; do
-  paths="$paths$name='${!name}'
-"
- done
- SUP="$sup" PATHS="$paths" ash -c '
-  for m in constants helpers validate geodata service; do . "$XRAYWRT_LIB_DIR/$m.sh"; done
-  eval "$PATHS"
-  WATCHDOG_INTERVAL=0.2
-  settings_load() { :; }
-  policy_reapply_ready() { :; }
-  dns_probe() { return 0; }
-  wait_for_ready() { :; }
+ start_test_supervisor "$sup" '
   policy_cleanup() { kill -USR1 $$; kill -TERM $$; }
   log() { [ "$*" != "XrayWRT stopped" ] || touch "$SUP/cleaned"; }
-  run_service
- ' 2>"$sup/err" &
- supervisor=$!
- for _ in {1..100}; do [ ! -s "$SUPERVISOR_PID_FILE" ] || break; sleep 0.05; done
+ '
  kill -TERM "$supervisor"
  rc=0
  wait "$supervisor" || rc=$?

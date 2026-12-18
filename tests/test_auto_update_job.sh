@@ -8,12 +8,14 @@ export XRAYWRT_LIB_DIR="$tmpdir/lib" AUTO_JOB_TEST_DIR="$tmpdir"
 cat >>"$tmpdir/lib/constants.sh" <<'CONSTANTS'
 PKG_STATE_DIR="$AUTO_JOB_TEST_DIR/run"
 JOBS_DIR="$PKG_STATE_DIR/jobs"
+SUBSCRIPTION_ERROR_FILE="$PKG_STATE_DIR/subscription.error"
 RUNTIME_LOCK_FILE="$PKG_STATE_DIR/runtime.flock"
 SUBSCRIPTION_META_FILE="$AUTO_JOB_TEST_DIR/subscription.json"
 CONSTANTS
 cp "$ROOT_DIR/rootfs/usr/bin/xraywrt" "$tmpdir/xraywrt"
 sed -i '2i [ "${1:-}" != job-run ] || echo spawned >>"$AUTO_JOB_TEST_DIR/spawns"' "$tmpdir/xraywrt"
 sed -i "s|/usr/bin/xraywrt job-run|$tmpdir/xraywrt job-run|g" "$tmpdir/lib/job.sh"
+sed -i "s|/usr/bin/xraywrt-json|$(command -v xraywrt-json)|g" "$tmpdir/lib/job.sh"
 chmod +x "$tmpdir/xraywrt"
 mkdir -p "$tmpdir/bin"
 cat >"$tmpdir/bin/logger" <<'LOGGER'
@@ -46,19 +48,15 @@ lists_refresh() { auto_update; }
 SERVICE
 cli() { "$tmpdir/xraywrt" "$@"; }
 wait_entered() {
- for _ in {1..100}; do [ ! -f "$tmpdir/operations" ] || return 0; sleep 0.02; done
- fail 'job operation did not start'
+ wait_until 100 test -f "$tmpdir/operations" || fail 'job operation did not start'
+}
+job_settled() {
+ status="$(cli job-status "$id")"
+ [ "$(jq -r .state <<<"$status")" != running ]
 }
 wait_finished() {
- for _ in {1..200}; do
-  status="$(cli job-status "$id")"
-  if [ "$(jq -r .state <<<"$status")" != running ]; then
-   assert_eq ok "$(jq -r .state <<<"$status")" "job finished successfully: $status"
-   return 0
-  fi
-  sleep 0.02
- done
- fail 'job did not finish'
+ wait_until 200 job_settled || fail 'job did not finish'
+ assert_eq ok "$(jq -r .state <<<"$status")" "job finished successfully: $status"
 }
 
 # Idle ticks must not create metadata or spawn a detached job-run.
@@ -148,14 +146,12 @@ cat >>"$tmpdir/lib/service.sh" <<'SERVICE'
 settings_load() { LISTS_INTERVAL=0; }
 subscription_due() { return 0; }
 subscription_update() { err 'subscription failed'; return 1; }
+package_update() { :; }
 SERVICE
 id="$(cli job-start auto-update | jq -r .id)"
-for _ in {1..200}; do
- status="$(cli job-status "$id")"
- [ "$(jq -r .state <<<"$status")" = running ] || break
- sleep 0.02
-done
+wait_until 200 job_settled || :
 assert_eq error "$(jq -r .state <<<"$status")" 'failed subscription makes auto-update job error'
 assert_eq 'subscription failed' "$(jq -r .error <<<"$status")" 'auto-update job preserves failure'
+assert_eq 'Error: subscription failed' "$(cat "$tmpdir/run/subscription.error")" 'the scheduled failure is kept for Home'
 assert_false 'failed auto-update job releases slot' test -L "$tmpdir/run/jobs/active"
 pass 'failed auto-update is an error job'

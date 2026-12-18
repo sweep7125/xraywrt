@@ -18,7 +18,7 @@ direct_ob='{"tag":"direct","protocol":"freedom"}'
 # The provider sniffs TLS and HTTP and sends the site of the test to direct.
 src_json "{\"outbounds\":[$direct_ob,$proxy_ob],\"routing\":{\"rules\":[{\"domain\":[\"domain:site.example\"],\"outboundTag\":\"direct\"}]},\"inbounds\":[{\"tag\":\"provider-in\",\"protocol\":\"tunnel\",\"listen\":\"127.0.0.1\",\"port\":12345,\"settings\":{\"followRedirect\":true,\"allowedNetwork\":\"tcp,udp\"},\"sniffing\":{\"enabled\":true,\"destOverride\":[\"http\",\"tls\"]}}]}"
 printf '%s\n' '203.0.113.0/24 proxy' >"$tmpdir/rules.txt"
-gen "$tmpdir/src.json" ".mode_override = true | .mode = \"direct-first\" | .wan_dns = [\"127.0.0.1\"] | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {} | .dns_forward_other_types = 0 | .api_listen = \"$tmpdir/api.sock,0600\""
+gen "$tmpdir/src.json" ".mode_override = true | .mode = \"core\" | .wan_dns = [\"127.0.0.1\"] | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {} | .api_listen = \"$tmpdir/api.sock,0600\""
 assert_eq 0 "$rc" "generate: $errtxt"
 jq -e '[.routing.rules[] | select(.ruleTag == "xraywrt-rule-1")] | length == 1' <<<"$out" >/dev/null || fail "no ip rule in: $(jq -c .routing <<<"$out")"
 
@@ -50,7 +50,8 @@ measure() {
 	jq "${1:-.}" "$tmpdir/runtime.json" >"$tmpdir/measure.json"
 	XRAY_LOCATION_ASSET="$XRAY_TEST_ASSETS" "$XRAY_TEST_BIN" run -c "$tmpdir/measure.json" >"$tmpdir/core.log" 2>&1 &
 	core=$!
-	sleep 2
+	# Xray logs "started" once its inbounds listen.
+	wait_until 250 grep -q ' started' "$tmpdir/core.log" || :
 	kill -0 "$core" || fail "core did not start: $(cat "$tmpdir/core.log")"
 	plain="$(outbound_of plain)"
 	tls="$(outbound_of tls)"
@@ -63,7 +64,7 @@ measure() {
 outbound_of() {
 	: >"$tmpdir/access.log"
 	node "$tmpdir/client.js" "$1" || :
-	sleep 1
+	wait_until 100 grep -q 'm4-in ->' "$tmpdir/access.log" || :
 	sed -n 's/.* accepted [a-z]*:\([^ ]*\) \[m4-in -> \([^]]*\)\].*/\1 \2/p' "$tmpdir/access.log" | head -n 1
 }
 

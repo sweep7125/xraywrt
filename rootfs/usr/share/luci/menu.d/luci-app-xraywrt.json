@@ -23,7 +23,7 @@
 		}
 	},
 	"admin/services/xraywrt/subscription": {
-		"title": "Subscription",
+		"title": "Subscriptions",
 		"order": 20,
 		"action": {
 			"type": "view",
@@ -31,7 +31,7 @@
 		}
 	},
 	"admin/services/xraywrt/traffic": {
-		"title": "What goes via VPN",
+		"title": "Rules",
 		"order": 30,
 		"action": {
 			"type": "view",

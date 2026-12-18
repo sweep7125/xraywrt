@@ -4,6 +4,7 @@
 /opt/xraywrt/config.json
 /opt/xraywrt/lst
 /etc/xraywrt/core.json
+/etc/xraywrt/update.json
 /opt/xraywrt/subs/*/config.json
 /opt/xraywrt/subs/*/subscription.json
 /opt/xraywrt/subs/*/lists

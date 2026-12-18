@@ -1,0 +1,219 @@
+{
+  "api": {
+    "listen": "/var/run/xraywrt/api.sock,0600",
+    "services": [
+      "HandlerService",
+      "RoutingService",
+      "StatsService"
+    ],
+    "tag": "xraywrt-api"
+  },
+  "burstObservatory": {
+    "pingConfig": {
+      "destination": "https://probe.example.com/204",
+      "interval": "1m"
+    },
+    "subjectSelector": [
+      "proxy"
+    ]
+  },
+  "dns": {
+    "hosts": {
+      "router.example.com": "192.168.1.1"
+    },
+    "queryStrategy": "UseIPv4",
+    "servers": [
+      "https://dns.example.net/dns-query"
+    ]
+  },
+  "fakeDns": [
+    {
+      "ipPool": "100.64.0.0/10",
+      "poolSize": 1000
+    }
+  ],
+  "geodata": {
+    "assets": [
+      {
+        "file": "geosite.dat",
+        "url": "https://geo.example.com/geosite.dat"
+      }
+    ],
+    "cron": "0 4 * * *"
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "tag": "socks"
+    },
+    {
+      "port": 10809,
+      "protocol": "http"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 7894,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-tproxy4"
+    },
+    {
+      "listen": "::1",
+      "port": 7894,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-tproxy6"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 7874,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp"
+      },
+      "tag": "xraywrt-dns-in"
+    }
+  ],
+  "log": {
+    "access": "/tmp/access.log",
+    "loglevel": "debug"
+  },
+  "metrics": {
+    "tag": "metrics"
+  },
+  "observatory": {
+    "probeInterval": "5m",
+    "probeURL": "https://probe.example.com/204",
+    "subjectSelector": [
+      "proxy"
+    ]
+  },
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "node.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+                "id": "11111111-2222-3333-4444-555555555555"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "Y_9LJMXGRQxqfOd5sGpJ6LVpdqVAo9hTk7HOtd5n3k8",
+          "serverName": "www.example.com",
+          "shortId": "6ba85179e30d4fc2"
+        },
+        "security": "reality",
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "proxy"
+    },
+    {
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "direct"
+    },
+    {
+      "protocol": "blackhole",
+      "streamSettings": {
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "block"
+    },
+    {
+      "protocol": "dns",
+      "tag": "xraywrt-dns"
+    }
+  ],
+  "policy": {
+    "levels": {
+      "0": {
+        "connIdle": 300,
+        "handshake": 4
+      }
+    },
+    "system": {
+      "statsOutboundUplink": false
+    }
+  },
+  "routing": {
+    "balancers": [
+      {
+        "selector": [
+          "proxy"
+        ],
+        "strategy": {
+          "type": "leastPing"
+        },
+        "tag": "auto"
+      }
+    ],
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "inboundTag": [
+          "xraywrt-dns-in"
+        ],
+        "outboundTag": "xraywrt-dns"
+      },
+      {
+        "ip": [
+          "geoip:private"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "balancerTag": "auto",
+        "network": "tcp,udp"
+      }
+    ]
+  },
+  "stats": {},
+  "transport": {},
+  "vendorExtension": {
+    "x": [
+      1,
+      2,
+      {
+        "y": null
+      }
+    ]
+  }
+}

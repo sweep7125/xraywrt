@@ -85,7 +85,7 @@ for name in pkg_installed pkg_install pkg_update; do
 	[[ -z "$(extract_function "$XRAYWRT_LIB_DIR/pkg.sh" "$name")" ]] || fail "pkg.sh carries the uncalled $name"
 	grep -rqE "\b$name\b" "$ROOT_DIR/rootfs" && fail "runtime calls $name" || :
 done
-for name in pkg_installed_names pkg_version pkg_install_file pkg_remove; do
+for name in pkg_version pkg_install_file pkg_remove; do
 	module_copy="$(extract_function "$XRAYWRT_LIB_DIR/pkg.sh" "$name")"
 	[[ -n "$module_copy" ]] || fail "pkg.sh lacks $name"
 	assert_eq "$module_copy" "$(extract_function "$ROOT_DIR/install.sh" "$name")" "install.sh copy of $name equals pkg.sh"
@@ -94,6 +94,7 @@ pass "installer adapter parity"
 
 # Spec 3: conflicts; one list for status and preinst.
 source "$XRAYWRT_LIB_DIR/constants.sh"
+assert_file_contains "$ROOT_DIR/install.sh" "MIN_CORE=\"$MIN_CORE\"" 'installer and status require the same core version'
 for package in luci-app-mihowrt xray-core luci-app-xray luci-app-passwall luci-app-passwall2; do
 	case " $CONFLICT_PACKAGES " in *" $package "*) ;; *) fail "CONFLICT_PACKAGES lacks $package" ;; esac
 done

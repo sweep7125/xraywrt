@@ -28,13 +28,14 @@ start) echo start >"$HOTPLUG_TEST_DIR/command" ;;
 esac
 INIT
 chmod +x "$tmpdir/bin/pgrep" "$tmpdir/cli" "$tmpdir/init"
-cases=(supervisor_ifup supervisor_ifupdate broken fixed uci_fixed not_ready core_exited stopped disabled marker)
+cases=(supervisor_ifup supervisor_ifupdate broken fixed uci_fixed not_ready core_exited stopped enabled disabled marker loopback)
 [ $# -eq 0 ] || cases=("$@")
 for scenario in "${cases[@]}"; do
  rm -f "$tmpdir/command" "$tmpdir/supervisor" "$tmpdir/disabled" "$tmpdir/run/"*
  touch -d '2020-01-01' "$tmpdir/xray/config.json" "$tmpdir/uci-config"
  expected=net-refresh
  action=ifup
+ interface=wan
  case "$scenario" in
  supervisor_ifup) touch "$tmpdir/supervisor" ;;
  supervisor_ifupdate) touch "$tmpdir/supervisor"; action=ifupdate ;;
@@ -51,7 +52,7 @@ for scenario in "${cases[@]}"; do
   ;;
  not_ready | core_exited)
   case "$scenario" in
-  not_ready) error='core did not become ready; router stays on direct routing' ;;
+  not_ready) error='core did not become ready' ;;
   core_exited) error='Xray exited unexpectedly' ;;
   esac
   printf '%s\n' "$error" >"$tmpdir/run/last_error"
@@ -59,19 +60,21 @@ for scenario in "${cases[@]}"; do
   expected=start
   ;;
  stopped) touch "$tmpdir/run/stopped"; expected=none ;;
+ enabled) expected=start ;;
  disabled) touch "$tmpdir/disabled"; expected=none ;;
  marker) touch "$tmpdir/run/running" ;;
+ loopback) touch "$tmpdir/run/running"; action=ifupdate; interface=loopback; expected=none ;;
  esac
  exec 6>>"$tmpdir/net.flock"
  exec 9>>"$tmpdir/runtime.flock"
- ACTION="$action" INTERFACE=wan ash "$tmpdir/hotplug.sh"
+ ACTION="$action" INTERFACE="$interface" ash "$tmpdir/hotplug.sh"
  exec 6>&-
  exec 9>&-
  if [ "$expected" = none ]; then
   sleep 0.1
   assert_false "$scenario hotplug starts no operation" test -e "$tmpdir/command"
  else
-  for _ in {1..100}; do [ ! -e "$tmpdir/command" ] || break; sleep 0.01; done
+  wait_until 50 test -e "$tmpdir/command" || :
   assert_true "$scenario hotplug queues operation" test -f "$tmpdir/command"
   assert_eq "$expected" "$(cat "$tmpdir/command")" "$scenario hotplug operation"
  fi

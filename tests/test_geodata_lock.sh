@@ -52,7 +52,7 @@ for _ in {1..200}; do [ ! -e "$tmpdir/ready" ] || break; sleep 0.02; done
 checker=$!
 sleep 0.3
 assert_eq new "$(cat "$tmpdir/share/a.dat")" 'concurrent config-check cannot roll back active update'
-assert_eq published "$(head -n1 "$tmpdir/share/.geodata-transaction")" 'concurrent checker cannot remove active journal'
+assert_eq prepare "$(head -n1 "$tmpdir/share/.geodata-transaction")" 'concurrent checker cannot remove active journal'
 kill -0 "$checker" 2>/dev/null || { cat "$tmpdir/check.out" "$tmpdir/check.err"; fail 'checker waits for update lock'; }
 touch "$tmpdir/release"
 wait "$writer"; writer=''

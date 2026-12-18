@@ -19,7 +19,7 @@ sed "s|/proc/self/oom_score_adj|$tmpdir/oom_score_adj|g" "$XRAYWRT_LIB_DIR/xray-
 source "$tmpdir/config-test.sh"
 export CORE_OOM_FILE="$tmpdir/oom_score_adj"
 printf '\ncat "$CORE_OOM_FILE" >"$CORE_OOM_LOG" 2>/dev/null || true\n' >>"$XRAY_BIN"
-cp "$ROOT_DIR/tests/fixtures/xray/out/single.proxy-first.json" "$XRAY_CONFIG"
+cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$XRAY_CONFIG"
 if ! xray_config_test "$XRAY_CONFIG" 2>"$tmpdir/test.err"; then
  fail "standalone config test: $(cat "$tmpdir/test.err")"
 fi

@@ -8,13 +8,21 @@
 # applying policy never waits on the network. The provider may ship dst and
 # direct lists (xraywrt proxy-ips/direct-ips); they are always used as they
 # are. The user's own sites and addresses are one ordered list, My rules
-# ($RULES_FILE): `<what> <target>` per line, read by xraywrt-json rules. Its
+# ($RULES_FILE): `<what> [target]` per line, read by xraywrt-json rules. Its
 # addresses bypass or go to the core. Device lists are plain files.
 
 LISTS_REMOTE_MAX_BYTES="${LISTS_REMOTE_MAX_BYTES:-1048576}"
 LISTS_OWN_MAX_BYTES=1048576
 LISTS_REMOTE_MAX_URLS="${LISTS_REMOTE_MAX_URLS:-32}"
 LISTS_REMOTE_TIMEOUT="${LISTS_REMOTE_TIMEOUT:-30}"
+
+lists_rules() {
+	if provider_locked rules; then
+		XRAY_DIRECT_ONLY=1 xraywrt-json rules "$@"
+	else
+		xraywrt-json rules "$@"
+	fi
+}
 
 lists_file() {
 	case "$1" in
@@ -104,13 +112,17 @@ lists_profile_filter() {
 	local profile="$1" line="" url=""
 
 	[ -f "$profile" ] || return 0
+	grep -qE '^(proxy|direct)-ip .*://' "$profile" || {
+		[ "$?" -eq 1 ] && return 0
+		return 1
+	}
 	while IFS= read -r line || [ -n "$line" ]; do
 		case "$line" in
 		"proxy-ip "*://* | "direct-ip "*://*)
 			url="$(printf '%s\n' "${line#* }" | lists_clean_lines)"
 			url="${url%%;*}"
 			lists_provider_url_ok "$url" || {
-				warn "xraywrt: ignored list URL $url (only public https URLs)"
+				warn "xraywrt: ignored list URL $(url_host "$url") (only public https URLs)"
 				continue
 			}
 			;;
@@ -145,14 +157,17 @@ lists_rules_entries() (
 	set -o pipefail
 	[ -e "$RULES_FILE" ] || return 0
 	[ -r "$RULES_FILE" ] || return 1
-	lists_rule_targets | xraywrt-json rules entries "$RULES_FILE" "$1"
+	[ -s "$RULES_FILE" ] || return 0
+	if [ "$1" = direct ] && [ "$(profile_get skip-direct)" = 1 ]; then return 0; fi
+	lists_rule_targets | lists_rules entries "$RULES_FILE" "$1"
 )
 
 # Every list link of My rules, whatever its target.
 lists_rules_urls() {
 	[ -e "$RULES_FILE" ] || return 0
 	[ -r "$RULES_FILE" ] || return 1
-	xraywrt-json rules urls "$RULES_FILE"
+	[ -s "$RULES_FILE" ] || return 0
+	lists_rules urls "$RULES_FILE"
 }
 
 # Capture URL-to-cache mappings once for a generation operation.
@@ -194,7 +209,7 @@ $pairs
 EOF
 }
 
-# Cleaned entries for one kind. Only proxy-first uses the provider direct list.
+# Cleaned entries for one kind. Only core uses the provider direct list.
 # The ordered personal policy resolves its own destinations separately.
 lists_source() {
 	local kind="$1" only="${2:-}" file=""
@@ -205,10 +220,11 @@ lists_source() {
 		[ "$only" = provider ] || lists_rules_entries proxy || return 1
 		;;
 	direct)
-		[ "${POLICY_MODE:-}" != proxy-first ] || lists_provider_entries direct || return 1
+		[ "${POLICY_MODE:-}" != core ] || lists_provider_entries direct || return 1
 		[ "$only" = provider ] || lists_rules_entries direct || return 1
 		;;
 	src | direct_src)
+		if [ "$kind" = src ] && provider_locked rules; then return 0; fi
 		file="$(lists_file "$kind")"
 		[ ! -e "$file" ] || { [ -r "$file" ] && lists_clean_lines "$file"; } || return 1
 		;;
@@ -218,11 +234,11 @@ lists_source() {
 }
 
 lists_ensure_files() {
-	local kind=""
+	local file=""
 
 	ensure_dir "$LIST_DIR" || return 1
-	for kind in rules src direct_src; do
-		[ -f "$(lists_file "$kind")" ] || : >"$(lists_file "$kind")"
+	for file in "$RULES_FILE" "$SRC_LIST_FILE" "$DIRECT_SRC_LIST_FILE"; do
+		[ -f "$file" ] || : >"$file"
 	done
 }
 
@@ -275,7 +291,7 @@ lists_classify() {
 			for (i = 1; i <= n; i++) if (a[i] != "") { if (length(a[i]) > 4) return 0; g++ }
 			return dbl ? g <= 7 : g == 8
 		}
-		$0 == "https://" { remote = 1; next }
+		diag != "" && $0 == "https://" { remote = 1; next }
 		{
 			n = split($0, parts, ";"); addr = parts[1]; ports = parts[2]; proto = parts[3]
 			fam = ""
@@ -333,7 +349,7 @@ lists_urls() (
 		[ -r "$XRAY_CONFIG" ] || return 1
 		profile_ensure || return 1
 		POLICY_MODE="$(profile_get mode)" || return 1
-		case "$POLICY_MODE" in direct-first | proxy-first) ;; *) POLICY_MODE=proxy-first ;; esac
+		case "$POLICY_MODE" in fake-ip | core) ;; *) POLICY_MODE=core ;; esac
 	fi
 
 	{
@@ -341,7 +357,7 @@ lists_urls() (
 			lists_source "$kind" || exit 1
 		done
 		lists_rules_urls || exit 1
-	} | sed -n 's/;.*//; /^https\?:\/\//p' | awk '!seen[$0]++'
+	} | awk '{ sub(/;.*/, "") } /^https?:\/\// && !seen[$0]++'
 )
 
 # Retain caches for every current URL, including those beyond the fetch cap.
@@ -382,13 +398,17 @@ lists_json() {
 		[ -f "$file" ] || file=/dev/null
 		set -- "$@" --rawfile "$kind" "$file"
 	done
-	xraywrt-json build object "$@"
+	if provider_locked rules; then
+		xraywrt-json direct-lists "$3" "$9"
+	else
+		xraywrt-json build object "$@"
+	fi
 }
 
 # Optional fourth argument receives device MACs, separately from IP families.
 # Pass "provider" as the fifth argument to omit personal destinations.
 lists_resolve() {
-	local kind="$1" out4="$2" out6="$3" outmac="${4:-}" only="${5:-}" src="" line="" url="" ports="" cache="" bad="" bad_count=0
+	local kind="$1" out4="$2" out6="$3" outmac="${4:-}" only="${5:-}" src="" line="" url="" ports="" cache="" bad="" bad_count=0 out=""
 
 	src="$PKG_TMP_DIR/list.$kind.$$"
 	ensure_dir "$PKG_TMP_DIR" || return 1
@@ -437,12 +457,9 @@ lists_resolve() {
 	fi
 	rm -f "$src" "$src.bad"
 	# BusyBox sort on OpenWrt has no -o.
-	sort -u "$out4" >"$out4.sorted" && mv -f "$out4.sorted" "$out4" &&
-		sort -u "$out6" >"$out6.sorted" && mv -f "$out6.sorted" "$out6" || return 1
-	if [ -n "$outmac" ]; then
-		sort -u "$outmac" >"$outmac.sorted" && mv -f "$outmac.sorted" "$outmac" || return 1
-	fi
-	return 0
+	for out in "$out4" "$out6" ${outmac:+"$outmac"}; do
+		atomic_output "$out" sort -u "$out" || return 1
+	done
 }
 
 # Check times are kept in tmpfs so an unchanged list never writes to flash.
@@ -465,9 +482,16 @@ lists_remote_due() {
 	[ -n "$(find "$checked" -mmin +$((LISTS_INTERVAL * 60 - 5)) 2>/dev/null)" ]
 }
 
+# Record a failure in the caller's first_error and failed (dynamic scope).
+lists_remote_fail() {
+	warn "$1"
+	[ -n "$first_error" ] || first_error="$1"
+	failed=$((failed + 1))
+}
+
 # Fetch due remote lists into the cache. Prints "changed" or "unchanged".
 lists_update_remote() {
-	local force="${1:-0}" urls="" url="" cache="" tmp="" line="" count=0 changed=0 failed=0 first_error=""
+	local force="${1:-0}" urls="" url="" cache="" tmp="" count=0 changed=0 failed=0 first_error=""
 	local total="" next_total=""
 
 	urls="${2-$(lists_urls)}" || return 1
@@ -484,31 +508,22 @@ lists_update_remote() {
 		}
 		count=$((count + 1))
 		if ! cache="$(lists_cache_file "$url")"; then
-			line="Remote list cache key failed: $(url_host "$url")"
-			warn "$line"
-			[ -n "$first_error" ] || first_error="$line"
-			failed=$((failed + 1))
+			lists_remote_fail "Remote list cache key failed: $(url_host "$url")"
 			continue
 		fi
 		[ "$force" = "1" ] || lists_remote_due "$cache" || continue
 		if ! http_fetch "$url" "$tmp" "$LISTS_REMOTE_MAX_BYTES" "$LISTS_REMOTE_TIMEOUT" 0; then
-			line="Remote list fetch failed: $(url_host "$url") ($FETCH_ERROR)"
-			warn "$line"
-			[ -n "$first_error" ] || first_error="$line"
-			failed=$((failed + 1))
+			lists_remote_fail "Remote list fetch failed: $(url_host "$url") ($FETCH_ERROR)"
 			continue
 		fi
 		lists_clean_lines "$tmp" | lists_classify | cut -d' ' -f2- >"$tmp.clean"
 		# An error page or empty body must not wipe a working list.
 		if [ ! -s "$tmp.clean" ] && [ -s "$cache" ]; then
-			line="Remote list has no valid entries, previous copy kept: $(url_host "$url")"
-			warn "$line"
-			[ -n "$first_error" ] || first_error="$line"
-			failed=$((failed + 1))
+			lists_remote_fail "Remote list has no valid entries, previous copy kept: $(url_host "$url")"
 			continue
 		fi
 		if cmp -s "$tmp.clean" "$cache"; then
-			: >"$(lists_stamp_file "$cache")"
+			: >"$(lists_stamp_file "$cache")" && touch "$PKG_STATE_DIR/lists-stamp"
 		else
 			# Count once, only when a fetch would change a cache. Failed writes
 			# do not consume space; replacing a cache releases its old bytes.
@@ -523,21 +538,15 @@ lists_update_remote() {
 				NR == 2 && $2 != "total" { old = $1 }
 				END { n = total + size - old; if (n > max) exit 1; printf "%.0f", n }
 			')"; then
-				line="$(code_message lists_large "Remote lists exceed 8 MiB in total")"
-				warn "$line"
-				[ -n "$first_error" ] || first_error="$line"
-				failed=$((failed + 1))
+				lists_remote_fail "$(code_message lists_large "Remote lists exceed 8 MiB in total")"
 				continue
 			fi
 			if atomic_copy "$tmp.clean" "$cache"; then
 				total="$next_total"
 				changed=1
-				: >"$(lists_stamp_file "$cache")"
+				: >"$(lists_stamp_file "$cache")" && touch "$PKG_STATE_DIR/lists-stamp"
 			else
-				line="Remote list cache write failed: $(url_host "$url")"
-				warn "$line"
-				[ -n "$first_error" ] || first_error="$line"
-				failed=$((failed + 1))
+				lists_remote_fail "Remote list cache write failed: $(url_host "$url")"
 			fi
 		fi
 	done
@@ -560,30 +569,37 @@ lists_count() {
 	lists_source "$1" | wc -l | tr -d ' '
 }
 
-# The coded error for the first bad line of My rules (xraywrt-json rules check
+# The coded error for the first bad line of My rules (lists_rules check
 # lines: number, code, target, text), naming the valid targets.
 lists_rules_error() {
 	local line="" code="" target="" text="" tags=""
 
 	IFS="$(printf '\t')" read -r line code target text
-	tags="direct, core$(lists_rule_targets | head -n 20 | sed 's/^/, /' | tr -d '\n')"
-	[ "$(lists_rule_targets | wc -l)" -le 20 ] || tags="$tags, ..."
+	tags="direct, core"
+	config_hidden || tags="$tags$(lists_rule_targets | awk 'NR <= 20 { printf ", %s", $0 } NR == 21 { printf ", ..." }')"
 	text="$(printf '%s' "$text" | cut -c1-90)"
 	case "$code" in
+	locked) rules_locked_error ;;
 	limit) err_code rules_too_many "My rules has more than %s sites." "$RULES_SITES_LIMIT" ;;
-	qualified_domain_core) err_code rules_qualified_domain_core "Line %s of My rules (%s): a site with ports or protocol cannot use core. Use direct or a named target." "$line" "$text" ;;
-	no_target) err_code rules_no_target "Line %s of My rules (%s) has no target. Add a space and one of: %s." "$line" "$text" "$tags" ;;
+	https) err_code rules_https "Line %s of My rules (%s): the link must start with https://." "$line" "$text" ;;
+	qualified_domain_core) err_code rules_qualified_domain_core "Line %s of My rules (%s): for a site with ports or a protocol, add direct or a named target." "$line" "$text" ;;
 	unknown_target) err_code rules_unknown_target "Line %s of My rules (%s): there is no target \"%s\". Use one of: %s." "$line" "$text" "$target" "$tags" ;;
-	*) err_code rules_bad_entry "Line %s of My rules (%s) is not a site, an IP address, a subnet or a list link followed by a target." "$line" "$text" ;;
+	*) err_code rules_bad_entry "Line %s of My rules (%s) is not a site, an IP address, a subnet or a list link optionally followed by a target." "$line" "$text" ;;
 	esac
 }
 
 # Install edited lists uploaded by LuCI (/tmp/xraywrt-policy-list.*) after
 # validating every line. Runs under the runtime lock; prints 1 if changed.
-# Arguments in order of lists_kinds_all: My rules, devices via VPN, devices direct.
+# Arguments: My rules, devices via VPN, devices direct.
+rules_locked_error() {
+	err_code rules_locked 'This subscription allows only direct rules and direct devices.'
+}
+
 lists_install() {
 	local kind="" tmp="" bad="" changed=0 dst="" size="" failed=0 kinds="rules src direct_src"
 
+	settings_load >/dev/null 2>&1 || :
+	if [ "$2" != - ] && provider_locked rules; then rules_locked_error; return 1; fi
 	for kind in $kinds; do
 		tmp="$1"
 		shift
@@ -600,9 +616,8 @@ lists_install() {
 		}
 		if [ "$kind" = rules ]; then
 			# Targets come from the installed configuration's profile, built with the saved settings.
-			settings_load >/dev/null 2>&1 || :
 			profile_ensure 2>/dev/null || :
-			bad="$(lists_rule_targets | xraywrt-json rules check "$tmp")" || {
+			bad="$(lists_rule_targets | lists_rules check "$tmp")" || {
 				err "My rules could not be checked"
 				return 1
 			}
@@ -652,6 +667,15 @@ lists_install() {
 			fi
 			;;
 		esac
+		if [ "$kind" = rules ] && provider_locked rules && [ -f "$dst" ]; then
+			# Accepted: new direct lines fill old direct slots, extras go last, so first-match order against the hidden lines may shift.
+			if ! { lists_rules merge-direct "$tmp" "$dst" >"$tmp.merged" &&
+				[ "$(wc -c <"$tmp.merged")" -le "$LISTS_OWN_MAX_BYTES" ] && mv -f "$tmp.merged" "$tmp"; }; then
+				rm -f "$tmp.merged"
+				failed=1
+				break
+			fi
+		fi
 		if ! cmp -s "$tmp" "$dst"; then
 			cp "$tmp" "$dst.new.$$" || { failed=1; break; }
 			changed=1
@@ -675,11 +699,21 @@ lists_install() {
 # Fetched lists changed: a list that feeds a routing rule needs the config
 # rebuilt, any other only the firewall. Called under the runtime lock.
 lists_policy_apply() {
-	if [ -r "$RULES_FILE" ] && [ -n "$(lists_rule_targets | xraywrt-json rules routed-urls "$RULES_FILE")" ]; then
+	if [ -r "$RULES_FILE" ] && [ -n "$(lists_rule_targets | lists_rules routed-urls "$RULES_FILE")" ]; then
 		service_reload
 	else
 		nft_apply_if_ready
 	fi
+}
+
+lists_fetch_warning() {
+	code_message apply_lists 'Lists were saved, but some remote lists could not be fetched. Retry Update remote lists.'
+}
+
+# Apply the result; a stale fetch warning is dropped once nothing fails.
+lists_result() {
+	[ -n "$2" ] || ! grep -q '\[E:apply_lists' "$APPLY_WARNING_FILE" 2>/dev/null || rm -f "$APPLY_WARNING_FILE"
+	apply_result "$1" "$2"
 }
 
 # apply-lists: install under the lock, fetch new remote URLs without it,
@@ -696,9 +730,9 @@ lists_apply() {
 		[ "$tmp" = - ] || ! upload_path_allowed /tmp/xraywrt-policy-list. "$tmp" || rm -f "$tmp"
 	done
 	[ "$rc" -eq 0 ] || return 1
-	if service_ready || { service_running && [ -f "$DEGRADED_FILE" ]; }; then
+	if service_live; then
 		if settings_load; then
-			remote="$(lists_update_remote 0)" || warning="$(code_message apply_lists 'Lists were saved, but some remote lists could not be fetched. Retry Update remote lists.')"
+			remote="$(lists_update_remote 0)" || warning="$(lists_fetch_warning)"
 			if [ "$rules" != - ]; then
 				with_lock service_reload || rc=1
 			elif service_ready; then
@@ -713,10 +747,7 @@ lists_apply() {
 		fi
 	fi
 	[ "$rc" -eq 0 ] || warning="$(apply_partial_message)"
-	if [ -z "$warning" ] && grep -q '\[E:apply_lists' "$APPLY_WARNING_FILE" 2>/dev/null; then
-		rm -f "$APPLY_WARNING_FILE"
-	fi
-	apply_result "$(xraywrt-json build changed --arg c "$changed")" "$warning"
+	lists_result "$(xraywrt-json build changed --arg c "$changed")" "$warning"
 }
 
 lists_refresh() {
@@ -728,12 +759,9 @@ lists_refresh() {
 		if service_ready; then
 			with_lock lists_policy_apply || warning="$(apply_partial_message)"
 		fi
-		[ "$rc" -eq 0 ] || [ -n "$warning" ] || warning="$(code_message apply_lists 'Lists were saved, but some remote lists could not be fetched. Retry Update remote lists.')"
+		[ "$rc" -eq 0 ] || [ -n "$warning" ] || warning="$(lists_fetch_warning)"
 	else
 		[ "$rc" -eq 0 ] || return 1
 	fi
-	if [ -z "$warning" ] && grep -q '\[E:apply_lists' "$APPLY_WARNING_FILE" 2>/dev/null; then
-		rm -f "$APPLY_WARNING_FILE"
-	fi
-	apply_result "$(xraywrt-json build changed --arg r "$result")" "$warning"
+	lists_result "$(xraywrt-json build changed --arg r "$result")" "$warning"
 }

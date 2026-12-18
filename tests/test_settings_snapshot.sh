@@ -20,13 +20,14 @@ cat >"$tmpdir/snapshot.sh" <<'ASH'
 #!/bin/ash
 for module in constants helpers validate settings; do . "$XRAYWRT_LIB_DIR/$module.sh"; done
 profile_ensure() { return 0; }
-profile_get() { case "$1" in mode) echo direct-first ;; fake-domains) echo 2 ;; fake-enabled) echo 1 ;; 'set disable_quic') echo 0 ;; 'set dns_hijack') echo 0 ;; esac; }
-profile_entries() { printf 'disable_quic 0\ndns_hijack 0\n'; }
+profile_get() { case "$1" in mode) echo fake-ip ;; fake-domains) echo 2 ;; fake-enabled) echo 1 ;; 'set disable_quic') echo 0 ;; 'set dns_hijack') echo 0 ;; esac; }
+profile_entries() { [ "$1" = set ] || return 0; printf 'disable_quic 0\ndns_hijack 0\n'; }
+RULES_FILE="$SNAPSHOT_TMP/rules.txt"
 SUBSCRIPTION_META_FILE="$SNAPSHOT_TMP/meta"
 PKG_STATE_DIR="$SNAPSHOT_TMP/state"
 CONFIG_INVALID_FILE="$PKG_STATE_DIR/config.invalid"
 settings_load || exit 1
-for key in POLICY_MODE DNS_MODE DIRECT_LISTENER PROVIDER_KEYS PROVIDER_OVERRIDES SOURCE_INTERFACES DNS_HIJACK DISABLE_QUIC NETBIRD_PROXY BYPASS_NTP BYPASS_SUBSCRIPTION_DNS BLOCK_CLIENT_IPV6 NETBIRD_MARK NETBIRD_INTERFACE SUBSCRIPTION_URL SUBSCRIPTION_INTERVAL LISTS_INTERVAL CRON_MINUTE SETTINGS_LOADED; do
+for key in POLICY_MODE DNS_MODE DIRECT_LISTENER PROVIDER_KEYS PROVIDER_OVERRIDES SOURCE_INTERFACES DNS_HIJACK DISABLE_QUIC BLOCK_CLIENT_IPV6 SUBSCRIPTION_URL SUBSCRIPTION_INTERVAL LISTS_INTERVAL CRON_MINUTE SETTINGS_LOADED; do
  eval 'value="${'"$key"'}"'
  printf '%s=%s\n' "$key" "$value"
 done
@@ -51,17 +52,12 @@ for name in defaults full lists quoting; do
  fi
 done
 # Absent UCI keys must not fall through to inherited snapshot variables.
-for poisoned_key in subscription netbird_mark both; do
- poison=()
- [ "$poisoned_key" = subscription ] || poison+=(settings_uci_netbird_mark=bad)
- [ "$poisoned_key" = netbird_mark ] || poison+=(settings_uci_subscription=evil)
- if ! env "${poison[@]}" UCI_FIXTURE="$ROOT_DIR/tests/fixtures/settings/defaults" PATH="$path" \
+ if ! env settings_uci_subscription=evil UCI_FIXTURE="$ROOT_DIR/tests/fixtures/settings/defaults" PATH="$path" \
   ash "$tmpdir/snapshot.sh" >"$tmpdir/poison.actual"; then
-  fail "$awk_impl awk: inherited $poisoned_key snapshot must not invalidate settings"
+  fail "$awk_impl awk: inherited subscription snapshot must not invalidate settings"
  fi
- assert_true "$awk_impl awk: inherited $poisoned_key snapshot ignored" cmp -s "$ROOT_DIR/tests/fixtures/settings/defaults.snapshot" "$tmpdir/poison.actual"
- assert_false "$awk_impl awk: inherited $poisoned_key creates no invalid marker" test -e "$tmpdir/state/config.invalid"
-done
+ assert_true "$awk_impl awk: inherited subscription snapshot ignored" cmp -s "$ROOT_DIR/tests/fixtures/settings/defaults.snapshot" "$tmpdir/poison.actual"
+ assert_false "$awk_impl awk: inherited subscription creates no invalid marker" test -e "$tmpdir/state/config.invalid"
 # Values are eval'd: backticks, $() and a multi-line value must stay literal.
 printf '%s\n' "xraywrt.settings='settings'" \
  "xraywrt.settings.provider_override='\`touch $tmpdir/pwned1\`\$(touch $tmpdir/pwned2)' 'line1" "touch $tmpdir/pwned3'" >"$tmpdir/inject.show"

@@ -55,7 +55,9 @@ test('shared Connect validates, locks through delay, and preserves result warnin
  const events = [], result = { action: 'saved', warnings: ['warning'] };
  api.job = async (...args) => { events.push(['job', ...args]); return result; };
  api.reloadResult = (...args) => events.push(['reload', ...args]);
- await assert.rejects(api.connect('bad'), /Enter the subscription link/);
+ await assert.rejects(api.connect('bad'), /The link must start with https:\/\/\./);
+ await assert.rejects(api.connect('http://provider.example/sub'), /The link must start with https:\/\/\./);
+ await assert.rejects(api.connect('HTTPS://provider.example/sub'), /The link must start with https:\/\/\./);
  assert.equal(events.length, 0);
  const pending = api.busy(button, () => api.connect('https://example.com/sub'));
  await flush(); assert.equal(button.disabled, true);
@@ -80,6 +82,24 @@ for (const outcome of ['ok', 'error', 'start-error']) test('job clears old notic
  if (outcome !== 'start-error') await tick(timers);
  await pending;
  assert.equal(notice.children.length, 0, 'no stale running notice after completion');
+});
+test('job gives each notice slot its own alert, including the fallback', async () => {
+ const native = E('div', {}, ['stale notice']);
+ const fallback = {
+  children: ['stale notice'],
+  set innerHTML(value) { assert.equal(value, ''); this.children = []; },
+  appendChild(child) { this.children.push(child); }
+ };
+ const { api, timers } = setup({ document: { querySelectorAll: selector => selector === '.mw-job' ? [native, fallback] : [] } });
+ api.read = async () => ({ state: 'ok' });
+ const pending = api.job('update-lists');
+ assert.equal(native.children.length, 1);
+ assert.equal(fallback.children.length, 1);
+ assert.match(fallback.children[0].children[0], /is running/);
+ assert.notEqual(fallback.children[0], native.children[0]);
+ await tick(timers); await pending;
+ assert.equal(native.children.length, 0);
+ assert.equal(fallback.children.length, 0);
 });
 for (const accepted of [false, true]) test('confirm modal resolves once for confirm or cancel: ' + accepted, async () => {
  let modal, hides = 0;
@@ -257,6 +277,11 @@ test('transport mapping never rewrites backend output or generic error text', as
 });
 // C2: backend errors the user can act on, in plain words (EN source; RU in the PO).
 const BACKEND_ERRORS = [
+	["Update failed [E:app_start_no_rollback]", "The new app failed to start and no rollback package was available."],
+	["Update failed [E:app_failed_no_rollback]", "The app update failed and no rollback package was available."],
+	["Update failed [E:app_restore_failed]", "The app update failed and the previous app could not be restored."],
+	["Update failed [E:app_restore_unhealthy]", "The previous app was restored but the service is not ready."],
+	["Update failed [E:app_restored]", "The app update failed. The previous app was restored."],
 	["config: share links are not supported, use the Xray JSON subscription URL [E:config_share]", "This link returns vless://, vmess://… links. Ask the service for an Xray JSON subscription link."],
 	["config: Clash/Mihomo YAML is not supported [E:config_yaml]", "This is Clash/Mihomo (YAML). Ask the service for an Xray JSON subscription link."],
  ["config: not JSON [E:config_json]", "The configuration is not valid JSON."],
@@ -265,46 +290,44 @@ const BACKEND_ERRORS = [
 	["config needs geosite.dat, but geodata.assets does not provide it [E:geodata_missing|geosite.dat]", "The configuration needs geosite.dat, but the subscription does not supply it. Upload the file on the Updates page."],
 	["check failed [E:geodata_check]", "The router core rejected the geodata files with your settings. No files were replaced."],
 	["geodata geoip.dat: download failed (network) [E:geodata_download|geoip.dat|network]", "Could not download the geodata file geoip.dat (network). Check the router's internet connection or upload the file on the Updates page."],
-	["core missing, run core-update [E:core_missing]", "The Xray core is not installed. Install it on the Updates page."],
+	["core missing, run core-update [E:core_missing]", "The Xray core is not installed. Install it on the Home page."],
 	["Another operation is running: update-lists [E:operation_busy|update-lists]", "Another operation is running: \"Remote list update\". Wait until it finishes."],
 	["Another operation is running: custom-op [E:operation_busy|custom-op]", "Another operation is running: \"custom-op\". Wait until it finishes."],
 	["Interrupted: the operation was stopped before it finished. [E:operation_interrupted]", "The operation was interrupted (for example, by a router reboot). You can run it again."],
-	["Subscription returned an empty config [E:subscription_empty]", "The subscription returned an empty configuration."],
-	["Subscription URL must start with http:// or https:// [E:subscription_url]", "Enter the subscription link that starts with https://"],
+	["The provider returned an empty response. [E:subscription_empty]", "The provider returned an empty response."],
+	["⌛ Подписка истекла. Обратитесь в поддержку [E:subscription_refused|⌛ Подписка истекла. Обратитесь в поддержку]", "⌛ Подписка истекла. Обратитесь в поддержку"],
+	["<b>x</b> [E:subscription_refused|<b>x</b>]", "<b>x</b>"],
+	["The link must start with https://. [E:subscription_url]", "The link must start with https://."],
 	["Subscription download failed: http_404 [E:subscription_not_found]", "Subscription not found (HTTP 404). Check the link in your service account."],
 	["Failed to apply routing rules: nft: syntax error [E:routing_apply|nft: syntax error]", "Xray started, but the routing rules could not be applied: nft: syntax error"],
 	["Failed to update 1 of 3 remote lists: Remote lists exceed 8 MiB in total [E:lists_update|1|3|Remote lists exceed 8 MiB in total]", "Could not update 1 of 3 remote lists: Remote lists exceed 8 MiB in total"],
 	["Failed to update 1 of 1 remote lists: Remote list download failed: example.org [E:lists_update|1|1|Remote list download failed: example.org]", "Could not update 1 of 1 remote lists: Remote list download failed: example.org"],
 	["Remote lists exceed 8 MiB in total [E:lists_large]", "The remote lists are larger than 8 MiB in total. Remove some list links or use smaller lists."],
-	["Core update: cannot reach GitHub (API: network) [E:core_download|cannot reach GitHub (API: network)]", "Could not download the Xray core from GitHub. Check the router's internet connection, or install the core by hand: apk add --allow-untrusted xraywrt-core_*.apk. Details: cannot reach GitHub (API: network)"],
-	["Core update: download failed (http_403) [E:core_download|download failed (http_403)]", "Could not download the Xray core from GitHub. Check the router's internet connection, or install the core by hand: apk add --allow-untrusted xraywrt-core_*.apk. Details: download failed (http_403)"],
+	["Core update: cannot reach GitHub (API: network) [E:core_download|cannot reach GitHub (API: network)]", "Could not download the Xray core. Check the router's internet connection, or install the core by hand: apk add --allow-untrusted xraywrt-core_*.apk. Details: cannot reach GitHub (API: network)"],
+	["Core update: download failed (http_403) [E:core_download|download failed (http_403)]", "Could not download the Xray core. Check the router's internet connection, or install the core by hand: apk add --allow-untrusted xraywrt-core_*.apk. Details: download failed (http_403)"],
 	["Core update: unavailable [E:core_arch|mipsel_24kc]", "The core is not available for this router (mipsel_24kc); the current core is kept."],
-	["Core update: channel a/b@v1 publishes no sha256 for Xray-linux-64 [E:core_no_checksum|channel a/b@v1 publishes no sha256 for Xray-linux-64]", "The release does not publish a checksum for this core package, so it cannot be installed. Details: channel a/b@v1 publishes no sha256 for Xray-linux-64"],
 	["Core update: not enough flash: need 24 MiB, free 10 MiB [E:core_flash|24|10]", "Not enough free flash for the Xray core: 24 MiB needed, 10 MiB free."],
 	["Core update: not enough RAM: need 40 MiB, available 30 MiB [E:core_ram|40|30]", "Not enough free memory to download the Xray core: 40 MiB needed, 30 MiB available."],
-	["Core update: not enough RAM for a rollback copy of the old core: need 40 MiB, available 30 MiB; --no-rollback installs without it [E:core_rollback_ram|not enough RAM for a rollback copy of the old core: need 40 MiB, available 30 MiB; --no-rollback installs without it]", "Not enough free memory for a backup copy of the current core. Details: not enough RAM for a rollback copy of the old core: need 40 MiB, available 30 MiB; --no-rollback installs without it"],
-	["Core update: new core failed to start; no rollback copy (--no-rollback) [E:core_no_rollback|new core failed to start]", "The new core did not start, and there was no backup copy of the previous one. Install a core again on the Updates page. Details: new core failed to start"],
+	["Core update: new core failed to start; no rollback copy (--no-rollback) [E:core_no_rollback|new core failed to start]", "The new core did not start, and there was no backup copy of the previous one. Install a core again on the Home page. Details: new core failed to start"],
 	["Core update: new core failed to start, previous core restored [E:core_restored|new core failed to start]", "The previous core is restored. Details: new core failed to start"],
 	["Core update: new binary does not run on this router [E:core_binary]", "The core file does not run on this router. The current core is kept."],
 	["Core update: new core rejects the current config [E:core_config|]", "The new core does not accept your current configuration; the core was not updated."],
 	["Core update: sha256 mismatch [E:core_damaged]", "The downloaded core file is damaged. Try again."],
 	["Another core update is running [E:core_busy]", "The core is already being updated."],
-	["Xray core updated, but the service restart failed: config test failed [E:core_restart|config test failed]", "The Xray core was updated, but XrayWRT could not restart: config test failed. Press Start on Home."],
-	["Xray core updated, but the service restart failed [E:core_restart_empty]", "The Xray core was updated, but XrayWRT could not restart. Press Start on Home."],
 	["The config is empty: nothing was changed. [E:config_empty]", "The configuration is empty: nothing was changed."],
 	["The config is larger than 8 MiB. [E:config_large]", "The configuration is larger than 8 MiB."],
 	["There is no previous configuration. [E:config_no_previous]", "There is no previous configuration."],
-	["List rules is larger than 1 MiB. [E:list_large|rules]", "The \"My rules\" list is larger than 1 MiB."],
+	["List rules is larger than 1 MiB. [E:list_large|rules]", "The \"Sites and IP addresses\" list is larger than 1 MiB."],
 	["List direct_src is larger than 1 MiB. [E:list_large|direct_src]", "The \"Devices always direct\" list is larger than 1 MiB."],
 	["List custom is larger than 1 MiB. [E:list_large|custom]", "The \"custom\" list is larger than 1 MiB."],
 	["Runtime is busy (process 1234) [E:runtime_busy|1234]", "The router is busy with another task (process 1234). Try again in a minute."],
 	["XrayWRT could not start. See the system log. [E:service_start]", "XrayWRT could not start. See the log on the Help page."],
 	["Invalid XrayWRT settings [E:settings_invalid]", "XrayWRT settings are damaged. Save the Advanced page again or reinstall the package."],
-	["Line 2 of My rules (b.test) has no target. Add a space and one of: direct, core. [E:rules_no_target|2|b.test|direct, core]", "Line 2 of My rules (b.test) has no target. Add a space and one of: direct, core."],
-	["Line 1 of My rules (a.test gone): there is no target. [E:rules_unknown_target|1|a.test gone|gone|direct, core, proxy]", "Line 1 of My rules (a.test gone): there is no target \"gone\". Use one of: direct, core, proxy."],
-	["Line 3 of My rules (1.2.3.4;443 direct) is not valid. [E:rules_bad_entry|3|1.2.3.4;443 direct]", "Line 3 of My rules (1.2.3.4;443 direct) is not a site, an IP address, a subnet or a list link followed by one target. Write a site as its bare name, for example example.com."],
-	["My rules has more than 10000 sites. [E:rules_too_many|10000]", "My rules has more than 10000 sites."],
-	["the rule [E:rules_too_large|proxy|10000]", "The rule for \"proxy\" in My rules has more than 10000 addresses and was skipped. Use fewer or smaller lists."],
+	["Invalid rule [E:rules_qualified_domain_core|2|b.test;443]", "Line 2 in “Sites and IP addresses” (b.test;443): for a site with ports or a protocol, add direct or a named target."],
+	["Line 1 in “Sites and IP addresses” (a.test gone): there is no target. [E:rules_unknown_target|1|a.test gone|gone|direct, core, proxy]", "Line 1 in “Sites and IP addresses” (a.test gone): there is no target \"gone\". Use one of: direct, core, proxy."],
+	["Line 3 in “Sites and IP addresses” (1.2.3.4;443 direct) is not valid. [E:rules_bad_entry|3|1.2.3.4;443 direct]", "Line 3 in “Sites and IP addresses” (1.2.3.4;443 direct) is not a site, an IP address, a subnet or a list link optionally followed by one target. Write a site as its bare name, for example example.com."],
+	["“Sites and IP addresses” contains more than 10000 sites. [E:rules_too_many|10000]", "“Sites and IP addresses” contains more than 10000 sites."],
+	["the rule [E:rules_too_large|proxy|10000]", "The rule for \"proxy\" in “Sites and IP addresses” contains more than 10000 addresses and was skipped. Use fewer or smaller lists."],
 	["Invalid src entries: aa:bb (21 total) [E:list_invalid|src|aa:bb (21 total)]", "\"Devices via VPN\" has invalid lines: aa:bb (21 in total)"],
 	["Invalid src entries: 1.1.1.1 [E:list_invalid|src|1.1.1.1]", "\"Devices via VPN\" has invalid lines: 1.1.1.1"],
 	["Xray config not found: /opt/xraywrt/config.json [E:config_missing|/opt/xraywrt/config.json]", "Configuration file not found: /opt/xraywrt/config.json"],
@@ -334,10 +357,10 @@ test('public error path keeps Xray\'s own rejection lines', () => {
  assert.equal(api.errorText("Xray rejected the configuration [E:config_rejected]"), 'Xray rejected the configuration.');
  assert.equal(api.coreError('Xray 26.1.1 (Xray, x)\nConfiguration OK.'), 'Configuration OK.');
 });
-test('core restart errors take priority over nested rejection', () => {
+test('no-sniffing warnings do not assume a subscription', () => {
  const { api } = setup();
- assert.equal(api.errorText("Xray core updated, but the service restart failed: Xray rejected the configuration [E:core_restart|Xray rejected the configuration]"),
-  'The Xray core was updated, but XrayWRT could not restart: Xray rejected the configuration. Press Start on Home.');
+ assert.equal(api.errorText('x [E:provider_no_sniffing]'), 'The configuration has no site recognition: domain rules see only IP addresses.');
+ assert.equal(api.errorText('x [E:direct_no_sniffing]'), 'Direct site rules are ignored: the configuration has no site recognition.');
 });
 test('unmapped multi-line backend output stays intact', () => {
  const { api } = setup();
@@ -349,7 +372,7 @@ test('one-line backend errors map the last non-empty line of job stderr', () => 
  for (const [raw, plain] of BACKEND_ERRORS)
   assert.equal(api.errorText('time="2026-10-27" level=info msg="checking"\ntime="2026-10-27" level=error msg="bad config"\n' + raw + '\n\n'), plain, raw);
 });
-for (const op of ['save-config', 'restore-config', 'connect', 'use-subscription', 'update-subscription', 'auto-update', 'service', 'core-update']) {
+for (const op of ['save-config', 'restore-config', 'connect', 'use-subscription', 'update-subscription', 'delete-subscription', 'auto-update', 'service', 'core-update']) {
  test('unchanged-config note is limited to rejected config-install jobs: ' + op, async () => {
   const { api, timers } = setup();
   const configInstall = !['service', 'core-update'].includes(op);
@@ -382,6 +405,17 @@ test('background job errors of any operation use the plain backend text', async 
 	api.read = async () => ({ state: 'error', id: '6-1', op: 'update-lists', finished: 1000, now: 1001, error: "Interrupted: the operation was stopped before it finished. [E:operation_interrupted]" });
 	api.jobNotice(); await flush();
 	assert.deepEqual(shown, [[ '"Remote list update" failed: The operation was interrupted (for example, by a router reboot). You can run it again.', 'error' ]]);
+});
+test('a failed scheduled update Home already shows is not announced twice', async () => {
+	const reason = 'Expired [E:subscription_refused|Expired]';
+	for (const [op, error, stored, announced] of [['auto-update', reason, reason, false], ['auto-update', 'List failed [E:list_download|dst|network]', reason, true],
+		['auto-update', reason, undefined, true], ['update-subscription', reason, reason, true]]) {
+		const { sessionStorage } = storage(), { shown, ui } = notifications();
+		const { api } = setup({ sessionStorage, ui });
+		api.read = async () => ({ state: 'error', id: '7-1', op, finished: 1000, now: 1001, error });
+		api.jobNotice(stored); await flush();
+		assert.equal(shown.length, announced ? 1 : 0, op + ': ' + error);
+	}
 });
 test('readOnly follows the LuCI view permission', () => {
 	assert.equal(setup().api.readOnly(), false, 'no permission info: actions stay');
@@ -449,7 +483,7 @@ test('upload suffix uses cryptographic bytes encoded as lowercase hex', async ()
 });
 test('shared helpers', () => {
 	const { api } = setup();
-	assert.equal(api.modeLabel('proxy-first'), 'Everything via VPN except exclusions');
+	assert.equal(api.modeLabel('core'), 'Core');
 	assert.equal(api.linkButton('javascript:x', 'y'), null);
 	assert.equal(api.linkButton('https://example.org', '<unsafe>').tag, 'button');
 	assert.equal(api.infoGrid([['Key', '<unsafe>']]).attrs.class, 'mw-grid');
@@ -604,7 +638,7 @@ test('views keep action notices across reloads except plain load-error retry', (
 });
 test('api owns the interval label and geodata name rule', () => {
 	const { api } = setup();
-	assert.deepEqual([ '0', '6', '168' ].map(api.intervalLabel), [ 'Off (only manually)', '6 h', '7 days' ]);
+	assert.deepEqual([ '0', 0, '6', '24', 72, '168' ].map(api.intervalLabel), [ 'Never', 'Never', 'Every 6 h', 'Daily', 'Every 3 days', 'Weekly' ]);
 	assert(api.GEODATA_NAME.test('own-1.dat') && !api.GEODATA_NAME.test('../x.dat') && !api.GEODATA_NAME.test('x.txt'));
 });
 test('no shared helper copies in views', () => {
@@ -616,21 +650,10 @@ test('no shared helper copies in views', () => {
 		assert(!source.includes("res.action === 'hot_reloaded' ? _('Subscription"), name + ': action notice copy');
 	}
 });
-test('Stop works while another operation holds the job slot', () => {
-	const source = h.readSource('rootfs/www/luci-static/resources/view/xraywrt/overview.js');
-	assert(/status\.running \? \{ class: 'cbi-button' \}/.test(source), 'Stop is not locked by a running job');
-	assert(/if \(failed\) \{\s*await api\.write\('stop-now'\)/.test(source));
-	assert(/if \(fresh\.running\)\s*throw/.test(source), 'no success notice when the service still runs');
+test('the CLI detaches stop-now', () => {
 	assert(/^stop-now\)[^;]*init\.d\/xraywrt stop \) [^\n]*&$/m.test(h.readSource('rootfs/usr/bin/xraywrt')), 'stop-now is detached');
 });
-test('Connect on the Subscription page is the connect job', () => {
-	const source = h.readSource('rootfs/www/luci-static/resources/xraywrt/configuration.js');
-	assert(/if \(!sub\.url\)\s*return api\.busy\(save, async \(\) => \{[^}]*api\.connect\(link\)/.test(source));
-});
-test('overview has no long synchronous operations', () => {
-	assert(!longOperations.test(h.readSource('rootfs/www/luci-static/resources/view/xraywrt/overview.js')));
-});
-const longOperations = /(?:api\.write|fs\.exec)\([^;]*(?:core-check|core-update|geodata-update|update-subscription|add-subscription|use-subscription|delete-subscription|update-lists|apply-lists|save-config)|api\.service\((?!'(?:enable|disable)'\))|fs\.exec\([^;]*\/etc\/init\.d\/xraywrt[^;]*(?:start|stop|restart)/;
+const longOperations = /(?:api\.write|fs\.exec)\([^;]*(?:update-check|core-update|geodata-update|update-subscription|add-subscription|use-subscription|delete-subscription|update-lists|apply-lists|save-config)|api\.service\((?!'(?:enable|disable)'\))|fs\.exec\([^;]*\/etc\/init\.d\/xraywrt[^;]*(?:start|stop|restart)/;
 test('no long synchronous operations in views', () => {
 	for (const name of nodefs.readdirSync(h.sourcePath('rootfs/www/luci-static/resources/view/xraywrt')))
 		assert(!longOperations.test(h.readSource('rootfs/www/luci-static/resources/view/xraywrt/' + name)), name);
@@ -646,15 +669,13 @@ test('Xray command wrappers', async () => {
  assert.equal((await api.status()).state, 'running');
  assert.equal(JSON.stringify(await api.profiles()), '["a","b"]');
  assert.equal((await api.configCheck('/tmp/xraywrt-config.1')).error, 'bad', 'config-check JSON survives exit 1');
- assert.equal((await api.runtimeConfig()).generated, false);
- await api.coreCheck();
+ assert.equal((await api.readLarge('runtime-config')).generated, false);
  await api.coreUpdate();
- await api.coreUpdate({ noRollback: true });
  await api.geodataUpdate({ force: true });
  await api.geodataUpdate({ file: '/tmp/xraywrt-geodata.1', name: 'geosite.dat' });
  assert.deepEqual(execs, ['/usr/bin/xraywrt-read status-json', '/usr/bin/xraywrt-read profiles', '/usr/bin/xraywrt config-check /tmp/xraywrt-config.1',
   '/usr/bin/xraywrt-read runtime-config']);
- assert.deepEqual(jobs, ['core-check', 'core-update', 'core-update --no-rollback', 'geodata-update --force', 'geodata-update --file /tmp/xraywrt-geodata.1 --name geosite.dat']);
+ assert.deepEqual(jobs, ['core-update', 'geodata-update --force', 'geodata-update --file /tmp/xraywrt-geodata.1 --name geosite.dat']);
 });
 test('the subscription link comes unmasked only through the write ACL', async () => {
  for (const [permission, bin] of [[true, '/usr/bin/xraywrt'], [null, '/usr/bin/xraywrt'], [false, '/usr/bin/xraywrt-read']]) {
@@ -684,13 +705,24 @@ test('balancer wrappers preserve empty target and ACL separation', async () => {
  assert(!acl.read.file['/usr/bin/xraywrt'], 'read cannot execute mutating backend');
  assert(acl.write.file['/usr/bin/xraywrt'].includes('exec'));
 });
+test('ACL: only write reads and writes the xraywrt UCI', () => {
+ const acl = JSON.parse(h.readSource('rootfs/usr/share/rpcd/acl.d/luci-app-xraywrt.json'))['luci-app-xraywrt'];
+ // rpcd's array form grants only the section name ("write") as function: uci get needs "read".
+ assert.deepEqual(acl.write.uci, { xraywrt: ['read', 'write'] });
+ assert.equal(acl.read.uci, undefined, 'read gets no UCI: it holds the subscription links');
+});
 test('support report is readable, allowlisted and contains failures only', () => {
  const { api } = setup();
  const secret = 'https://example.com/token uuid=12345678-1234-abcd-ABCD-123456789012 password=secret';
- const report = api.reportText({ status: { version: '1.2.3', core: '26.1', mode: 'direct-first', state: 'failed', core_installed: true, config_valid: false, config_error: secret, last_error: secret, warnings: [secret], errors: [secret] }, diagnostics: { flash_free_kb: 1234, ram_available_kb: 5678, config_test: { output: [secret] } }, checks: [[false, secret, secret]], logs: { available: true, lines: [secret] } });
- for (const value of ['1.2.3', '26.1', 'Only selected sites via VPN', 'Config has errors', 'Update the subscription']) assert(report.includes(value), value);
+ const report = api.reportText({ status: { version: '1.2.3', core: '26.1', mode: 'fake-ip', state: 'failed', core_installed: true, config_valid: false, config_error: secret, last_error: secret, warnings: [secret], errors: [secret] }, diagnostics: { flash_free_kb: 1234, ram_available_kb: 5678, config_test: { output: [secret] } }, checks: [[false, secret, secret]], logs: { available: true, lines: [secret] } });
+ for (const value of ['1.2.3', '26.1', 'Fake-IP', 'Config has errors', 'Update the subscription']) assert(report.includes(value), value);
  for (const value of [secret, 'example.com', 'token', 'secret', '12345678', 'Log:', '{', 'Xray-core']) assert(!report.includes(value), value);
- assert(!report.includes('Press Start on Home.'), 'no misleading start advice when config invalid');
+ assert(!report.includes('Press Restart on Home.'), 'no misleading restart advice when config invalid');
+ const download = 'geodata x.dat: download failed (network) [E:geodata_download|x.dat|network]';
+ const notChecked = api.reportText({ status: { state: 'failed', core_installed: true, config_valid: false, config_error: download, last_error: download } });
+ assert(!notChecked.includes('Config has errors') && notChecked.includes('Press Restart on Home.'), 'a failed download is not a config error');
+ assert.equal(api.configValid(false, download + '\n'), null, 'a trailing code means not checked');
+ assert.equal(api.configValid(false, 'Failed to start: outbound tag "x [E:core_missing]" invalid\nXray rejected the configuration [E:config_rejected]'), false, 'an echoed code inside a rejection stays a rejection');
 });
 test('support report safely identifies invalid settings and a busy DNS port', () => {
  const { api } = setup();
@@ -698,19 +730,19 @@ test('support report safely identifies invalid settings and a busy DNS port', ()
  const report = api.reportText({ status: st, diagnostics: { dns_guard_error: 'owner secret [E:dns_port_busy|owner-secret]' } });
  assert(report.includes('XrayWRT settings are damaged.'));
  assert(report.includes('Port 53 is occupied.'));
- assert(!report.includes('Press Start on Home.') && !report.includes('No known problems found.'));
+ assert(!report.includes('Press Restart on Home.') && !report.includes('No known problems found.'));
  assert(!report.includes('secret') && !report.includes('owner'));
  assert.equal((report.match(/Port 53 is occupied\./g) || []).length, 1);
  const running = api.reportText({ status: { core_installed: true, state: 'running', policy_active: true }, diagnostics: { dns_guard_error: 'private [E:dns_port_busy|private]' } });
  assert(running.includes('Disable the other DNS service.') && !running.includes('then start XrayWRT.'));
  const dnsOnly = api.reportText({ status: { core_installed: true, state: 'failed' }, diagnostics: { dns_guard_error: 'private [E:dns_port_busy|private]' } });
- assert(dnsOnly.includes('Port 53 is occupied.') && !dnsOnly.includes('Press Start on Home.'));
+ assert(dnsOnly.includes('Port 53 is occupied.') && !dnsOnly.includes('Press Restart on Home.'));
 });
 test('support report treats current DNS diagnostics as authoritative', () => {
  const { api } = setup();
  const status = { core_installed: true, state: 'failed', last_error: 'private [E:dns_port_busy|private]' };
  const cleared = api.reportText({ status, diagnostics: { dns_guard_error: null } });
- assert(!cleared.includes('Port 53 is occupied.') && cleared.includes('Press Start on Home.'));
+ assert(!cleared.includes('Port 53 is occupied.') && cleared.includes('Press Restart on Home.'));
  const missing = api.reportText({ status });
  assert(!missing.includes('Port 53 is occupied.') && !missing.includes('private'));
 });
@@ -718,8 +750,29 @@ test('support report distinguishes degraded state and unknown checks', () => {
  const { api } = setup();
  const degraded = api.reportText({ status: { core_installed: true, state: 'degraded', degraded_reason: 'observatory', policy_active: true } });
  assert(degraded.includes('Degraded') && degraded.includes('VPN server is not responding'));
+ for (const [state, value] of [['running', 'Running'], ['stopped', 'Not running'], ['failed', 'Stopped because of an error'], ['starting', 'Starting…'], ['degraded', 'Degraded']])
+  assert(api.reportText({ status: { state } }).includes('\nService: ' + value + '\n'), state);
  const unknown = api.reportText({ status: { core_installed: true, state: 'starting' } });
  assert(unknown.includes('No known problems found.') && !unknown.includes('No problems found.'));
+});
+test('support report carries what Home says about the subscription and the app version', () => {
+ const { api } = setup();
+ const report = api.reportText({ status: { core_installed: true, state: 'running', policy_active: true, subscription_error: 'Expired [E:subscription_refused|Expired]',
+  warnings: ["The provider's configuration is made for XrayWRT 9.9.9 or newer. Installed: 0.2.1. [E:app_outdated|9.9.9|0.2.1]", 'private [E:provider_no_sniffing]'] } });
+ assert(report.endsWith('\n- The last subscription update failed: Expired\n- The provider\'s configuration is made for XrayWRT 9.9.9 or newer. Installed: 0.2.1.'), report);
+ assert(!report.includes('private') && !report.includes('sniffing'), 'other warnings stay out');
+});
+test('support report states a plain-http subscription in one line', () => {
+ const { api } = setup();
+ const report = api.reportText({ status: { core_installed: true, state: 'running', policy_active: true, subscription_insecure: true } });
+ assert(report.endsWith('\n- The subscription link uses plain http, so the subscription is not updated.'), report);
+});
+test('support report opens with the OpenWrt release and uptimes', () => {
+ const { api } = setup();
+ const report = api.reportText({ status: { state: 'running' }, diagnostics: { openwrt: 'OpenWrt 24.10.0\nmediatek/filogic', uptime_s: 93784, xray_uptime_s: 125 } });
+ for (const line of ['OpenWrt: OpenWrt 24.10.0 mediatek/filogic', 'Router uptime: 1 d 2 h', 'Xray running for: 2 min']) assert(report.includes(line + '\n'), line);
+ const unknown = api.reportText({ status: {}, diagnostics: {} });
+ assert(unknown.includes('OpenWrt: —') && unknown.includes('Router uptime: —') && !unknown.includes('Xray running for'));
 });
 test('support report accepts numeric core version and rejects injected version suffixes', () => {
  const { api } = setup();
@@ -728,33 +781,11 @@ test('support report accepts numeric core version and rejects injected version s
 });
 test('support report omits dynamic values and ignores healthy checks', () => {
  const { api } = setup();
- const report = api.reportText({ status: { version: '1.0', core: 'brand secret', mode: 'proxy-first', state: 'running', core_installed: true, config_valid: true, policy_active: true, dns_ok: true, custom_dns_servers: ['secret'] }, checks: [[true, 'OK SECRET', 'SECRET']] });
+ const report = api.reportText({ status: { version: '1.0', core: 'brand secret', mode: 'core', state: 'running', core_installed: true, config_valid: true, policy_active: true, dns_ok: true, custom_dns_servers: ['secret'] }, checks: [[true, 'OK SECRET', 'SECRET']] });
  assert(!report.includes('brand secret') && !report.includes('OK SECRET') && !report.includes('SECRET'));
  assert(report.includes('dnsmasq has its own upstream servers'));
 });
 function nodes(n) { return !n || typeof n !== 'object' ? [] : [n, ...(n.children || []).flatMap(nodes)]; }
-test('connection check asks the router, shows the direct-first hint and handles errors', async () => {
- for (const outcome of ['ok', 'error', 'malformed']) {
-  let read;
-  const { api } = setup();
-  api.read = async (...args) => { if (args[0] !== 'check-ip') return {}; read = args; if (outcome === 'error') throw Error('exit 1'); return outcome === 'malformed' ? {} : { ip: '<unsafe>', country: 'DE' }; };
-  const overview = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', {
-   E, api, view: { extend: v => v }, poll: { add() {} },
-   fetch: async () => { throw Error('the browser must not be asked'); }
-  }).module;
-  const page = overview.render([{ core_installed: true, mode: 'direct-first', running: true, subscription_configured: true }, {}, []]);
-  const all = nodes(page);
-  const button = all.find(n => n.tag === 'button' && n.children.includes('Check connection'));
-  assert(button, 'connection button');
-  assert.equal(read, undefined, 'no request before clicking');
-  const proxyPage = overview.render([{ core_installed: true, mode: 'proxy-first', running: true, subscription_configured: true }, {}, []]);
-  await button.click();
-  assert.deepEqual(read, ['check-ip']);
-  assert.equal(button.disabled, false);
-  assert(all.some(n => n.textContent === (outcome === 'ok' ? "Router's internet IP: <unsafe>, country DE (sites outside the VPN lists go direct)" : 'Could not check: the check site is unavailable.')));
-  assert(nodes(proxyPage).find(n => n.tag === 'button' && n.children.includes('Check connection')), 'proxy-first has the check too');
- }
-});
 test('Help copies report over plain HTTP without the Clipboard API', async () => {
  let area, removed = false;
  const { api } = setup(); api.readLarge = async () => ({ available: false });
@@ -775,17 +806,28 @@ test('Help copies report without reading logs', async () => {
   E, api, view: { extend: v => v }, configuration: { render: () => E('div') },
   navigator: { clipboard: { writeText: async text => { copied = text; } } }
  }).module;
- const page = help.render([{ version: '1.0', mode: 'proxy-first', flags: { dns_hijack: true, disable_quic: false }, lists: { dst: 777 }, interfaces: ['private-lan'] }, { provider_sources: { vpn: { addresses: ['192.0.2.1'] } } }, { router_model: 'Test router' }]);
+ const page = help.render([{ version: '1.0', mode: 'core', block_client_ipv6: true, flags: { dns_hijack: true, disable_quic: false, block_client_ipv6: true, enabled: true }, lists: { dst: 777 }, interfaces: ['private-lan'] }, { provider: { mode: 'fake-ip' } }, { router_model: 'Test router' }]);
  const copy = nodes(page).find(n => n.tag === 'button' && n.children.includes('Copy summary'));
  assert(copy, 'copy summary action'); await copy.click();
  assert.deepEqual(reads, []);
- for (const value of ['1.0', 'Test router', 'dns_hijack: yes', 'disable_quic: no']) assert(copied.includes(value), value);
- for (const value of ['password=secret', '192.0.2.1', '777', 'private-lan']) assert(!copied.includes(value), value);
+ for (const value of ['1.0', 'Test router', '\nHijack DNS: yes\n', '\nBlock QUIC for VPN traffic: no\n', '\nBlock external IPv6 from clients: no effect in this mode\n']) assert(copied.includes(value), value);
+ for (const value of ['password=secret', 'fake-ip', '777', 'private-lan', 'dns_hijack', 'disable_quic', 'block_client_ipv6', 'enabled']) assert(!copied.includes(value), value);
+});
+test('report dates are the browser time with its UTC offset', () => {
+ const { api } = setup();
+ for (const epoch of [1764999960, 1766999940]) {
+  const value = api.reportDate(epoch), m = value.match(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d) UTC([+-]\d\d:\d\d)$/);
+  assert(m, value);
+  assert.equal(Date.parse(m[1] + 'T' + m[2] + ':00' + m[3]), epoch * 1000, value);
+ }
+ assert.equal(api.reportDate(0), '');
 });
 test('Help downloads a local detailed report only after explicit confirmation', async () => {
- for (const scenario of ['cancel', 'download', 'partial', 'readonly']) {
+
+ for (const scenario of ['cancel', 'download', 'partial', 'hidden', 'readonly']) {
   const { api } = setup(); let warning, report, download; const reads = [];
   api.readOnly = () => scenario === 'readonly';
+  api.read = async name => { assert.equal(name, 'diagnostics-json'); return { router_model: 'Fresh router' }; };
   api.confirm = async (_title, message) => { warning = message; return scenario !== 'cancel'; };
   api.readLarge = async (...args) => {
    reads.push(args);
@@ -795,6 +837,7 @@ test('Help downloads a local detailed report only after explicit confirmation', 
    }
    if (args[0] === 'lists-json') return { rules: 'test.example core' };
    if (args[0] === 'report-logs') return { available: true, lines: ['[Info] active', '[Debug] detail'] };
+   if (args[0] === 'balancers') return { running: true, balancers: [{ tag: 'auto', targets: ['srv-nl', 'srv-de', 'srv-fi'], selected: ['srv-nl'] }] };
    throw Error('unexpected command');
   };
   const help = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/help.js', {
@@ -802,17 +845,41 @@ test('Help downloads a local detailed report only after explicit confirmation', 
    api, view: { extend: v => v }, configuration: { render: () => E('div') }, Blob,
    URL: { createObjectURL: blob => { report = blob.text(); return 'blob:local'; }, revokeObjectURL() {} }, setTimeout: fn => fn()
   }).module;
-  const page = help.render([{ version: '1.0' }, { provider_sources: { vpn: { addresses: ['192.0.2.1'] } } }, { router_model: 'Test router' }]);
+  // Only the partial report has a failed scheduled update on record.
+  const subscription_error = scenario === 'partial' ? 'Expired [E:subscription_refused|Expired]' : undefined;
+  const page = help.render([{ version: '0.1.0-git-abc', subscription_configured: true, subscription_error, enabled: true, flags: { enabled: true }, updates: { last_check: 1764999960 } }, { subscription: { hide_config: scenario === 'hidden' }, provider: { mode: 'fake-ip' } },
+   { router_model: 'Stale router' }, { url: 'https://sub.example.net/…', last_update: 1764999960, expire: 1766999940, support_url: 'https://help.example.net/personal-token', subscriptions: [{ name: 'Home plan' }] }]);
   const button = nodes(page).find(n => n.tag === 'button' && n.children.includes('Download detailed report'));
   assert.deepEqual(reads, [], 'no collection on render');
   if (scenario === 'readonly') { assert(!button); continue; }
-  assert(button); await button.click(); assert.match(warning, /keys, passwords and tokens/);
+  assert(button); await button.click(); assert.match(warning, /keys and passwords are masked/);
   if (scenario === 'cancel') { assert.deepEqual(reads, []); assert(!download); continue; }
-  assert.deepEqual(reads, [['report-config'], ['lists-json'], ['report-logs']]);
+  assert.deepEqual(reads, scenario === 'hidden' ? [['lists-json'], ['report-logs'], ['balancers']] : [['report-config'], ['lists-json'], ['report-logs'], ['balancers']]);
   assert.equal(download.href, 'blob:local'); assert.equal(download.download, 'xraywrt-report.txt');
   const content = await report;
-  for (const value of ['Test router', '192.0.2.1', 'test.example core', '[Info] active', '[Debug] detail']) assert(content.includes(value), value);
+  for (const value of ['Fresh router', 'fake-ip', 'test.example core', '[Info] active', '[Debug] detail',
+   'Subscription service: sub.example.net\n']) assert(content.includes(value), value);
+  assert.equal((content.match(/The last subscription update failed/g) || []).length, scenario === 'partial' ? 1 : 0, 'the failed scheduled update only when recorded, once');
+  assert.equal(content.includes('\n- The last subscription update failed: Expired\n\n--- System information ---'), scenario === 'partial', 'with the problems of the summary');
+  assert(!content.includes('Last failed subscription update'), 'no placeholder');
+  // The report's dates state their zone (the log is in the router's); the page keeps the short local form.
+  for (const [label, epoch] of [['Last update', 1764999960], ['Subscription expiry', 1766999940], ['Last check for updates', 1764999960]])
+   assert(content.includes('\n' + label + ': ' + api.reportDate(epoch) + '\n'), label);
+  assert(!nodes(page).some(n => typeof n === 'string' && n.includes(' UTC')), 'pages keep the local date form');
+  // The subscription appears only as its host: no link, support page or subscription names.
+  for (const value of ['Stale router', 'https://sub.example.net', 'personal-token', 'Home plan', '--- Details ---']) assert(!content.includes(value), value);
+  assert.equal(content.match(/^Router model: /gm).length, 1, 'a fact printed by the summary is not repeated');
+  assert(content.includes('XrayWRT version: 0.1.0-git-abc\n'), 'a version the summary cannot print is kept in the facts');
+  assert(content.includes('\nStarts on boot: yes\n') && !content.includes('enabled: '), 'the boot fact, not the raw flag');
+  const headings = content.match(/^--- .* ---$/gm);
+  assert.deepEqual(headings, ['--- System information ---', '--- Site and device rules ---',
+   ...(scenario === 'hidden' ? [] : ['--- Running configuration ---']), '--- Log (up to 1000 recent lines) ---', '--- Raw data (JSON) ---'], 'raw JSON comes last, once');
+  if (scenario === 'hidden')
+   assert(content.includes('Server groups: 1 (servers: 3)') && !content.includes('srv-') && !content.includes('Server group auto'), 'hidden config: counts only');
+  else
+   assert(content.includes('Server group auto: srv-nl (servers in the group: 3)'), 'selected server per group');
   if (scenario === 'partial') assert(content.includes('Not available') && !content.includes('secret transport error'));
+  else if (scenario === 'hidden') assert(!content.includes('Running configuration') && !content.includes('test-key'));
   else assert(content.includes('{"privateKey":"test-key"}'));
  }
 });
@@ -839,6 +906,7 @@ test('application results distinguish partial, stopped, degraded and old success
  const { api } = setup();
  assert.equal(api.resultNotice({ warnings: ['Unverified files'] }, 'Installed'), 'Installed Unverified files');
  assert.equal(api.resultNotice({ apply_status: 'partial', warnings: ['Routing failed'] }, 'Applied'), 'Routing failed');
+ assert.match(api.resultNotice({ apply_status: 'partial', warnings: [] }, 'Applied'), /routing could not be applied/i);
  assert.match(api.resultNotice({ apply_status: 'saved', pending_reason: 'degraded' }, 'Applied'), /saved.*recover/i);
  assert.match(api.resultNotice({ apply_status: 'saved', pending_reason: 'stopped' }, 'Applied'), /saved.*start/i);
  assert.equal(api.resultNotice({ apply_status: 'saved', pending_reason: 'starting' }, 'Applied'), 'Settings saved. XrayWRT is still starting.');
@@ -867,9 +935,16 @@ test('unseen completed partial job is announced as warning, not success', async 
   result: { apply_status: 'partial', warnings: ['Routing needs retry'] } });
  api.jobNotice(); await flush(); assert.deepEqual(n.shown, [['Routing needs retry', 'warning']]);
 });
+let done = 0;
+process.on('exit', () => {
+	if (done === tests.length) return;
+	console.error(`not ok - api: ${tests.length - done} tests never finished`);
+	process.exitCode = 1;
+});
 (async () => {
 	for (const [name, fn] of tests) {
 		try { await fn(); console.log('ok - api ' + name); }
 		catch (err) { console.error('not ok - api ' + name + ': ' + err.message); process.exitCode = 1; }
+		done++;
 	}
 })();

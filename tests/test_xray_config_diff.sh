@@ -3,7 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/testlib.sh"
 tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
-base="$ROOT_DIR/tests/fixtures/xray/out/single.proxy-first.json"
+base="$ROOT_DIR/tests/fixtures/xray/out/single.core.json"
 check_diff() {
  local expected="$1" filter="$2"
  jq "$filter" "$base" >"$tmpdir/new.json"

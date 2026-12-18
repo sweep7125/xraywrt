@@ -16,11 +16,7 @@ PROFILE_FILE="$RUNTIME_CONFIG.profile"
 RUNTIME_LOCK_FILE="$PKG_STATE_DIR/lock"
 SUBSCRIPTION_META_FILE="$tmpdir/subscription.json"
 CRON_FILE="$tmpdir/crontab"
-LIST_DIR="$tmpdir/lists"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src"
-DIRECT_SRC_LIST_FILE="$LIST_DIR/direct_src"
-POLICY_CACHE_DIR="$tmpdir/cache"
+setup_list_paths "$tmpdir"
 DNS_AUTO_RESOLVFILE="$tmpdir/resolv.auto"
 printf 'nameserver 192.0.2.53\n' >"$DNS_AUTO_RESOLVFILE"
 NFT_APPLIED_FILE="$tmpdir/nft.applied"
@@ -67,7 +63,8 @@ http_fetch() {
 		[ -z "${SUB_FAIL:-}" ] && [ -f "$bodies/$tag" ] || { FETCH_ERROR=http_404; return 1; }
 		cp "$bodies/$tag" "$2"
 		FETCH_HDR="$6"
-		printf 'HTTP/1.1 200 OK\r\nprofile-title: Title %s\r\nprofile-update-interval: 12\r\nsubscription-userinfo: upload=1; download=2; total=100; expire=0\r\n' "$tag" >"$6"
+		printf '%s\n' "${redirects:-}" >"$6"
+		printf 'HTTP/1.1 200 OK\r\nprofile-title: Title %s\r\nprofile-update-interval: 12\r\nsubscription-userinfo: upload=1; download=2; total=100; expire=0\r\n' "$tag" >>"$6"
 		;;
 	*)
 		FETCH_ERROR=network
@@ -105,7 +102,7 @@ fake_uci_reset
 # The link is saved only after the install: the generator must already see a provider's config.
 eval "orig_$(declare -f xray_params_json)"
 xray_params_json() { orig_xray_params_json | tee -a "$tmpdir/params"; }
-out="$(subscription_add https://p.example/a)"
+out="$(redirects=$'HTTP/2 308\r\nLocation: /a\r\n\r\n' subscription_add https://p.example/old/a)"
 a="$(id_of a)"
 [ -s "$tmpdir/params" ] || fail 'first connect generated no config'
 assert_eq true "$(jq -s 'all(.from_subscription)' "$tmpdir/params")" 'first connect is generated as a subscription config'
@@ -117,7 +114,7 @@ pass 'add first subscription behaves like Connect'
 
 # --- add a second one: saved inactive, the running config is untouched
 : >"$events"
-out="$(subscription_add https://p.example/b)"
+out="$(redirects=$'HTTP/1.1 301 Moved\r\nLocation: https://p.example/b\r\n\r\n' subscription_add https://p.example/old/b)"
 b="$(id_of b)"
 assert_eq "$b" "$(printf '%s' "$out" | jq -r .id)" 'add reports the new id'
 assert_eq added "$(printf '%s' "$out" | jq -r .action)" 'add reports the action'
@@ -131,6 +128,16 @@ assert_eq 2 "$(jq '.subscriptions | length' <<<"$json")" 'both listed'
 assert_eq 'Title b' "$(jq -r --arg id "$b" '.subscriptions[] | select(.id == $id) | .name' <<<"$json")" 'name is the provider title'
 assert_eq "$a" "$(jq -r '.subscriptions[] | select(.active) | .id' <<<"$json")" 'active row marked'
 assert_eq 100 "$(jq -r --arg id "$b" '.subscriptions[] | select(.id == $id) | .meta.total' <<<"$json")" 'inactive row has its traffic'
+mkdir -p "$tmpdir/damaged/$b"
+echo '{' >"$tmpdir/damaged/$b/subscription.json"
+XRAY_SUBS_DIR="$tmpdir/damaged" subscription_json --mask | jq -e --arg id "$b" \
+ '.subscriptions[] | select(.id == $id) | .name == "p.example" and .meta == {}' >/dev/null || fail 'damaged inactive metadata falls back to the host only'
+printf '%s\n' '{"profile_title":"\u0000"}' >"$tmpdir/damaged/$b/subscription.json"
+XRAY_SUBS_DIR="$tmpdir/damaged" subscription_json --mask | jq -e --arg id "$b" \
+ '.subscriptions[] | select(.id == $id) | .name == "p.example" and .meta.profile_title == "\u0000"' >/dev/null || fail 'NUL-only title falls back to host without changing metadata'
+printf '%s\n' '{"profile_title":"Ti\u0000tle\n\u0000"}' >"$tmpdir/damaged/$b/subscription.json"
+XRAY_SUBS_DIR="$tmpdir/damaged" subscription_json --mask | jq -e --arg id "$b" \
+ '.subscriptions[] | select(.id == $id) | .name == "Title"' >/dev/null || fail 'display title removes NULs before trailing newlines'
 pass 'add second subscription is saved inactive'
 
 # The read role gets the host only: the link is the credential.
@@ -168,14 +175,13 @@ printf 'OWN' >"$XRAY_SHARE_DIR/own.dat"
 printf 'LINK' >"$XRAY_SHARE_DIR/link.dat"
 printf 'own.dat\n' >"$GEODATA_MANUAL_FILE"
 fake_uci_set xraywrt.settings.geodata_asset 'link.dat=https://own.example/link.dat'
-uci_set mode direct-first
+uci_set mode fake-ip
 uci_set dns_hijack 0
 uci add_list xraywrt.settings.provider_override=mode
 uci add_list xraywrt.settings.balancer_override=main=node-a
 printf '192.0.2.1 core\nexample.org direct\n' >"$RULES_FILE"
 subscription_option_set "$a" profile P1
 
-uci_set block_https_svcb 1
 uci_set discord_voice 1
 
 # --- switch A -> B: B has no geodata yet, so it is downloaded; A's goes to its directory
@@ -194,11 +200,10 @@ assert_false 'no journal left' test -e "$XRAY_SUBS_DIR/.switch"
 assert_eq 'Title b' "$(jq -r '.profile_title' "$SUBSCRIPTION_META_FILE")" "B's metadata is live"
 assert_eq 'OWN:LINK' "$(cat "$XRAY_SHARE_DIR/own.dat"):$(cat "$XRAY_SHARE_DIR/link.dat")" 'own rule databases stay in place'
 assert_eq 0 "$(uci_get discord_voice)" 'new subscription defaults Discord Voice off'
-assert_eq 0 "$(uci_get block_https_svcb)" 'new subscription defaults HTTPS/SVCB opt-in off'
-assert_eq 'proxy-first:0' "$(uci_get mode):$(uci_get dns_hijack)" 'a new subscription starts with default settings'
+assert_eq 'core:1' "$(uci_get mode):$(uci_get dns_hijack)" 'a new subscription starts with default settings'
 assert_eq '' "$(uci_get provider_override)$(uci_get balancer_override)" 'no overrides for B'
 assert_eq '' "$(cat "$RULES_FILE")" 'empty My rules for B'
-assert_eq 'direct-first:0:mode:main=node-a' "$(subscription_option "$a" mode):$(subscription_option "$a" dns_hijack):$(subscription_option "$a" provider_override):$(subscription_option "$a" balancer_override)" "A's settings are kept in its section"
+assert_eq 'fake-ip:0:mode:main=node-a' "$(subscription_option "$a" mode):$(subscription_option "$a" dns_hijack):$(subscription_option "$a" provider_override):$(subscription_option "$a" balancer_override)" "A's settings are kept in its section"
 assert_eq $'192.0.2.1 core\nexample.org direct' "$(cat "$XRAY_SUBS_DIR/$a/lists/rules.txt")" "A's My rules are kept"
 assert_eq unchanged "$(subscription_use "$b" | jq -r .action)" 'switching to the active subscription changes nothing'
 pass 'switch moves geodata, settings and lists both ways'
@@ -210,11 +215,10 @@ subscription_use "$a" >/dev/null
 assert_eq '' "$(cat "$fetches")" 'switching back fetches nothing'
 cmp -s "$XRAY_CONFIG" "$bodies/a" || fail 'A installed again'
 assert_eq 1 "$(uci_get discord_voice)" 'switch back restores Discord Voice'
-assert_eq 1 "$(uci_get block_https_svcb)" 'switch back restores HTTPS/SVCB opt-in'
 share_has geosite.dat a
 share_has geoip.dat a
 assert_eq "https://geo.example.com/b/geosite.dat" "$(cat "$XRAY_SUBS_DIR/$b/share/geosite.dat")" "B's same-named file is parked, not mixed up"
-assert_eq 'direct-first:0:mode:main=node-a:P1' "$(uci_get mode):$(uci_get dns_hijack):$(uci_get provider_override):$(uci_get balancer_override):$PROFILE_NAME" "A's settings, lists and server are back"
+assert_eq 'fake-ip:0:mode:main=node-a:P1' "$(uci_get mode):$(uci_get dns_hijack):$(uci_get provider_override):$(uci_get balancer_override):$PROFILE_NAME" "A's settings, lists and server are back"
 assert_eq $'192.0.2.1 core\nexample.org direct' "$(cat "$RULES_FILE")" "A's My rules are back"
 assert_eq '10.0.0.1 core' "$(cat "$XRAY_SUBS_DIR/$b/lists/rules.txt")" "B's list edits were kept"
 assert_eq 'OWN:LINK' "$(cat "$XRAY_SHARE_DIR/own.dat"):$(cat "$XRAY_SHARE_DIR/link.dat")" 'own rule databases survive both switches'
@@ -245,7 +249,7 @@ rm -f "$tmpdir/core.fail"
 assert_eq "$a" "$(uci_get subscription)" 'active id restored'
 cmp -s "$XRAY_CONFIG" "$bodies/a" || fail 'config restored'
 share_has geosite.dat a
-assert_eq 'direct-first:mode:203.0.113.9 core' "$(uci_get mode):$(uci_get provider_override):$(cat "$RULES_FILE")" 'settings and lists restored'
+assert_eq 'fake-ip:mode:203.0.113.9 core' "$(uci_get mode):$(uci_get provider_override):$(cat "$RULES_FILE")" 'settings and lists restored'
 assert_false 'no journal left' test -e "$XRAY_SUBS_DIR/.switch"
 assert_false 'the active one has no parked copy' test -e "$XRAY_SUBS_DIR/$a"
 assert_eq 'OWN:LINK' "$(cat "$XRAY_SHARE_DIR/own.dat"):$(cat "$XRAY_SHARE_DIR/link.dat")" 'own rule databases survive a failed switch'
@@ -275,7 +279,7 @@ subscription_recover
 assert_eq "$a" "$(uci_get subscription)" 'recovery restores the active id'
 cmp -s "$XRAY_CONFIG" "$bodies/a" || fail 'config unchanged'
 share_has geosite.dat a
-assert_eq 'direct-first:203.0.113.9 core' "$(uci_get mode):$(cat "$RULES_FILE")" 'recovery restores settings and lists'
+assert_eq 'fake-ip:203.0.113.9 core' "$(uci_get mode):$(cat "$RULES_FILE")" 'recovery restores settings and lists'
 assert_false 'journal gone' test -e "$XRAY_SUBS_DIR/.switch"
 interrupt forward
 subscription_recover
@@ -307,11 +311,11 @@ assert_eq "$b" "$(uci_get subscription)" 'the stored subscription stays active'
 cmp -s "$XRAY_CONFIG" "$bodies/b" || fail 'stored config keeps running'
 subscription_use "$a" >/dev/null
 subscription_option_set "$b" updated "$(($(date +%s) - 30 * 3600))"
-uci_set subscription_auto_update 0
+subscription_option_set "$b" subscription_interval never
 : >"$fetches"
 subscription_use "$b" >/dev/null
 assert_eq 0 "$(fetched https://p.example/b)" 'no update with auto-update off'
-uci_set subscription_auto_update 1
+uci_set subscription_interval provider
 subscription_use "$a" >/dev/null
 pass 'stale subscription is updated on switch only when due'
 
@@ -329,16 +333,23 @@ assert_eq "$a" "$(uci_get subscription)" 'still active'
 with_lock subscription_delete "$b" >/dev/null
 with_lock subscription_delete "$c" >/dev/null
 assert_eq 1 "$(subscription_ids | wc -l | tr -d ' ')" 'one left'
-with_lock subscription_delete "$a" >/dev/null
+printf 'older version of A\n' >"$XRAY_CONFIG_BACKUP"
+share_has geosite.dat a
+out="$(with_lock subscription_delete "$a")"
+assert_eq '{"action":"deleted"}' "$out" 'the last delete reports a plain delete'
 assert_eq '' "$(uci_get subscription)$(subscription_ids)" 'the last one can go'
-cmp -s "$XRAY_CONFIG" "$bodies/a" || fail 'the config stays as a hand-written one'
-assert_eq 'direct-first:P1' "$(uci_get mode):$(uci_get profile)" 'settings and server stay'
+cmp -s "$XRAY_CONFIG" "$XRAY_DEFAULT_CONFIG" || fail 'the packaged default replaces its config'
+assert_false 'no backup of its config is left' test -e "$XRAY_CONFIG_BACKUP"
+assert_false 'restore-config cannot bring it back' config_restore 2>"$tmpdir/err"
+assert_file_contains "$tmpdir/err" config_no_previous 'nothing to restore'
+assert_false 'its rule databases are gone' test -e "$XRAY_SHARE_DIR/geosite.dat"
+assert_eq 'core:' "$(uci_get mode):$(uci_get profile)" 'its settings return to defaults, its server choice goes'
 assert_eq '203.0.113.9 core' "$(cat "$RULES_FILE")" 'lists stay'
 assert_eq 'OWN:LINK' "$(cat "$XRAY_SHARE_DIR/own.dat"):$(cat "$XRAY_SHARE_DIR/link.dat")" 'own rule databases survive the last delete'
 assert_false 'metadata of the deleted subscription is gone' test -e "$SUBSCRIPTION_META_FILE"
 settings_load
 assert_eq '' "$SUBSCRIPTION_URL" 'no subscription link'
-assert_eq P1 "$PROFILE_NAME" 'hand-written config keeps the server choice'
+assert_eq '' "$PROFILE_NAME" 'no server choice of the deleted config'
 pass 'delete inactive, refused for the active one, delete the last'
 
 # --- ids reach paths only when valid
@@ -361,6 +372,9 @@ pass 'ids are validated before they reach a path'
 
 # --- geodata budget: the active one and the two most recently used keep their files
 (
+	uci_set mode fake-ip
+	command uci add_list xraywrt.settings.provider_override=mode
+	uci_commit
 	# A clock that moves on at every call, also inside command substitutions.
 	command date +%s >"$tmpdir/clock"
 	date() {
@@ -387,7 +401,7 @@ pass 'ids are validated before they reach a path'
 		assert_true "metadata of $id kept" test -f "$XRAY_SUBS_DIR/$id/subscription.json"
 		assert_true "lists of $id kept" test -d "$XRAY_SUBS_DIR/$id/lists"
 	done
-	assert_eq 'direct-first:mode' "$(subscription_option "$a" mode):$(subscription_option "$a" provider_override)" "A's settings kept"
+	assert_eq 'fake-ip:mode' "$(subscription_option "$a" mode):$(subscription_option "$a" provider_override)" "A's settings kept"
 	assert_eq 'OWN:LINK' "$(cat "$XRAY_SHARE_DIR/own.dat"):$(cat "$XRAY_SHARE_DIR/link.dat")" 'own rule databases are never evicted'
 	: >"$fetches"
 	subscription_use "$a" >/dev/null
@@ -432,7 +446,7 @@ fresh_pair() {
 	subscription_add https://p.example/a >/dev/null
 	subscription_add https://p.example/b >/dev/null
 	a="$(id_of a)" b="$(id_of b)"
-	uci_set mode direct-first
+	uci_set mode fake-ip
 	uci_set dns_hijack 0
 	command uci add_list xraywrt.settings.provider_override=mode
 	printf '192.0.2.1 core\n' >"$RULES_FILE"
@@ -465,12 +479,11 @@ for loss in kill power; do
 	crash_switch "$b" precommit
 	assert_true "$loss: the journal survives the crash" test -f "$XRAY_SUBS_DIR/.switch"
 	assert_eq parked "$(cut -d' ' -f3 "$XRAY_SUBS_DIR/.switch")" "$loss: the crash came after the copy of A"
-	assert_eq 0 "$(uci_get block_https_svcb)" 'new subscription defaults HTTPS/SVCB opt-in off'
-assert_eq 'proxy-first:0' "$(uci_get mode):$(uci_get dns_hijack)" "$loss: the staged defaults of B are in place"
+assert_eq 'core:1' "$(uci_get mode):$(uci_get dns_hijack)" "$loss: the staged defaults of B are in place"
 	[ "$loss" != power ] || uci revert xraywrt
 	subscription_recover
 	assert_eq "$a" "$(uci_get subscription)" "$loss: A stays active"
-	assert_eq 'direct-first:0:mode' "$(uci_get mode):$(uci_get dns_hijack):$(uci_get provider_override)" "$loss: A's settings survive"
+	assert_eq 'fake-ip:0:mode' "$(uci_get mode):$(uci_get dns_hijack):$(uci_get provider_override)" "$loss: A's settings survive"
 	assert_eq '192.0.2.1 core' "$(cat "$RULES_FILE")" "$loss: A's own list survives"
 	share_has geosite.dat a
 	cmp -s "$XRAY_CONFIG" "$bodies/a" || fail "$loss: A's config unchanged"
@@ -588,9 +601,9 @@ crash_switch "$b" precommit
 	geodata_prune() { :; }
 	geodata_recover() { :; }
 	settings_load
-	assert_eq proxy-first "$UCI_MODE" 'the interrupted switch left the settings of B in place'
+	assert_eq core "$UCI_MODE" 'the interrupted switch left the settings of B in place'
 	service_prepare || fail 'service_prepare'
-	assert_eq direct-first "$UCI_MODE" 'the start continues with the restored settings'
+	assert_eq fake-ip "$UCI_MODE" 'the start continues with the restored settings'
 )
 pass 'the start reloads the settings after a repair'
 
@@ -644,3 +657,166 @@ assert_eq "$before" "$(cat "$XRAY_CONFIG")" 'nothing was installed'
 assert_false 'connect with the saved link of B is refused too' subscription_update https://p.example/b 2>/dev/null
 subscription_update https://p.example/a >/dev/null || fail "A's own link is accepted"
 pass 'update-subscription refuses a link of another subscription'
+
+# A parked add redirects C to B while the active subscription downloads B.
+(
+	with_lock subscription_delete "$b" >/dev/null
+	eval "orig_$(declare -f http_fetch)"
+	http_fetch() {
+		if [ "$1" = https://p.example/b ]; then
+			(redirects=$'HTTP/2 301\r\nLocation: /b\r\n\r\n' subscription_add https://p.example/c) >"$tmpdir/added"
+		fi
+		orig_http_fetch "$@"
+	}
+	config_install() { touch "$tmpdir/unexpected-install"; }
+	if subscription_update https://p.example/b 2>"$tmpdir/err"; then
+		fail 'replacement took the newly parked URL'
+	fi
+	assert_file_contains "$tmpdir/err" subscription_exists 'the parked add claimed B'
+	assert_eq added "$(jq -r .action "$tmpdir/added")" 'redirected add succeeded'
+	assert_eq "$(jq -r .id "$tmpdir/added")" "$(id_of b)" 'B belongs to the parked subscription'
+	assert_eq https://p.example/a "$(active_subscription_url)" 'active URL unchanged'
+	assert_false 'conflict rejected before install' test -e "$tmpdir/unexpected-install"
+)
+pass 'a redirected add can claim a replacement URL during download'
+
+# L3: a parked subscription keeps the latest usage counters, not the stale flash copy.
+fresh_pair
+printf '{"profile_title":"Title a","upload":1,"download":2,"total":100,"expire":0}\n' >"$SUBSCRIPTION_META_FILE"
+printf '{"upload":7,"download":8}\n' >"$(subscription_usage_file)"
+subscription_use "$b" >/dev/null
+assert_eq '7:8:100' "$(jq -r '"\(.upload):\(.download):\(.total)"' "$XRAY_SUBS_DIR/$a/subscription.json")" "A is parked with its latest usage counters"
+pass 'parking keeps the latest usage counters'
+
+for snapshot in '{"upload":12,"download":3' '{"upload":true,"download":3}' $'{"upload":12,"download":3}\ngarbage'; do
+ fresh_pair
+ printf '{"profile_title":"Title a","upload":1,"download":2,"total":100,"expire":0}\n' >"$SUBSCRIPTION_META_FILE"
+ printf '%s' "$snapshot" >"$(subscription_usage_file)"
+ subscription_use "$b" >/dev/null
+ assert_eq '1:2' "$(jq -r '"\(.upload):\(.download)"' "$XRAY_SUBS_DIR/$a/subscription.json")" "invalid usage keeps flash counters: $snapshot"
+done
+
+# The first temporary redirect ends the permanent prefix, even if another 301 follows.
+fresh_pair
+uci_set subscription_interval never
+uci_commit
+hop() { printf 'HTTP/2 %s\r\nlOcAtIoN: %s\r\n\r\n' "$1" "$2"; }
+for redirects in "$(hop 302 /temporary)" "$(hop 302 /temporary; hop 301 /later)" \
+	"$(hop 301 /b)" "$(hop 301 //other.example/x)" "$(hop 308 'https://bad host/sub')" \
+	"$(hop 301 /valid; hop 308 ../unsupported)"; do
+	subscription_update >/dev/null
+	assert_eq https://p.example/a "$(active_subscription_url)" 'temporary, duplicate or unsupported move ignored'
+done
+redirects="$(hop 301 https://new.example:8443/secret; hop 301 '/new?token=hidden'; hop 302 /temporary)"
+(
+	config_install() { return 1; }
+	assert_false 'bad config rejected' subscription_update >/dev/null
+	assert_eq https://p.example/a "$(active_subscription_url)" 'failed install keeps URL'
+)
+subscription_update >/dev/null
+assert_eq 'https://new.example:8443/new?token=hidden' "$(subscription_json | jq -r .url)" 'last permanent link, relative to previous origin'
+assert_eq "$a" "$(uci_get subscription)" 'move keeps identity'
+assert_eq never "$(uci_get subscription_interval)" 'move keeps auto-update off despite interval header'
+assert_eq mode "$(uci_get provider_override)" 'move keeps provider override'
+assert_eq fake-ip "$(uci_get mode)" 'move keeps settings'
+assert_eq 2 "$(jq .download "$(subscription_usage_file)")" 'move keeps usage'
+assert_file_contains "$tmpdir/warns" 'subscription moved permanently: p.example → new.example' 'move logged'
+assert_false 'no credentials in warnings' grep -Eq 'secret|hidden' "$tmpdir/warns"
+pass 'permanent subscription redirects preserve identity and settings only after acceptance'
+
+# Deleting the last subscription: a fake-IP, provider-locked mode does not block the default config.
+redirects=''
+fresh_pair
+with_lock subscription_delete "$b" >/dev/null
+jq '.xraywrt.locked = ["mode"]' "$bodies/a" >"$bodies/a.locked" && mv "$bodies/a.locked" "$bodies/a"
+subscription_update >/dev/null
+uci_set mode fake-ip
+uci_commit
+settings_load
+assert_eq 'fake-ip:mode ' "$POLICY_MODE:$PROVIDER_LOCKS" 'the provider locks fake-IP mode'
+printf 'older version of A\n' >"$XRAY_CONFIG_BACKUP"
+cp "$XRAY_CONFIG" "$tmpdir/a.config"
+: >"$tmpdir/core.fail"
+assert_false 'a delete whose default config is rejected fails' with_lock subscription_delete "$a" 2>"$tmpdir/err"
+rm -f "$tmpdir/core.fail"
+assert_file_contains "$tmpdir/err" 'E:config_rejected' 'the failure is coded'
+assert_eq "$a" "$(uci_get subscription)$(subscription_ids | grep -vx "$a")" 'a failed delete keeps the subscription'
+assert_eq 'fake-ip:mode' "$(uci_get mode):$(uci_get provider_override)" 'a failed delete keeps the settings'
+cmp -s "$XRAY_CONFIG" "$tmpdir/a.config" || fail 'a failed delete keeps its config'
+assert_eq 'older version of A' "$(cat "$XRAY_CONFIG_BACKUP")" 'a failed delete keeps the backup'
+assert_true 'a failed delete keeps the metadata' test -e "$SUBSCRIPTION_META_FILE"
+assert_eq fake-ip "$POLICY_MODE" 'a failed delete reloads the old settings'
+(
+	SUPERVISOR_PID_FILE="$PKG_STATE_DIR/supervisor.pid"
+	echo "$$" >"$SUPERVISOR_PID_FILE"
+	service_running() { return 0; }
+	service_ready() { return 0; }
+	xray_api_apply() { return 1; }
+	core_restart() { echo restart >>"$events"; }
+	policy_apply() { echo policy >>"$events"; return 1; }
+	: >"$events"
+	out="$(with_lock subscription_delete "$a")"
+	assert_eq 'deleted:partial' "$(jq -r '"\(.action):\(.apply_status)"' <<<"$out")" 'a failed policy is reported with the delete'
+	assert_eq $'restart\npolicy' "$(grep -E '^(restart|policy)$' "$events")" 'the running service restarts with the default config'
+	rm -f "$SUPERVISOR_PID_FILE"
+)
+assert_eq '' "$(uci_get subscription)$(subscription_ids)" 'the locked one is deleted'
+cmp -s "$XRAY_CONFIG" "$XRAY_DEFAULT_CONFIG" || fail 'the default config is installed'
+assert_eq 'core:' "$(uci_get mode):$(uci_get provider_override)" 'mode returns to core, overrides are gone'
+assert_eq 'core:0' "$(profile_get mode):$(profile_get fake-enabled)" 'the default config runs in core mode'
+assert_false 'no backup is left' test -e "$XRAY_CONFIG_BACKUP"
+settings_load
+assert_eq '' "$PROVIDER_LOCKS" 'no provider locks are left'
+pass 'deleting the last subscription installs the default config, also from a locked fake-IP mode'
+
+# Deleting the last subscription whose provider hides the config: none of its text stays readable.
+mkbody a debug
+jq '.xraywrt["hide-config"] = true' "$bodies/a" >"$bodies/a.hidden" && mv "$bodies/a.hidden" "$bodies/a"
+fresh_pair
+with_lock subscription_delete "$b" >/dev/null
+subscription_update >/dev/null
+assert_true 'the provider hides its config' config_hidden source
+printf 'older version of A\n' >"$XRAY_CONFIG_BACKUP"
+with_lock subscription_delete "$a" >/dev/null
+assert_eq '' "$(uci_get subscription)$(subscription_ids)" 'the hiding one is deleted'
+cmp -s "$XRAY_CONFIG" "$XRAY_DEFAULT_CONFIG" || fail 'the default replaces the hidden config'
+assert_false 'no backup of the hidden config is left' test -e "$XRAY_CONFIG_BACKUP"
+assert_false 'restore-config has nothing to restore' config_restore 2>"$tmpdir/err"
+assert_file_contains "$tmpdir/err" config_no_previous 'restore-config reports nothing to restore'
+rm -f "$PROFILE_FILE" "$RUNTIME_CONFIG"
+with_lock runtime_config_build "$RUNTIME_CONFIG" || fail 'the default config rebuilds'
+assert_false 'the rebuilt default is not hidden' config_hidden source
+assert_eq "$(cat "$XRAY_DEFAULT_CONFIG")" "$(config_read_json | jq -r .content)" 'the editor shows the default config'
+assert_false 'no provider text in the runtime config' grep -q 'geo.example.com/a/' "$RUNTIME_CONFIG"
+pass 'deleting the last hiding subscription leaves none of its config readable'
+
+# The reason of a failed scheduled update stays until an update, a switch or a delete clears it.
+scheduled_update() { ( subscription_due() { return 0; }; package_update() { :; }; auto_update ) >/dev/null 2>"$tmpdir/err"; }
+stub_body() { jq -n --arg r "$1" '[{remarks: $r, outbounds: [{protocol: "vless", settings: {vnext: [{address: "0.0.0.0"}]}}]}]' >"$bodies/$2"; }
+mkbody a debug
+mkbody b info
+fresh_pair
+assert_eq "$a" "$(uci_get subscription)" 'a is active'
+stub_body 'Expired' a
+assert_false 'a refused scheduled update fails' scheduled_update
+assert_eq 'Expired [E:subscription_refused|Expired]' "$(error_text "$SUBSCRIPTION_ERROR_FILE")" 'the scheduled refusal is kept'
+assert_file_contains "$tmpdir/err" 'E:subscription_refused|Expired' 'the job still reports the refusal'
+assert_eq "$(error_text "$SUBSCRIPTION_ERROR_FILE")" "$(error_text "$tmpdir/err")" 'the job error is the kept reason, so Home shows it once'
+rm -f "$SUBSCRIPTION_ERROR_FILE"
+assert_false 'an interactive update fails' subscription_update 2>/dev/null
+assert_false 'an interactive failure keeps no reason' test -e "$SUBSCRIPTION_ERROR_FILE"
+scheduled_update || true
+mkbody a debug
+subscription_update >/dev/null
+assert_false 'a successful update clears the reason' test -e "$SUBSCRIPTION_ERROR_FILE"
+stub_body 'Expired' a
+scheduled_update || true
+subscription_use "$b" >/dev/null
+assert_false 'a switch clears the reason' test -e "$SUBSCRIPTION_ERROR_FILE"
+stub_body 'Expired' b
+scheduled_update || true
+with_lock subscription_delete "$a" >/dev/null
+assert_true 'deleting the inactive a keeps the reason of b' test -s "$SUBSCRIPTION_ERROR_FILE"
+with_lock subscription_delete "$b" >/dev/null
+assert_false 'deleting the last subscription clears the reason' test -e "$SUBSCRIPTION_ERROR_FILE"
+pass 'only a failed scheduled update keeps its reason'

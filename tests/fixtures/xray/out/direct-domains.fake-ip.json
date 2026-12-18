@@ -1,0 +1,217 @@
+{
+  "api": {
+    "listen": "/var/run/xraywrt/api.sock,0600",
+    "services": [
+      "HandlerService",
+      "RoutingService",
+      "StatsService"
+    ],
+    "tag": "xraywrt-api"
+  },
+  "dns": {
+    "servers": [
+      {
+        "address": "192.0.2.54",
+        "domains": [
+          "domain:example.com",
+          "full:direct.example.org"
+        ],
+        "finalQuery": true,
+        "port": 5353,
+        "skipFallback": true
+      },
+      {
+        "address": "fakedns",
+        "domains": [
+          "geosite:youtube",
+          "full:api.example.org",
+          "keyword:tracker",
+          "regexp:^cdn[0-9]+\\.example\\.net$"
+        ],
+        "skipFallback": true
+      },
+      {
+        "address": "192.0.2.54",
+        "port": 5353
+      },
+      "fakedns"
+    ]
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 1081,
+      "protocol": "socks",
+      "sniffing": {
+        "destOverride": [
+          "tls"
+        ],
+        "enabled": true
+      },
+      "tag": "socks"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 7894,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "fakedns",
+          "tls"
+        ],
+        "enabled": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-tproxy4"
+    },
+    {
+      "listen": "::1",
+      "port": 7894,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "fakedns",
+          "tls"
+        ],
+        "enabled": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-tproxy6"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 7895,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "fakedns"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-fakeip-direct"
+    },
+    {
+      "listen": "::1",
+      "port": 7895,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp",
+        "followRedirect": true
+      },
+      "sniffing": {
+        "destOverride": [
+          "fakedns"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "streamSettings": {
+        "sockopt": {
+          "tproxy": "tproxy"
+        }
+      },
+      "tag": "xraywrt-fakeip-direct6"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 7874,
+      "protocol": "tunnel",
+      "settings": {
+        "allowedNetwork": "tcp,udp"
+      },
+      "tag": "xraywrt-dns-in"
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "direct"
+    },
+    {
+      "protocol": "freedom",
+      "settings": {
+        "firewall": [
+          {
+            "action": "block",
+            "reply": {
+              "type": "reject"
+            }
+          }
+        ]
+      },
+      "streamSettings": {
+        "sockopt": {
+          "mark": 268435456
+        }
+      },
+      "tag": "xraywrt-direct"
+    },
+    {
+      "protocol": "dns",
+      "tag": "xraywrt-dns"
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "inboundTag": [
+          "xraywrt-dns-in"
+        ],
+        "outboundTag": "xraywrt-dns"
+      },
+      {
+        "ip": [
+          "198.18.0.0/15",
+          "2001:2::/48"
+        ],
+        "outboundTag": "xraywrt-direct"
+      },
+      {
+        "inboundTag": [
+          "xraywrt-fakeip-direct",
+          "xraywrt-fakeip-direct6"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "domain": [
+          "domain:example.com",
+          "full:direct.example.org"
+        ],
+        "outboundTag": "direct",
+        "ruleTag": "xraywrt-rule-1"
+      }
+    ]
+  }
+}

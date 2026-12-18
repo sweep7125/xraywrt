@@ -15,10 +15,7 @@ XRAY_CONFIG="$XRAY_DIR/config.json"
 DNS_AUTO_RESOLVFILE="$tmpdir/resolv.auto"
 ROUTE_STATE_FILE="$PKG_STATE_DIR/route.state"
 CRON_FILE="$tmpdir/crontab"
-LIST_DIR="$tmpdir/lst"
-RULES_FILE="$LIST_DIR/rules.txt"
-SRC_LIST_FILE="$LIST_DIR/src"
-DIRECT_SRC_LIST_FILE="$LIST_DIR/direct_src"
+setup_list_paths "$tmpdir"
 mkdir -p "$XRAY_DIR" "$LIST_DIR"
 printf 'nameserver 192.0.2.53\n' >"$DNS_AUTO_RESOLVFILE"
 # Observe the retained generation boundary without generating random settings.
@@ -32,26 +29,73 @@ uci() {
  command uci "$@"
 }
 
+(
+ subscription_ids() { echo parked; }
+ for opt in bypass_ntp bypass_subscription_dns netbird_proxy netbird_mark netbird_interface; do
+  fake_uci_set "xraywrt.settings.$opt" 1
+ done
+ fake_uci_set xraywrt.parked.mode direct-first
+ fake_uci_set xraywrt.settings.mode proxy-first
+ fake_uci_set xraywrt.parked.bypass_ntp 1
+ fake_uci_set xraywrt.settings.disable_quic 0
+ fake_uci_set xraywrt.settings.block_client_ipv6 1
+ fake_uci_set xraywrt.settings.provider_override 'disable_quic dns_forward_other_types block_client_ipv6'
+ fake_uci_set xraywrt.parked.block_client_ipv6 0
+ fake_uci_set xraywrt.parked.disable_quic 1
+ fake_uci_set xraywrt.parked.provider_override 'block_https_svcb block_client_ipv6 disable_quic bypass_ntp'
+ migrate
+ for opt in bypass_ntp bypass_subscription_dns netbird_proxy netbird_mark netbird_interface; do
+  assert_false "obsolete $opt removed" uci -q get "xraywrt.settings.$opt"
+ done
+ assert_eq core:fake-ip "$(uci_get mode):$(uci get xraywrt.parked.mode)" 'active and parked modes migrated'
+ assert_false 'parked obsolete setting removed' uci -q get xraywrt.parked.bypass_ntp
+ assert_eq ':1:block_client_ipv6' "$(uci_get disable_quic):$(uci_get block_client_ipv6):$(uci_get provider_override)" 'only active old defaults and obsolete overrides removed'
+ assert_false 'parked old IPv6 default removed' uci -q get xraywrt.parked.block_client_ipv6
+ assert_eq '1:disable_quic mode' "$(uci get xraywrt.parked.disable_quic):$(uci get xraywrt.parked.provider_override)" 'parked explicit value retained'
+ fake_uci_set xraywrt.parked.block_client_ipv6 0
+ fake_uci_set xraywrt.settings.disable_quic 0
+ migrate
+ assert_eq '0:0' "$(uci_get disable_quic):$(uci get xraywrt.parked.block_client_ipv6)" 'later explicit off survives upgrades'
+)
+fake_uci_reset
+(
+ subscription_ids() { echo parked; }
+ fake_uci_set xraywrt.settings.provider_defaults_migrated 1
+ fake_uci_set xraywrt.settings.dns_hijack 0
+ fake_uci_set xraywrt.settings.provider_override 'dns_hijack disable_quic'
+ fake_uci_set xraywrt.parked.dns_hijack 0
+ migrate
+ assert_eq ':disable_quic' "$(uci_get dns_hijack):$(uci_get provider_override)" 'old DNS default and override cleared independently of earlier migrations'
+ assert_false 'parked DNS default cleared' uci -q get xraywrt.parked.dns_hijack
+ fake_uci_set xraywrt.parked.dns_hijack 0
+ migrate
+ assert_eq 0 "$(uci get xraywrt.parked.dns_hijack)" 'parked DNS opt-out survives later upgrades'
+)
+fake_uci_reset
+rm -f "$tmpdir/commit.calls" "$tmpdir/generated.calls"
 migrate
-assert_eq '0:0:0:0:0' "$(uci_get dns_hijack):$(uci_get disable_quic):$(uci_get netbird_proxy):$(uci_get bypass_ntp):$(uci_get bypass_subscription_dns)" 'flags written when empty'
+assert_eq '::::' "$(uci_get dns_hijack):$(uci_get disable_quic):$(uci_get netbird_proxy):$(uci_get bypass_ntp):$(uci_get bypass_subscription_dns)" 'obsolete flags stay unset'
 assert_eq 0 "$(uci_get lists_interval)" 'lists_interval empty becomes 0'
 assert_eq warning "$(uci_get core_log_level)" 'core_log_level empty becomes warning'
-assert_eq '0 5 * * *' "$(uci_get geodata_cron)" 'geodata_cron empty filled'
-assert_eq '1:proxy-first:0' "$(uci_get dns_forward_other_types):$(uci_get mode):$(uci_get block_https_svcb)" 'new options filled'
+assert_eq '' "$(uci_get geodata_cron)" 'no old cron field'
+fake_uci_set xraywrt.settings.subscription_auto_update 0
+fake_uci_set xraywrt.settings.package_auto_update 1
+fake_uci_set xraywrt.settings.geodata_cron '0 5 * * *'
+migrate_settings
+assert_eq never "$(uci_get subscription_interval)" 'manual subscription stays manual'
+assert_eq daily "$(uci_get package_update_interval)" 'automatic packages become daily'
+assert_eq '' "$(uci_get geodata_cron)" 'legacy geodata cron removed'
+assert_eq ':core:' "$(uci_get dns_forward_other_types):$(uci_get mode):$(uci_get block_https_svcb)" 'new options filled'
 assert_eq '' "$(uci_get dns_raw_upstream)" 'DNS options stay empty: no public resolvers'
-assert_eq commit "$(cat "$tmpdir/commit.calls")" 'migrate commits retained defaults'
+assert_eq $'commit\ncommit' "$(cat "$tmpdir/commit.calls")" 'migrate commits retained defaults'
 assert_eq generated "$(cat "$tmpdir/generated.calls")" 'migrate ensures generated settings'
-pass 'flags written when empty; lists_interval empty becomes 0'
+pass 'obsolete flags stay unset; lists_interval empty becomes 0'
 
 fake_uci_set xraywrt.settings.dns_hijack 0
 fake_uci_set xraywrt.settings.disable_quic 0
-fake_uci_set xraywrt.settings.netbird_proxy 1
-fake_uci_set xraywrt.settings.bypass_ntp 0
-fake_uci_set xraywrt.settings.bypass_subscription_dns 0
 fake_uci_set xraywrt.settings.lists_interval 24
 fake_uci_set xraywrt.settings.core_log_level debug
-fake_uci_set xraywrt.settings.geodata_cron '15 6 * * 1-5'
-fake_uci_set xraywrt.settings.block_https_svcb 1
+fake_uci_set xraywrt.settings.geodata_interval weekly
 before="$(cat "$FAKE_UCI_DB")"
 migrate
 assert_eq "$before" "$(cat "$FAKE_UCI_DB")" 'existing Traffic flags and lists_interval kept'
@@ -67,7 +111,7 @@ pass 'migrate drops the old provider profile'
 
 mkdir -p "$XRAY_DIR"
 jq '.xraywrt = {"block-client-ipv6": true}' "$ROOT_DIR/tests/fixtures/xray/src/single.json" >"$XRAY_CONFIG"
-printf 'mode proxy-first\nignored block-client-ipv6\n' >"$PROFILE_FILE"
+printf 'mode core\nignored block-client-ipv6\n' >"$PROFILE_FILE"
 uci delete xraywrt.settings.block_client_ipv6 2>/dev/null || true
 migrate
 assert_false 'stale profile ignoring the new key removed' test -e "$PROFILE_FILE"
@@ -78,7 +122,7 @@ assert_false 'migration writes no client IPv6 option' uci -q get xraywrt.setting
 cp "$ROOT_DIR/tests/fixtures/xray/src/single.json" "$XRAY_CONFIG"
 rm -f "$PROFILE_FILE"
 settings_load
-assert_eq 0 "$BLOCK_CLIENT_IPV6" 'absent option stays off'
+assert_eq 1 "$BLOCK_CLIENT_IPV6" 'absent option defaults on'
 rm -f "$XRAY_CONFIG" "$PROFILE_FILE"
 pass 'migrate rebuilds the profile for block-client-ipv6'
 
@@ -94,35 +138,12 @@ assert_false 'core_auto_update removed (spec 13)' uci -q get xraywrt.settings.co
 assert_false 'no MihoWRT clean-up in the migration' grep -E 'mihomo_log_level|dashboard|runtime\.lock' "$ROOT_DIR/rootfs/usr/lib/xraywrt/migration.sh"
 pass 'core_auto_update removed'
 
-# Spec 7.5: forwarding defaults on and an explicit off remains off.
-fake_uci_set xraywrt.settings.dns_refuse_other_types 1
-fake_uci_set xraywrt.settings.dns_block_https_rr 1
-migrate
-assert_false 'dns_refuse_other_types removed' uci -q get xraywrt.settings.dns_refuse_other_types
-assert_false 'dns_block_https_rr removed' uci -q get xraywrt.settings.dns_block_https_rr
-assert_eq 1 "$(uci_get dns_forward_other_types)" 'dns_forward_other_types defaults on'
-assert_eq 1 "$(uci_get block_https_svcb)" 'retired option does not overwrite existing opt-in'
-uci -q delete xraywrt.settings.block_https_svcb
-migrate
-assert_eq 0 "$(uci_get block_https_svcb)" 'retired option does not enable new opt-in'
-fake_uci_set xraywrt.settings.dns_raw_lost old-route
-fake_uci_set xraywrt.settings.dns_raw_upstream ''
-fake_uci_set xraywrt.settings.dns_raw_via old
-fake_uci_set xraywrt.settings.dns_forward_other_types 0
-fake_uci_set xraywrt.settings.provider_override dns_forward_other_types
-migrate
-assert_eq 0 "$(uci_get dns_forward_other_types)" 'old safety latch and explicit override remain off'
-assert_false 'empty raw upstream removed' uci -q get xraywrt.settings.dns_raw_upstream
-assert_false 'raw via removed' uci -q get xraywrt.settings.dns_raw_via
-assert_false 'raw lost removed' uci -q get xraywrt.settings.dns_raw_lost
-uci -q delete xraywrt.settings.provider_override
-uci -q delete xraywrt.settings.dns_raw_lost
-migrate
-assert_eq 0 "$(uci_get dns_forward_other_types)" 'existing off without override is preserved'
-uci -q delete xraywrt.settings.dns_forward_other_types
-migrate
-assert_eq 1 "$(uci_get dns_forward_other_types)" 'missing forwarding defaults on'
-pass 'dns_refuse_other_types removed'
+for opt in dns_refuse_other_types dns_block_https_rr dns_forward_other_types block_https_svcb dns_raw_lost dns_raw_upstream dns_raw_via; do
+ fake_uci_set "xraywrt.settings.$opt" 1
+ migrate
+ assert_false "$opt removed" uci -q get "xraywrt.settings.$opt"
+done
+pass 'obsolete DNS settings removed'
 
 # B3 / spec 16: empty list needs no placeholder; existing overrides survive upgrades.
 assert_eq '' "$(settings_balancer_overrides)" 'no saved overrides by default'
@@ -131,15 +152,18 @@ migrate
 assert_eq $'main=node-a\nbackup=node-b' "$(settings_balancer_overrides)" 'migration preserves balancer overrides'
 pass 'balancer override migration'
 
-# UX 6.1a: preserve an explicit old direct-first choice, once.
-assert_eq '' "$(uci_get provider_override)" 'proxy-first needs no mode override'
+# UX 6.1a: preserve an explicit old fake-ip choice, once.
+assert_eq '' "$(uci_get provider_override)" 'core needs no mode override'
 uci_set mode direct-first
 uci add_list xraywrt.settings.provider_override=disable_quic
 migrate
-assert_eq 'disable_quic mode' "$(uci_get provider_override)" 'direct-first migrated to override'
+assert_eq 'disable_quic mode' "$(uci_get provider_override)" 'fake-ip migrated to override'
 before="$(cat "$FAKE_UCI_DB")"
 migrate
 assert_eq "$before" "$(cat "$FAKE_UCI_DB")" 'mode migration idempotent'
+uci -q del_list xraywrt.settings.provider_override=mode
+migrate
+assert_eq disable_quic "$(uci_get provider_override)" 'a later choice to follow the provider survives upgrade'
 pass 'legacy mode migration'
 
 # My rules replace the four lists of sites and addresses. Old "always direct" entries
@@ -193,13 +217,12 @@ uci -q set xraywrt.settings.sub_s1_dns_raw_upstream=old
 uci -q set xraywrt.s1.dst_list_source=own
 subscription_ids() { echo s1; }
 migrate
-assert_eq 0 "$(uci -q get xraywrt.s1.dns_forward_other_types)" 'parked explicit off survives'
+assert_false 'parked forwarding removed' uci -q get xraywrt.s1.dns_forward_other_types
 assert_false 'parked raw setting removed' uci -q get xraywrt.s1.dns_raw_via
 assert_false 'legacy parked raw setting removed' uci -q get xraywrt.settings.sub_s1_dns_raw_upstream
-assert_eq 0 "$(uci -q get xraywrt.s1.block_https_svcb)" 'parked subscription gets disabled opt-in'
 uci -q set xraywrt.s1.block_https_svcb=1
 migrate
-assert_eq 1 "$(uci -q get xraywrt.s1.block_https_svcb)" 'parked subscription opt-in preserved'
+assert_false 'parked blocking removed' uci -q get xraywrt.s1.block_https_svcb
 assert_eq $'old.example direct\n3.3.3.3 core\nkept.example core' "$(cat "$XRAY_SUBS_DIR/s1/lists/rules.txt")" 'parked subscription migrated, its own rules kept'
 assert_false 'parked old file removed' test -e "$XRAY_SUBS_DIR/s1/lists/direct-domains.txt"
 assert_eq '' "$(uci -q get xraywrt.s1.dst_list_source || true)" 'parked source option removed'

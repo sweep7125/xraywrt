@@ -108,6 +108,8 @@ fi
 
 # Test 6: Script does NOT use fake shellcheck stub
 script_content="$(cat "$SCRIPT")"
+assert_contains "SDK normalizes private checkout permissions before packaging" \
+	'rsync -a --delete --chmod=Dgo+rx,Fgo+r /workspace/rootfs package/luci-app-xraywrt/' "$script_content"
 if [[ "$script_content" == *"sdk-test-shim"* ]]; then
 	printf 'not ok - tools/build-sdk.sh still contains fake shellcheck shim\n' >&2
 	failed=$((failed + 1))
@@ -229,7 +231,7 @@ assert_contains "tools/build-sdk.sh validates host tool po2lmo" "staging_dir/hos
 assert_contains "tools/build-sdk.sh runs direct package clean" "make -C package/luci-app-xraywrt clean" "$script_content"
 assert_contains "tools/build-sdk.sh runs direct package compile" "make -C package/luci-app-xraywrt compile" "$script_content"
 
-assert_contains "SDK sync includes shared package hardening rules" 'rsync -a --delete /workspace/tools/harden.sed package/luci-app-xraywrt/tools/' "$script_content"
+assert_contains "SDK sync includes shared package hardening rules" 'rsync -a --delete --chmod=Dgo+rx,Fgo+r /workspace/tools/harden.sed package/luci-app-xraywrt/tools/' "$script_content"
 
 # Test 13: Verify SDK archive exists and sha256 matches expected
 archive="${ROOT_DIR}/.sdk/openwrt-sdk-25.12.6-x86-64.tar.zst"
@@ -401,7 +403,7 @@ assert_contains 'build writes a step output' 'GITHUB_OUTPUT' "$build_job"
 assert_contains 'publish receives prerelease through a build output' 'needs.build.outputs.' "$publish_job"
 prerelease_output="$(printf '%s\n' "$publish_job" | sed -n 's/^[[:space:]]*PRERELEASE:.*needs\.build\.outputs\.\([A-Za-z0-9_-]*\).*$/\1/p')"
 if [[ -n "$prerelease_output" ]]; then
- build_outputs="$(printf '%s\n' "$build_job" | awk '/^    outputs:/{f=1;next} f&&/^    [^ ]/{exit} f{print}')"
+ build_outputs="$(awk '/^    outputs:/{f=1;next} f&&/^    [^ ]/{exit} f{print}' <<<"$build_job")"
  assert_contains 'publish PRERELEASE output is declared by build' "$prerelease_output:" "$build_outputs"
  assert_contains 'build job outputs reference a step output' '.outputs.' "$build_outputs"
 else
@@ -550,20 +552,13 @@ exit 0
 EOF
 chmod +x "$ancestry_dir/bin/git"
 
-# Case 1: rc tag skips ancestry check (exits 0 even if MOCK_ANCESTOR=0)
-rc_status=0
-(PATH="$ancestry_dir/bin:$PATH" MOCK_ANCESTOR=0 GITHUB_REF_NAME="v0.1.0-rc1" bash -c "$ancestry_script") >/dev/null 2>&1 || rc_status=$?
-assert_eq "ancestry check skips rc tag" 0 "$rc_status"
+release_fail=0
+(PATH="$ancestry_dir/bin:$PATH" MOCK_ANCESTOR=0 GITHUB_REF_NAME="v0.1.0" bash -c "$ancestry_script") >/dev/null 2>&1 || release_fail=$?
+assert_eq "ancestry check rejects release tag not on main" 1 "$release_fail"
 
-# Case 2: non-rc tag fails when not an ancestor
-non_rc_fail=0
-(PATH="$ancestry_dir/bin:$PATH" MOCK_ANCESTOR=0 GITHUB_REF_NAME="v0.1.0" bash -c "$ancestry_script") >/dev/null 2>&1 || non_rc_fail=$?
-assert_eq "ancestry check rejects release tag not on main" 1 "$non_rc_fail"
-
-# Case 3: non-rc tag succeeds when commit is an ancestor
-non_rc_ok=0
-(PATH="$ancestry_dir/bin:$PATH" MOCK_ANCESTOR=1 GITHUB_REF_NAME="v0.1.0" bash -c "$ancestry_script") >/dev/null 2>&1 || non_rc_ok=$?
-assert_eq "ancestry check accepts release tag on main" 0 "$non_rc_ok"
+release_ok=0
+(PATH="$ancestry_dir/bin:$PATH" MOCK_ANCESTOR=1 GITHUB_REF_NAME="v0.1.0" bash -c "$ancestry_script") >/dev/null 2>&1 || release_ok=$?
+assert_eq "ancestry check accepts release tag on main" 0 "$release_ok"
 
 rm -rf "$ancestry_dir"
 
@@ -654,7 +649,9 @@ core_calls="$(cat "$core_fixture/docker.calls" 2>/dev/null || true)"
 assert_contains "core build passes the version" "26.11.1" "$core_calls"
 assert_contains "core build compiles the recipe" "make -C package/xraywrt-core compile" "$core_calls"
 assert_contains "core build passes CORE_ARCH to the recipe" 'CORE_ARCH="$arch"' "$core_calls"
-assert_eq "core build defaults to every aarch64 package architecture" "26.11.1 aarch64_generic aarch64_cortex-a53 aarch64_cortex-a72 aarch64_cortex-a76" "$(tail -n 1 "$core_fixture/docker.calls" | sed 's/^[[:space:]]*//')"
+assert_contains "core build passes the package release to the recipe" 'PKG_RELEASE="$release"' "$core_calls"
+assert_contains "core package release can be overridden" 'PKG_RELEASE ?= 1' "$core_mk"
+assert_eq "core build defaults to every aarch64 package architecture" "26.11.1 1 aarch64_generic aarch64_cortex-a53 aarch64_cortex-a72 aarch64_cortex-a76" "$(tail -n 1 "$core_fixture/docker.calls" | sed 's/^[[:space:]]*//')"
 assert_eq "core binary staged for the container" "$(cat "$core_fixture/in/xray")" "$(cat "$core_fixture/.build/core-input/xray" 2>/dev/null || true)"
 assert_eq "core licenses staged for the container" "LICENSE NOTICE" "$(cd "$core_fixture/.build/core-input/licenses" 2>/dev/null && echo *)"
 core_rc=0
@@ -668,12 +665,17 @@ core_rc=0
 PATH="$core_fixture/bin:$PATH" DOCKER_CALLS="$core_fixture/docker.calls" FAKE_APK="$core_fixture/dist/xraywrt-core_26.12.1-r1_mipsel_24kc.apk" CORE_ARCH=mipsel_24kc \
 	bash "$core_fixture/tools/build-sdk.sh" core "$core_fixture/in/xray" 26.12.1 "$core_fixture/in/LICENSE" >"$core_fixture/output" 2>&1 || core_rc=$?
 assert_eq "core build without SHA256SUMS-core succeeds" 0 "$core_rc"
-assert_eq "CORE_ARCH chooses the package architecture" "26.12.1 mipsel_24kc" "$(tail -n 1 "$core_fixture/docker.calls" | sed 's/^[[:space:]]*//')"
+assert_eq "CORE_ARCH chooses the package architecture" "26.12.1 1 mipsel_24kc" "$(tail -n 1 "$core_fixture/docker.calls" | sed 's/^[[:space:]]*//')"
 assert_eq "SHA256SUMS-core created" "1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc  xraywrt-core_26.12.1-r1_mipsel_24kc.apk" "$(cat "$core_fixture/dist/SHA256SUMS-core" 2>/dev/null || true)"
 core_rc=0
 PATH="$core_fixture/bin:$PATH" DOCKER_CALLS="$core_fixture/docker.calls" FAKE_APK="" \
 	bash "$core_fixture/tools/build-sdk.sh" core "$core_fixture/in/xray" 26.13.1 "$core_fixture/in/LICENSE" >"$core_fixture/output" 2>&1 || core_rc=$?
 assert_eq "core build without a package fails" 1 "$core_rc"
+core_rc=0
+PATH="$core_fixture/bin:$PATH" DOCKER_CALLS="$core_fixture/docker.calls" FAKE_APK="$core_fixture/dist/xraywrt-core_26.12.1-r2_mipsel_24kc.apk" CORE_ARCH=mipsel_24kc \
+	bash "$core_fixture/tools/build-sdk.sh" core "$core_fixture/in/xray" 26.12.1-r2 "$core_fixture/in/LICENSE" >"$core_fixture/output" 2>&1 || core_rc=$?
+assert_eq "core build of a package revision succeeds" 0 "$core_rc"
+assert_eq "core version -r2 selects the package release" "26.12.1 2 mipsel_24kc" "$(tail -n 1 "$core_fixture/docker.calls" | sed 's/^[[:space:]]*//')"
 rm -rf "$core_fixture"
 trap - EXIT
 

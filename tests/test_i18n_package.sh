@@ -25,6 +25,7 @@ $(eval $(InstallTest))
 EOF
 (cd "$ROOT_DIR" && make -s -f "$tmpdir/package.mk" install-test PKG_VERSION=9.9.9 DESTDIR="$tmpdir/root" CONFIG_USE_APK=y)
 assert_file_contains "$tmpdir/root/usr/lib/xraywrt/constants.sh" 'PKG_VERSION="9.9.9"' "installed version should come from Makefile"
+assert_true 'the default config is installed for deleting the last subscription' cmp -s "$tmpdir/root/usr/share/xraywrt/config.json" "$ROOT_DIR/rootfs/opt/xraywrt/config.json"
 # Exercise the installed bootstrap before any module load or command dispatch.
 read -r -a seams <<<"$(sed -n 's/^unset \(.*\)\\$/\1/p' "$ROOT_DIR/tools/harden.sed")"
 [[ ${#seams[@]} -gt 0 ]] || fail 'package hardening must unset environment seams'
@@ -39,14 +40,15 @@ for name in "${defaults[@]}"; do
  [[ " ${seams[*]} $constants " == *" $name "* ]] && continue
  case "$name" in
  # settings_load owns these values; packaged SETTINGS_LOADED cannot bypass it.
- BLOCK_CLIENT_IPV6 | BYPASS_NTP | BYPASS_SUBSCRIPTION_DNS | DIRECT_LISTENER | \
- DISABLE_QUIC | DISCORD_VOICE | DNS_HIJACK | DNS_MODE | LISTS_INTERVAL | NETBIRD_INTERFACE | NETBIRD_MARK | \
- NETBIRD_PROXY | POLICY_MODE | SOURCE_INTERFACES | SUBSCRIPTION_URL) ;;
+ BLOCK_CLIENT_IPV6 | DIRECT_LISTENER | \
+ PACKAGE_UPDATE_INTERVAL | UPDATE_CHANNEL | UPDATE_MIRRORS | DISABLE_QUIC | DISCORD_VOICE | DNS_HIJACK | DNS_MODE | LISTS_INTERVAL | \
+ POLICY_MODE | SOURCE_INTERFACES | SUBSCRIPTION_URL) ;;
  # settings_generator_load sets the generator inputs before any generation.
  UCI_CORE_LOG_LEVEL | LOG_LEVEL_OVERRIDE | DNS_FORWARD_OTHER_TYPES | BLOCK_HTTPS_SVCB | BLOCK_HTTPS_SVCB_OVERRIDE | \
- GEODATA_ASSETS_JSON | GEODATA_CRON | DNS_FORWARD_OVERRIDE | MODE_OVERRIDE | PROFILE_NAME | UCI_MODE) ;;
- # xray_config_test and the generator rejection path reset it before config_check_record.
- GEODATA_TRANSIENT) ;;
+ PROVIDER_LOCKS | GEODATA_ASSETS_JSON | GEODATA_INTERVAL | CRON_MINUTE | DNS_FORWARD_OVERRIDE | MODE_OVERRIDE | PROFILE_NAME | UCI_MODE) ;;
+ # xray_config_test and the generator rejection path reset it before config_check_record;
+ # xray_config_test resets CONFIG_REJECTED before runtime_config_build reads it.
+ GEODATA_TRANSIENT | CONFIG_REJECTED) ;;
  # Set only around the install of a first link; an inherited value only makes the generator stricter.
  SUBSCRIPTION_INSTALLING) ;;
  # http_fetch resets FETCH_HDR before subscription metadata is read.
@@ -54,9 +56,11 @@ for name in "${defaults[@]}"; do
  # route_state_read clears both before reading the saved route state.
  ROUTE_PRIORITY | ROUTE_TABLE) ;;
  # Function-local temporaries are initialized before use, not read from env.
- current | error | restore_error | value) ;;
+ core | urls | current | error | restore_error | value) ;;
  # wait_for_ready reads the caller run_service's local stop=0 flag.
  stop) ;;
+ # update_run's local; app_upgrade and core_pkg_update treat it unset as false.
+ rollback_optional) ;;
  *) fail "unreviewed environment default: $name" ;;
  esac
 done
@@ -124,6 +128,6 @@ assert_file_contains "$po_file" 'msgid "Home"' "PO file should contain Home msgi
 assert_file_contains "$po_file" 'msgid "Subscription"' "PO file should contain Subscription msgid"
 assert_file_contains "$po_file" 'msgid "Advanced"' "PO file should contain Advanced msgid"
 assert_file_contains "$po_file" 'msgid "Help"' "PO file should contain Help msgid"
-assert_file_contains "$po_file" 'msgid "Everything via VPN except exclusions"' "PO file should contain policy mode translation"
+assert_file_contains "$po_file" 'msgid "Core"' "PO file should contain policy mode translation"
 
 pass "i18n package Makefile and PO catalog"

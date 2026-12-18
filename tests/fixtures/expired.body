@@ -1,0 +1,42 @@
+[
+ {
+  "remarks": "⌛ Подписка истекла",
+  "dns": {"servers": ["https://dns.example.org/dns-query"]},
+  "routing": {
+   "rules": [
+    {"port": "443", "network": "udp", "outboundTag": "block"},
+    {"inboundTag": ["reroute-auto"], "balancerTag": "auto"},
+    {"inboundTag": ["reroute-a"], "outboundTag": "direct"}
+   ],
+   "balancers": [{"tag": "auto", "selector": ["server-"], "fallbackTag": "loop-a"}]
+  },
+  "outbounds": [
+   {"protocol": "blackhole", "tag": "block"},
+   {"protocol": "freedom", "tag": "direct"},
+   {"protocol": "dns", "tag": "dns-out"},
+   {"protocol": "loopback", "tag": "loop-a", "settings": {"inboundTag": "reroute-a"}},
+   {"protocol": "loopback", "tag": "loop-auto", "settings": {"inboundTag": "reroute-auto"}}
+  ],
+  "xraywrt": {"mode": "direct-first", "router-profile": "Auto"}
+ },
+ {
+  "remarks": "Обратитесь в поддержку",
+  "dns": {"servers": ["https://dns.example.org/dns-query"]},
+  "routing": {
+   "rules": [
+    {"port": "443", "network": "udp", "outboundTag": "block"},
+    {"inboundTag": ["reroute-auto"], "balancerTag": "auto"},
+    {"inboundTag": ["reroute-a"], "outboundTag": "direct"}
+   ],
+   "balancers": [{"tag": "auto", "selector": ["server-"], "fallbackTag": "loop-a"}]
+  },
+  "outbounds": [
+   {"protocol": "blackhole", "tag": "block"},
+   {"protocol": "freedom", "tag": "direct"},
+   {"protocol": "dns", "tag": "dns-out"},
+   {"protocol": "loopback", "tag": "loop-a", "settings": {"inboundTag": "reroute-a"}},
+   {"protocol": "loopback", "tag": "loop-auto", "settings": {"inboundTag": "reroute-auto"}}
+  ],
+  "xraywrt": {"mode": "direct-first", "router-profile": "Auto"}
+ }
+]

@@ -5,6 +5,7 @@ tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 load_modules constants.sh helpers.sh validate.sh xray-config.sh xray-api.sh service.sh
 setup_runtime_paths "$tmpdir"
+core_package_installed() { :; }
 RUNTIME_CONFIG="$tmpdir/runtime.json"
 RUNTIME_LOCK_FILE="$PKG_STATE_DIR/runtime.flock"
 export OBS_TEST_DIR="$tmpdir"
@@ -60,6 +61,8 @@ assert_eq $'observatory-target\nobservatory-target' "$(cat "$tmpdir/json.calls")
 pass 'observatory check starts ucode once per balancer'
 
 # Real supervisor: startup empties, live, three failures, three recovery cycles.
+eval "$(declare -f xray_api | sed '1s/xray_api/real_xray_api/')"
+xray_api() { [ "$1" = statsquery ] || real_xray_api "$@"; }
 for scenario in observatory dns; do
  (
   printf 'observe-balancer a\n' >"$PROFILE_FILE"
@@ -96,7 +99,7 @@ for scenario in observatory dns; do
    [ "$scenario" != dns ] || [ "$count" -lt 5 ] || [ "$count" -gt 7 ]
   }
   run_service || fail 'supervisor must stop normally'
-  assert_eq "$(printf 'apply\n%s\napply' "$scenario")" "$(cat "$tmpdir/$scenario.events")" 'degrade and recover once'
+  assert_eq $'apply\napply' "$(cat "$tmpdir/$scenario.events")" 'degrade and recover once'
   assert_false 'stop clears observatory signal' test -f "$OBSERVATORY_FILE"
  )
 done
@@ -149,7 +152,7 @@ prof_lacks 'observe-balancer ping'
 pass 'generator profiles only provider-observed leastPing and leastLoad balancers'
 
 # Balancer tags cross the line-oriented profile boundary.
-src_json '{"outbounds":[{"protocol":"freedom"}],"observatory":{},"routing":{"balancers":[{"tag":"bad\nmode direct-first","strategy":{"type":"leastPing"}}]}}'
+src_json '{"outbounds":[{"protocol":"freedom"}],"observatory":{},"routing":{"balancers":[{"tag":"bad\nmode fake-ip","strategy":{"type":"leastPing"}}]}}'
 gen "$tmpdir/src.json"
 # shellcheck disable=SC2154 # gen sets prof.
 assert_false 'control characters cannot inject observation profile lines' grep -q '^observe-balancer ' <<<"$prof"

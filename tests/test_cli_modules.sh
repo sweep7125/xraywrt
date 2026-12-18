@@ -5,13 +5,15 @@ tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 mkdir -p "$tmpdir/full" "$tmpdir/service" "$tmpdir/job" "$tmpdir/bin" "$tmpdir/state/jobs"
 cp "$XRAYWRT_LIB_DIR"/*.sh "$tmpdir/full/"
+cp "$XRAYWRT_LIB_DIR/xray-config.uc" "$tmpdir/full/"
 for set in service job; do cp "$XRAYWRT_LIB_DIR/"{constants,helpers,validate}.sh "$tmpdir/$set/"; done
-cp "$XRAYWRT_LIB_DIR/"{service,status}.sh "$tmpdir/service/"
+cp "$XRAYWRT_LIB_DIR/"{service,nft,route,status}.sh "$tmpdir/service/"
 cp "$XRAYWRT_LIB_DIR/job.sh" "$tmpdir/job/"
 # Keep all filesystem reads/writes isolated; both loaders use these constants.
 for set in full service job; do
  cat >>"$tmpdir/$set/constants.sh" <<EOF
 PKG_STATE_DIR='$tmpdir/state'
+RUNTIME_LOCK_FILE='$tmpdir/state/runtime.flock'
 JOBS_DIR='$tmpdir/state/jobs'
 SERVICE_PID_FILE='$tmpdir/state/pid'
 RUNNING_MARKER='$tmpdir/state/running'
@@ -33,7 +35,10 @@ cli="$ROOT_DIR/rootfs/usr/bin/xraywrt"
 check_output() {
  local set="$1" label="$2"
  shift 2
+ # Cached core version would hide the narrow set's uncached path.
+ rm -f "$tmpdir/state/core.version"
  XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$tmpdir/full-cli" "$@" >"$tmpdir/full.out" 2>"$tmpdir/full.err"
+ rm -f "$tmpdir/state/core.version"
  XRAYWRT_LIB_DIR="$tmpdir/$set" busybox ash "$cli" "$@" >"$tmpdir/narrow.out" 2>"$tmpdir/narrow.err" || {
   cat "$tmpdir/narrow.err" >&2
   fail "$label failed with only its command modules"
@@ -59,10 +64,7 @@ service_pid=$!
 trap 'kill "$service_pid" 2>/dev/null || true; wait "$service_pid" 2>/dev/null || true; rm -rf "$tmpdir"' EXIT
 printf '%s\n' "$service_pid" >"$tmpdir/state/pid"
 # Wait for exec so /proc cmdline really names the core fixture.
-for _ in {1..100}; do
- grep -q /bin/sleep "/proc/$service_pid/cmdline" && break
- sleep 0.01
-done
+wait_until 50 grep -q /bin/sleep "/proc/$service_pid/cmdline" || :
 touch "$tmpdir/state/running"
 printf 'ok\n' >"$tmpdir/state/health"
 check_output service running service-state-json
@@ -100,24 +102,40 @@ pass 'CLI modules: stale job reconciliation'
 read_sets=(
  'status:validate.sh settings.sh xray-config.sh dns.sh lists.sh service.sh nft.sh route.sh core.sh pkg.sh status.sh'
  'profile:validate.sh settings.sh xray-config.sh dns.sh lists.sh status.sh'
- 'lists:lists.sh'
+ 'lists:validate.sh settings.sh xray-config.sh dns.sh lists.sh'
  'diagnostics:validate.sh dns.sh pkg.sh service.sh status.sh'
  'logs:validate.sh status.sh'
- 'subscription:validate.sh settings.sh subscription.sh'
- 'balancers:validate.sh settings.sh service.sh xray-api.sh'
+ 'subscription:validate.sh settings.sh subscription.sh xray-config.sh'
+ 'balancers:validate.sh settings.sh service.sh xray-api.sh xray-config.sh'
+ 'core-version:validate.sh core.sh pkg.sh'
+ 'profiles:config.sh'
+ 'read-config:config.sh xray-config.sh'
+ 'report-logs:validate.sh status.sh'
+ 'report-config:config.sh xray-config.sh'
 )
 # Keep read fixtures deterministic, without touching router files or the network.
 printf '#!/bin/sh\nexit 0\n' >"$tmpdir/bin/uci"
 printf '#!/bin/sh\nexit 0\n' >"$tmpdir/bin/netstat"
 chmod +x "$tmpdir/bin/uci" "$tmpdir/bin/netstat"
+printf '#!/bin/sh\necho "Xray 1.8.4 (Xray, Penetrates Everything.) fixture"\n' >"$tmpdir/bin/xray"
+chmod +x "$tmpdir/bin/xray"
+printf '[{"remarks":"one","outbounds":[{}]},{"remarks":"two","outbounds":[{}]}]\n' >"$tmpdir/state/config.json"
+printf '{"privateKey":"fixture-secret","headers":{"Authorization":"Basic fixture-basic","Cookie":"s=fixture-cookie"},"masqueSettings":{"headers":{"proxy-authorization":"fixture-proxy"}},"int":9007199254740993}\n' >"$tmpdir/state/report-runtime.json"
+printf '\nXRAY_BIN=%s\nXRAY_CONFIG=%s\nRUNTIME_CONFIG=%s\nPROFILE_FILE=%s\nCORE_VERSION_CACHE=%s\n' "$tmpdir/bin/xray" "$tmpdir/state/config.json" "$tmpdir/state/report-runtime.json" "$tmpdir/state/runtime.profile" "$tmpdir/state/core.version" >>"$tmpdir/full/constants.sh"
 for entry in "${read_sets[@]}"; do
  set="${entry%%:*}"
  mkdir -p "$tmpdir/$set"
  cp "$tmpdir/full/"{constants,helpers}.sh "$tmpdir/$set/"
  for module in ${entry#*:}; do cp "$XRAYWRT_LIB_DIR/$module" "$tmpdir/$set/"; done
+ # `xraywrt-json profiles` loads the generator from the lib dir.
+ case "$set" in balancers | profiles | read-config | report-config | profile) cp "$XRAYWRT_LIB_DIR/xray-config.uc" "$tmpdir/$set/" ;; esac
  command="$set-json"
- [ "$set" != balancers ] || command=balancers
+ case "$set" in
+ balancers | profiles | read-config | report-logs | report-config) command="$set" ;;
+ esac
  check_output "$set" "$set read" "$command"
+ # read-config and report-* run under the write ACL, not through xraywrt-read.
+ case "$set" in read-config | report-*) continue ;; esac
  expected="$command"
  [ "$set" != subscription ] || expected="$command --mask"
  assert_eq "$expected" "$(XRAYWRT_BACKEND=/bin/echo busybox ash "$ROOT_DIR/rootfs/usr/bin/xraywrt-read" "$command")" 'read wrapper accepts command'
@@ -127,11 +145,76 @@ done
 for command in report-config report-logs; do
  assert_false "$command is not available through the read ACL" env XRAYWRT_BACKEND=/bin/echo busybox ash "$ROOT_DIR/rootfs/usr/bin/xraywrt-read" "$command"
 done
-printf '\nRUNTIME_CONFIG=%s\n' "$tmpdir/state/report-runtime.json" >>"$tmpdir/full/constants.sh"
+mv "$tmpdir/state/report-runtime.json" "$tmpdir/state/report-runtime.json.keep"
 assert_false 'report does not generate a preview when runtime config is absent' env XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" report-config
-printf '{"privateKey":"fixture-secret","int":9007199254740993}\n' >"$tmpdir/state/report-runtime.json"
-XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" report-config | jq -j .content >"$tmpdir/report-content"
-assert_true 'report returns the exact config bytes, unmasked' cmp -s "$tmpdir/state/report-runtime.json" "$tmpdir/report-content"
+mv "$tmpdir/state/report-runtime.json.keep" "$tmpdir/state/report-runtime.json"
+XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" report-config | jq -r .content >"$tmpdir/report-content"
+assert_false 'report masks server keys' grep -Fq fixture-secret "$tmpdir/report-content"
+assert_false 'report masks Authorization headers' grep -Eq 'fixture-(basic|proxy|cookie)' "$tmpdir/report-content"
+assert_true 'report keeps the masked key' grep -Fq '"privateKey": "***"' "$tmpdir/report-content"
+assert_true 'report keeps exact numbers' grep -Fq 9007199254740993 "$tmpdir/report-content"
+
+printf '{"xraywrt":{"hide-config":true},"outbounds":[{"tag":"secret"}]}\n' >"$tmpdir/state/config.json"
+# Hand-entered (no subscription): hide-config has no effect.
+XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" read-config | jq -e '.content | contains("secret")' >/dev/null || fail 'hand-entered config stays readable'
+# Another process installs the first subscription: its file is in place, UCI does not name it yet.
+printf 'profile-schema 1\nfake-enabled 0\nsource %s\n' "$(echo old | sha256sum | cut -d' ' -f1)" >"$tmpdir/state/runtime.profile"
+exec 7>>"$tmpdir/state/runtime.flock"
+flock -n 7
+if XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" read-config >"$tmpdir/out" 2>"$tmpdir/err"; then fail 'install window hides the config'; fi
+assert_true 'install window coded error' grep -Fq '[E:config_hidden]' "$tmpdir/err"
+flock -u 7
+exec 7>&-
+XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" read-config | jq -e '.content | contains("secret")' >/dev/null || fail 'readable again once the lock is free'
+rm "$tmpdir/state/runtime.profile"
+XRAYWRT_LIB_DIR="$tmpdir/profile" busybox ash "$cli" profile-json --compact | jq -e '.subscription | has("hide_config") | not' >/dev/null || fail 'hand-entered config is not hidden'
+# An empty upload stops right after the access check, before anything is installed.
+echo ' ' >"/tmp/xraywrt-config.hidden$$"
+XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" save-config "/tmp/xraywrt-config.hidden$$" >/dev/null 2>"$tmpdir/err" || :
+assert_true 'hand-entered config can be replaced' grep -Fq '[E:config_empty]' "$tmpdir/err"
+printf '#!/bin/sh\ncase "$*" in *.settings.subscription) echo sub1 ;; *.sub1.url) echo https://example.org/sub ;; esac\n' >"$tmpdir/bin/uci"
+# Built before the subscription was added: the fresh profile only notes hide-config.
+printf 'profile-schema 1\nfake-enabled 0\nsource %s\nhas hide-config\n' "$(sha256sum <"$tmpdir/state/config.json" | cut -d' ' -f1)" >"$tmpdir/state/runtime.profile"
+XRAYWRT_LIB_DIR="$tmpdir/profile" busybox ash "$cli" profile-json --compact | jq -e '.subscription.hide_config == true' >/dev/null || fail 'an active subscription hides a hand-entered hide-config'
+for command in read-config runtime-config report-config save-config; do
+ set="$command"
+ args=()
+ case "$command" in
+ runtime-config) set=full ;;
+ save-config) set=full; args=("/tmp/xraywrt-config.hidden$$"); echo '{}' >"${args[0]}" ;;
+ esac
+ if XRAYWRT_LIB_DIR="$tmpdir/$set" busybox ash "$cli" "$command" "${args[@]}" >"$tmpdir/out" 2>"$tmpdir/err"; then fail "$command accepted hidden config"; fi
+ assert_false "$command no content" test -s "$tmpdir/out"
+ assert_true "$command coded error" grep -Fq '[E:config_hidden]' "$tmpdir/err"
+done
+assert_false 'hidden upload removed' test -e "/tmp/xraywrt-config.hidden$$"
+XRAYWRT_LIB_DIR="$tmpdir/profile" busybox ash "$cli" profile-json --compact | jq -e '.subscription.hide_config == true' >/dev/null
+printf '[{"remarks":"visible","outbounds":[{}]},{"remarks":"private","xraywrt":{"hide-config":true},"outbounds":[{}]}]\n' >"$tmpdir/state/config.json"
+for command in read-config save-config; do
+ args=()
+ if [ "$command" = save-config ]; then args=("/tmp/xraywrt-config.hidden$$"); echo '{}' >"${args[0]}"; fi
+ if XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" "$command" "${args[@]}" >"$tmpdir/out" 2>"$tmpdir/err"; then fail "$command accepted mixed source"; fi
+ assert_false "$command no mixed content" test -s "$tmpdir/out"
+ assert_true "$command protects unselected profile" grep -Fq '[E:config_hidden]' "$tmpdir/err"
+done
+rm -f "$tmpdir/state/runtime.profile"
+printf '#!/bin/sh\necho false\nexit 1\n' >"$tmpdir/bin/xraywrt-json"
+chmod +x "$tmpdir/bin/xraywrt-json"
+assert_false 'failed privacy check denies source' env XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" read-config >"$tmpdir/out" 2>"$tmpdir/err"
+assert_true 'failed privacy check coded error' grep -Fq '[E:config_hidden]' "$tmpdir/err"
+assert_false 'failed privacy check denies runtime even if it printed false' env XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" report-config >"$tmpdir/out" 2>"$tmpdir/err"
+assert_true 'failed runtime privacy check coded error' grep -Fq '[E:config_hidden]' "$tmpdir/err"
+rm "$tmpdir/bin/xraywrt-json"
+rm "$tmpdir/state/config.json"
+for source in missing malformed; do
+ if [ "$source" = malformed ]; then echo '{' >"$tmpdir/state/config.json"; fi
+ for command in report-config runtime-config read-config; do
+  if XRAYWRT_LIB_DIR="$tmpdir/full" busybox ash "$cli" "$command" >"$tmpdir/out" 2>"$tmpdir/err"; then fail "$command accepted $source source"; fi
+  assert_false "$command no content with $source source" test -s "$tmpdir/out"
+  assert_true "$command coded error with $source source" grep -Fq '[E:config_hidden]' "$tmpdir/err"
+ done
+done
+pass 'hidden configuration CLI access'
 
 # Follow project-function references transitively, including callbacks passed
 # to lock helpers. A newly introduced dependency must belong to the read set.
@@ -145,16 +228,18 @@ for (const module of fs.readdirSync(dir).filter(name => name.endsWith('.sh'))) {
   functions.set(match[1], { module, body: match[0] });
 }
 for (const [root, modules] of [
- ['service_state_json', ['constants.sh', 'helpers.sh', 'validate.sh', 'service.sh', 'status.sh']],
+ ['service_state_json', ['constants.sh', 'helpers.sh', 'validate.sh', 'service.sh', 'nft.sh', 'route.sh', 'status.sh']],
  ['job_status', ['constants.sh', 'helpers.sh', 'validate.sh', 'job.sh']],
  ['status_json', ['status.sh', 'settings.sh', 'helpers.sh', 'xray-config.sh', 'dns.sh', 'lists.sh', 'validate.sh', 'service.sh', 'nft.sh', 'route.sh', 'core.sh', 'pkg.sh']],
  ['profile_json', ['status.sh', 'settings.sh', 'helpers.sh', 'xray-config.sh', 'dns.sh', 'lists.sh', 'validate.sh']],
- ['lists_json', ['lists.sh']],
+ ['lists_json', ['lists.sh', 'helpers.sh']],
  ['diagnostics_json', ['status.sh', 'dns.sh', 'helpers.sh', 'pkg.sh', 'service.sh', 'validate.sh']],
- ['check_ip_json', ['fetch.sh', 'validate.sh', 'helpers.sh']],
  ['logs_json', ['status.sh', 'validate.sh', 'helpers.sh']],
- ['subscription_json', ['subscription.sh', 'helpers.sh', 'settings.sh', 'validate.sh']],
- ['balancers_json', ['xray-api.sh', 'service.sh', 'validate.sh', 'settings.sh']]
+ ['subscription_json', ['xray-config.sh', 'subscription.sh', 'helpers.sh', 'settings.sh', 'validate.sh']],
+ ['balancers_json', ['helpers.sh', 'xray-api.sh', 'xray-config.sh', 'service.sh', 'validate.sh', 'settings.sh']],
+ ['core_version_json', ['pkg.sh', 'core.sh', 'validate.sh', 'helpers.sh']],
+ ['config_profiles_json', ['config.sh', 'helpers.sh']],
+ ['config_read_json', ['config.sh', 'helpers.sh', 'xray-config.sh']]
 ]) {
  const visited = new Set();
  function check(name) {

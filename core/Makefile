@@ -1,9 +1,9 @@
 # xraywrt-core (spec 4.5): the owner's prebuilt core binary as the XrayWRT
 # core /opt/xraywrt/bin/xray, plus its licenses. The source repository is private:
 # nothing is compiled. Build with the SDK of the router's architecture:
-#   ./tools/build-sdk.sh core <binary> <version> <license-file>...
+#   ./tools/build-sdk.sh core <binary> <version>[-r<release>] <license-file>...
 # or in an SDK tree:
-#   make package/xraywrt-core/compile CORE_BIN=<binary> CORE_VERSION=<version> CORE_LICENSES="<files>"
+#   make package/xraywrt-core/compile CORE_BIN=<binary> CORE_VERSION=<version> [PKG_RELEASE=<release>] CORE_LICENSES="<files>"
 # One static aarch64 binary is packed once per apk architecture (CORE_ARCH,
 # e.g. aarch64_cortex-a53): apk itself refuses a package of another
 # architecture, while a refusing pre-install would be ignored (spec 4.5).
@@ -12,7 +12,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=xraywrt-core
 PKG_VERSION:=$(CORE_VERSION)
-PKG_RELEASE:=1
+PKG_RELEASE ?= 1
 PKG_LICENSE:=MPL-2.0
 PKG_MAINTAINER:=ristavor <90447432+ristavor@users.noreply.github.com>
 CORE_ARCH ?= aarch64_generic

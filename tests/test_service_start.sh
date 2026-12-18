@@ -3,28 +3,47 @@ set -euo pipefail
 source "$(dirname "$0")/testlib.sh"
 tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
-load_modules constants.sh helpers.sh validate.sh geodata.sh nft.sh subscription.sh service.sh
+load_modules constants.sh helpers.sh validate.sh geodata.sh nft.sh subscription.sh xray-api.sh service.sh
 setup_runtime_paths "$tmpdir"
+core_package_installed() { :; }
+watchdog_observatory_ok() { :; }
 RUNTIME_LOCK_FILE="$PKG_STATE_DIR/runtime.flock"
 SERVICE_PID_FILE="$PKG_STATE_DIR/pid"
 RUNTIME_CONFIG="$PKG_TMP_DIR/config.json"
 XRAY_BIN="$tmpdir/core"
 printf '#!/bin/sh\nexec sleep 30\n' >"$XRAY_BIN"
 chmod +x "$XRAY_BIN"
-cp "$ROOT_DIR/tests/fixtures/xray/out/single.proxy-first.json" "$RUNTIME_CONFIG"
+cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$RUNTIME_CONFIG"
 settings_load() { :; }
 balancer_overrides_apply() { echo reapplied >>"$tmpdir/overrides.calls"; }
 policy_cleanup() { :; }
 stop_child() { kill "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }
+(
+ WATCHDOG_INTERVAL=0.01
+ WATCHDOG_FAILS=1
+ wait_for_ready() { :; }
+ policy_reapply() { :; }
+ policy_cleanup() { fail 'hung core must keep policy'; }
+ dns_probe() { return 1; }
+ # The real xray_api against a frozen core: the API client times out.
+ printf '#!/bin/sh\n[ "$1" != api ] || { echo "$*" >>"%s"; exit 1; }\nexec sleep 30\n' "$tmpdir/api.calls" >"$XRAY_BIN"
+ assert_false 'hung core returns failure for procd' run_service
+ assert_file_contains "$LAST_ERROR_FILE" '[E:core_hung]' 'hung API reported'
+ assert_file_contains "$tmpdir/api.calls" "api statsquery --server=unix:$XRAY_API_SOCKET --timeout=$XRAY_API_TIMEOUT" 'hung check asks the core API'
+ printf '#!/bin/sh\nexec sleep 30\n' >"$XRAY_BIN"
+)
+pass 'unresponsive DNS and API trigger restart'
 for scenario in readiness policy; do
  (
   wait_for_ready() { [ "$scenario" != readiness ]; }
-  policy_reapply() { err 'nft transaction rejected'; return 1; }
+  policy_cleanup() { echo cleanup >>"$tmpdir/events"; }
+  policy_reapply() { echo apply >>"$tmpdir/events"; err 'nft transaction rejected'; return 1; }
   rc=0
   run_service 2>"$tmpdir/stderr" || rc=$?
   assert_eq 1 "$rc" "$scenario failure is reported"
   if [ "$scenario" = readiness ]; then
-   expected='core did not become ready; router stays on direct routing'
+   assert_eq apply "$(cat "$tmpdir/events")" 'attempt interception even if Xray is not ready'
+   expected='core did not become ready'
   else
    expected='Failed to apply routing rules: nft transaction rejected [E:routing_apply|nft transaction rejected]'
    assert_file_not_contains "$tmpdir/stderr" 'core did not become ready' 'policy error is not a readiness error'
@@ -35,6 +54,29 @@ for scenario in readiness policy; do
  )
  pass "startup error: $scenario"
 done
+
+(
+ PREPARE_RETRY_WAIT=3
+ rm -f "$RUNTIME_CONFIG"
+ settings_ensure_generated() { :; }
+ runtime_dirs_init() { echo dirs >>"$tmpdir/prepare.calls"; }
+ cron_update() { echo cron >>"$tmpdir/prepare.calls"; }
+ runtime_config_build() { echo build >>"$tmpdir/backoff"; return 1; }
+ core_spawn() { fail 'no core without a runtime config'; }
+ sleep() {
+  lock_busy && fail 'backoff must not hold the runtime lock'
+  echo sleep >>"$tmpdir/backoff"
+ }
+ assert_false 'unbuildable config fails for procd' run_service 2>/dev/null
+ assert_eq $'build\nsleep\nsleep\nsleep' "$(cat "$tmpdir/backoff")" 'unbuildable config backs off before the respawn'
+ # A boot start leaves the whole prepare to the supervisor.
+ assert_eq $'dirs\ncron' "$(cat "$tmpdir/prepare.calls")" 'supervisor prepares runtime dirs and cron'
+ : >"$tmpdir/backoff"
+ sleep() { echo sleep >>"$tmpdir/backoff"; cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$RUNTIME_CONFIG"; }
+ assert_false 'a config built meanwhile still respawns' run_service 2>/dev/null
+ assert_eq $'build\nsleep' "$(cat "$tmpdir/backoff")" 'a config built by Start ends the backoff'
+)
+pass 'supervisor backs off a config it cannot build'
 
 (
  rm -f "$RUNNING_MARKER" "$tmpdir/overrides.calls"
@@ -80,7 +122,7 @@ pass 'startup marker and policy share runtime lock'
  export INIT_TEST_STATE="$PKG_STATE_DIR"
  cat >"$XRAYWRT_CLI" <<'CLI'
 #!/bin/sh
-for file in health degraded last_error config.invalid; do
+for file in health degraded last_error config.invalid config.rejected; do
  [ ! -e "$INIT_TEST_STATE/$file" ] || echo "$file" >>"$INIT_TEST_STATE/stale"
 done
 if [ -f "$INIT_TEST_STATE/reject" ]; then
@@ -90,7 +132,7 @@ if [ -f "$INIT_TEST_STATE/reject" ]; then
 fi
 CLI
  chmod +x "$XRAYWRT_CLI"
- touch "$HEALTH_FILE" "$DEGRADED_FILE" "$LAST_ERROR_FILE" "$CONFIG_INVALID_FILE"
+ touch "$HEALTH_FILE" "$DEGRADED_FILE" "$LAST_ERROR_FILE" "$CONFIG_INVALID_FILE" "$CONFIG_REJECTED_FILE"
  procd_open_instance() { touch "$PKG_STATE_DIR/launched"; }
  procd_set_param() { :; }
  procd_close_instance() { :; }
@@ -100,21 +142,37 @@ CLI
  assert_false 'start clears degraded before supervisor launch' test -e "$DEGRADED_FILE"
  assert_false 'start clears last error before supervisor launch' test -e "$LAST_ERROR_FILE"
  assert_false 'start clears config invalid marker before prepare' test -e "$CONFIG_INVALID_FILE"
+ assert_false 'start retests a remembered rejection' test -e "$CONFIG_REJECTED_FILE"
  assert_true 'valid configuration launches supervisor' test -f "$PKG_STATE_DIR/launched"
  rm "$PKG_STATE_DIR/launched"
  touch "$PKG_STATE_DIR/reject"
  assert_false 'invalid configuration aborts start' start_service 2>"$tmpdir/prepare.err"
  assert_true 'prepare failure marks configuration invalid' test -f "$CONFIG_INVALID_FILE"
  assert_file_contains "$tmpdir/prepare.err" 'Xray rejected the configuration' 'prepare failure keeps error text'
- assert_false 'invalid configuration never launches supervisor' test -e "$PKG_STATE_DIR/launched"
- rm "$PKG_STATE_DIR/reject"
+ # Fail-closed: a restart keeps the policy, so a supervisor must keep retrying.
+ assert_true 'failed prepare still launches the retrying supervisor' test -f "$PKG_STATE_DIR/launched"
+ rm "$PKG_STATE_DIR/launched"
+ XRAYWRT_UPDATE_CONTROL=1
+ printf '#!/bin/sh\n: >"%s"\necho rejected >"%s"\nexit 1\n' "$USER_STOP_FILE" "$LAST_ERROR_FILE" >"$XRAYWRT_CLI.stop"
+ chmod +x "$XRAYWRT_CLI.stop"
+ XRAYWRT_CLI="$XRAYWRT_CLI.stop" start_service 2>/dev/null
+ assert_false 'Stop during a failed prepare launches nothing' test -e "$PKG_STATE_DIR/launched"
+ unset XRAYWRT_UPDATE_CONTROL
+ rm -f "$USER_STOP_FILE" "$PKG_STATE_DIR/reject"
  printf '#!/bin/sh\necho transient >"$INIT_TEST_STATE/last_error"\nexit 1\n' >"$XRAYWRT_CLI"
  assert_false 'transient prepare failure aborts start' start_service 2>"$tmpdir/prepare.err"
  assert_false 'transient prepare failure does not block hotplug' test -e "$CONFIG_INVALID_FILE"
+ rm "$PKG_STATE_DIR/launched"
  printf '#!/bin/sh\nexit 0\n' >"$XRAYWRT_CLI"
  start_service
  assert_false 'manual start clears previous configuration failure' test -e "$CONFIG_INVALID_FILE"
  assert_true 'fixed configuration launches supervisor' test -f "$PKG_STATE_DIR/launched"
+ rm "$PKG_STATE_DIR/launched"
+ # Boot must not wait for prepare (geodata downloads): the supervisor runs it.
+ printf '#!/bin/sh\ntouch "$INIT_TEST_STATE/prepared"\n' >"$XRAYWRT_CLI"
+ action=boot start_service
+ assert_false 'boot skips the synchronous prepare' test -e "$PKG_STATE_DIR/prepared"
+ assert_true 'boot launches the supervisor' test -f "$PKG_STATE_DIR/launched"
 )
 pass 'start removes stale state and marks only configuration failures'
 (

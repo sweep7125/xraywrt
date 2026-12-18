@@ -2,38 +2,61 @@
 
 # Upgrade steps for installed packages. Every step is idempotent.
 
+migrate_provider_options() {
+	local section="$1" opt="" key=""
+
+	key="$PKG_CONFIG.$section.mode"
+	case "$(uci -q get "$key")" in
+	proxy-first) uci set "$key=core" || return 1 ;;
+	direct-first)
+		case " $(uci -q get "$PKG_CONFIG.$section.provider_override") " in
+		*" mode "*) ;;
+		*) uci add_list "$PKG_CONFIG.$section.provider_override=mode" || return 1 ;;
+		esac
+		uci set "$key=fake-ip" || return 1
+		;;
+	esac
+	for opt in dns_forward_other_types block_https_svcb bypass_ntp bypass_subscription_dns netbird_proxy netbird_mark netbird_interface dns_hijack disable_quic block_client_ipv6; do
+		key="$PKG_CONFIG.$section.$opt"
+		case "$opt" in
+		dns_hijack)
+			[ "$(uci_get dns_hijack_migrated)" != 1 ] && [ "$(uci -q get "$key")" = 0 ] || continue
+			;;
+		disable_quic | block_client_ipv6)
+			# Only the first upgrade can treat zero as the old shipped default.
+			[ "$(uci_get provider_defaults_migrated)" != 1 ] && [ "$(uci -q get "$key")" = 0 ] || continue
+			;;
+		esac
+		if uci -q get "$key" >/dev/null; then uci -q delete "$key" || return 1; fi
+		uci -q del_list "$PKG_CONFIG.$section.provider_override=$opt" || :
+	done
+}
+
 migrate_settings() {
-	# Traffic flags are saved with rmempty=false: write the defaults now, so the
-	# first Save & Apply without edits changes no UCI option.
-	[ -n "$(uci_get dns_hijack)" ] || uci_set dns_hijack 0
-	[ -n "$(uci_get disable_quic)" ] || uci_set disable_quic 0
-	[ -n "$(uci_get netbird_proxy)" ] || uci_set netbird_proxy 0
-	[ -n "$(uci_get bypass_ntp)" ] || uci_set bypass_ntp 0
-	[ -n "$(uci_get bypass_subscription_dns)" ] || uci_set bypass_subscription_dns 0
+	local opt=""
+
+	migrate_provider_options settings || return 1
 	[ -n "$(uci_get lists_interval)" ] || uci_set lists_interval 0
 	[ -n "$(uci_get core_log_level)" ] || uci_set core_log_level warning
-	[ -n "$(uci_get geodata_cron)" ] || uci_set geodata_cron '0 5 * * *'
+	case "$(uci_get subscription_auto_update)" in
+	0) uci_set subscription_interval never || return 1 ;;
+	1) uci_set subscription_interval provider || return 1 ;;
+	esac
+	[ "$(uci_get package_auto_update)" != 1 ] || uci_set package_update_interval daily || return 1
 	# Spec 13: new XrayWRT options; DNS upstreams stay empty (WAN DNS).
-	[ -n "$(uci_get mode)" ] || uci_set mode proxy-first
-	[ -n "$(uci_get dns_forward_other_types)" ] || uci_set dns_forward_other_types 1
-	[ -n "$(uci_get block_https_svcb)" ] || uci_set block_https_svcb 0
+	[ -n "$(uci_get mode)" ] || uci_set mode core
 	# Spec 13: no core auto-update; the hourly tick no longer checks the core.
-	# Spec 7.5: forwarding and HTTPS/SVCB blocking have independent defaults.
-	for opt in core_auto_update dns_refuse_other_types dns_block_https_rr; do
+	for opt in subscription_auto_update package_auto_update geodata_cron core_auto_update dns_refuse_other_types dns_block_https_rr; do
 		[ -z "$(uci_get "$opt")" ] || uci -q delete "$PKG_CONFIG.settings.$opt"
 	done
 	for opt in dns_raw_upstream dns_raw_via dns_raw_lost; do
 		uci -q delete "$PKG_CONFIG.settings.$opt" || :
 	done
-	if [ "$(uci_get mode)" = direct-first ]; then
-		case " $(uci_get provider_override) " in
-		*" mode "*) ;;
-		*) uci add_list "$PKG_CONFIG.settings.provider_override=mode" ;;
-		esac
-	fi
 	# balancer_override has no defaults; preserve every saved list item (spec 16).
 	migrate_subscription || return 1
 	migrate_rules || return 1
+	[ "$(uci_get provider_defaults_migrated)" = 1 ] || uci_set provider_defaults_migrated 1 || return 1
+	[ "$(uci_get dns_hijack_migrated)" = 1 ] || uci_set dns_hijack_migrated 1 || return 1
 	uci_commit
 }
 
@@ -107,10 +130,9 @@ migrate_rules() {
 	# subscription keeps them in LIST_DIR, a parked one in its directory.
 	migrate_rules_dir "$LIST_DIR" always_proxy_dst.txt direct_dst.txt fake_domains.txt direct_domains.txt "$RULES_FILE" || return 1
 	for id in $(subscription_ids); do
-		[ -n "$(uci -q get "$PKG_CONFIG.$id.dns_forward_other_types")" ] || uci -q set "$PKG_CONFIG.$id.dns_forward_other_types=1"
-		[ -n "$(uci -q get "$PKG_CONFIG.$id.block_https_svcb")" ] || uci -q set "$PKG_CONFIG.$id.block_https_svcb=0"
+		migrate_provider_options "$id" || return 1
 		migrate_rules_dir "$XRAY_SUBS_DIR/$id/lists" dst.txt direct.txt fake.txt direct-domains.txt "$XRAY_SUBS_DIR/$id/lists/rules.txt" || return 1
-		for opt in fake_domains_source dst_list_source direct_list_source dns_raw_upstream dns_raw_via dns_raw_lost; do
+		for opt in fake_domains_source dst_list_source direct_list_source dns_forward_other_types block_https_svcb dns_raw_upstream dns_raw_via dns_raw_lost; do
 			uci -q delete "$PKG_CONFIG.settings.sub_${id}_$opt"
 			uci -q delete "$PKG_CONFIG.$id.$opt"
 		done

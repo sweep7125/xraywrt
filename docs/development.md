@@ -43,14 +43,44 @@ minimal.
 For isolated VM tests and their prerequisites, see [the router harness](../tests/router/README.md).
 Do not point VM tests at a real router without explicit approval.
 
+## Backend layout
+
+`rootfs/usr/bin/xraywrt` dispatches to the shell modules under
+`rootfs/usr/lib/xraywrt/`. The CLI loads `constants.sh` and `helpers.sh` first.
+When adding a dependency to a read command, check its module set in
+`helpers.sh` and both module lists in `tests/test_cli_modules.sh`.
+
+Lock file descriptors: 6 = `net-refresh.flock`, 7 = `core.flock`,
+8 = `jobs/state.flock` (also the subshell probe in `lock_busy`),
+9 = runtime lock. Close inherited lock fds when launching background children
+that are not meant to hold them. The runtime lock is reentrant: callers must
+hold it for functions marked as requiring it, while entry points such as
+`lists_apply` and `subscription_use` take it for their own critical sections.
+
+BusyBox ash locals are visible to called functions. Check the caller-local
+contracts on `xray_config_prepare`, `lists_remote_fail`, `core_spawn` and
+`wait_for_ready` before moving those calls.
+
+Use `err_code` for errors LuCI translates by code; plain `err` text is shown
+as-is.
+
 ## Releases
 
 The public app repository is `sweep7125/xraywrt`; core packages are published
 in `sweep7125/xraywrt-core`. The core builder remains private.
-`PKG_VERSION` and `PKG_RELEASE` are defined in `Makefile`. Keep the version
-unchanged across release candidates and bump the package revision for each new
-candidate and for changed code before final release. Update the matching
-changelog section.
+`PKG_VERSION` and `PKG_RELEASE` are defined in `Makefile`. Every beta gets its
+own version number (0.2.1, 0.2.2 …): rc1 and rc2 of one `PKG_VERSION` build the
+same package version, so a router that has rc1 never installs rc2. Update the
+matching changelog section.
+
+There are two update channels. A beta is the tag `v<PKG_VERSION>-rc1` (from any
+branch, a GitHub pre-release) published with `tools/publish.sh --channel beta`.
+Then push the tagged commit to the branch `beta`, whose `install.sh` is the beta
+install command of the README: `git push origin v<PKG_VERSION>-rc1^{commit}:refs/heads/beta`
+(add `-f` when the previous beta is not its ancestor). `main` keeps the stable installer.
+Promotion to stable: merge to main (main gets the new installer with the merge), set the next version number, tag the final
+`v<PKG_VERSION>` and publish it with `--channel stable`. A stable publication also
+refreshes `beta-v1.json`, so beta routers never fall behind stable.
 
 Release actions require explicit approval to tag, push and publish:
 
@@ -68,13 +98,61 @@ Release actions require explicit approval to tag, push and publish:
    tagged commit from a branch push (`main` for stable releases). It does not
    rerun the suite. GitHub then builds and inspects the app APKs and publishes
    them with `SHA256SUMS`. The workflow does not build the core.
-4. Build and publish approved core packages separately in `sweep7125/xraywrt-core`,
-   with every supported production APK and `SHA256SUMS-core`. Verify assets
-   before publication. Retain old releases in both repositories for rollback.
-   Packages are not signed; checksums do not authenticate a release.
+4. Publish the signed pair as described below. Retain old releases for rollback.
 
-For RC testing, `XRAYWRT_RELEASE_URL` selects **app assets only**. Core updates
-always select the latest stable core from the separate core repository; RCs are
-not selected by latest. To test a core prerelease, manually verify its
-`SHA256SUMS-core` and install the matching APK. The default installer selects
-latest stable app and core releases independently.
+### Signed updates
+
+Each channel has its manifest on the `updates` branch: `stable-v1.json` and
+`beta-v1.json`, each with its `.sig`. The router reads `beta-v1.json` only when
+UCI `xraywrt.settings.update_channel` is `beta` (set by the installer's
+`XRAYWRT_CHANNEL=beta`); the signed `"channel"` field must match the file it asked
+for. A future schema 2 gets new file names, so the v1 files can be frozen
+at a bridge release that schema-1 routers still install.
+
+Use `git`, Bash, `gh`, `jq`, OpenSSL, and `usign` or `signify` (Homebrew:
+`signify-osx`). To generate independent primary and backup keys, run
+`tools/publish.sh keygen ~/xraywrt-main` and `tools/publish.sh keygen ~/xraywrt-backup`.
+Each command installs the public key in `rootfs/usr/share/xraywrt/keys/<fingerprint>`
+in the script’s checkout. Commit **only** the public keys before building.
+The secret is written to `<name>.sec` (a bare name uses the current directory).
+Keygen refuses secret paths inside a Git work tree. Never commit secrets; store
+them separately and securely and keep the backup offline. The installer upgrades 0.1.10 to 0.2.1:
+the app first, then the new app installs core 0.29.0 or newer. Keep normal APKs and SHA256SUMS available.
+
+Publication verifies against keys committed in `HEAD`, not local edits.
+Run from a trusted checkout with `origin` pointing to the app repository. Fetch
+and fast-forward the local `updates` branch before each release, then switch back to the release checkout.
+Leave `updates` free for the publisher’s temporary worktree. Inspect the
+previous pair and the approved release assets. `--channel beta|stable` is required:
+beta takes only `vX.Y.Z-rcN` app tags, stable only `vX.Y.Z`. The first publication
+of a channel (its file absent on `updates`) passes `app <tag> core <version> <dir>`
+together. For example:
+
+```sh
+# First beta publication (add --no-push to preview first)
+bw get notes xraywrt-sign | tools/publish.sh --channel beta app v0.2.1-rc1 core 0.29.0-r2 /path/to/production-apks
+# Next beta, then its promotion to stable under the next version number
+bw get notes xraywrt-sign | tools/publish.sh --channel beta app v0.2.2-rc1 --no-push
+bw get notes xraywrt-sign | tools/publish.sh --channel stable app v0.2.3 core 0.29.0-r2 /path/to/production-apks --no-push
+```
+
+A stable publication writes `stable-v1.json` and `beta-v1.json` (the same pair,
+beta keeping its own revoked versions) in one commit. It fails before changing
+anything when it would lower the app or core version of the current beta.
+
+`--no-push` prints the diff and paths to temporary preview files without
+committing, uploading or pushing. Without it the tool uploads `xraywrt-core_<version>_<arch>.apk`
+to `sweep7125/xraywrt-core` (tag `vX.Y.Z`) and pushes the signed branch. A core
+release created for a beta is a GitHub pre-release: app 0.1.10 installs the core
+repository's latest release and cannot read the version line of a newer core, so a
+0.1.10 router must keep seeing the core it can run. An existing release is reused as it is. Supply
+only production architectures. New releases include `SHA256SUMS-core` for manual
+installs. A packaging fix of the same core (`X.Y.Z-r2`, built with
+`tools/build-sdk.sh core <binary> X.Y.Z-r2 …`) adds its APKs and checksum lines to the
+existing `vX.Y.Z` release. Release APKs already present must match the local copies. App mode reads versioned APKs from the tagged app release. Run with
+`--revoke X.Y.Z-rN` to add a bad version to that component's list while offering
+a known-good version. Verify the signed manifest and assets after publication.
+Never publish two different pairs in the same second. Publish an app compatible
+with **both** cores before a breaking core change. Migrations must preserve data
+the previous app needs. Custom installer URLs do not change a manifest. For source tests only, `XRAYWRT_RELEASE_REPO` and `XRAYWRT_UPDATE_BRANCH`
+select a different manifest location; shipped entrypoints clear these overrides.

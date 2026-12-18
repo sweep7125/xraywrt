@@ -32,7 +32,7 @@ XRAY_SHARE_DIR="$test_root/share"
 mkdir -p "$XRAY_SHARE_DIR"
 mkdir -p "$PKG_TMP_DIR" "$PKG_STATE_DIR" "$POLICY_CACHE_DIR"
 lists_ensure_files
-printf 'profile-schema 1\nfake-enabled 0\nmode direct-first\ndns redir-host\nhas proxy-ips\nproxy-ip 1.1.1.1;443\n' >"$PROFILE_FILE"
+printf 'profile-schema 1\nfake-enabled 0\nmode fake-ip\ndns redir-host\nhas proxy-ips\nproxy-ip 1.1.1.1;443\n' >"$PROFILE_FILE"
 printf '{}\n' >"$RUNTIME_CONFIG"
 geodata_snapshot
 settings_load
@@ -60,7 +60,7 @@ lists_apply - - - >/dev/null
 [ "$(wc -l <"$test_root/renders")" -eq 1 ]
 case "$scenario" in
 list) printf '8.8.8.8 core\n' >"$RULES_FILE" ;;
-setting) settings_load() { DISABLE_QUIC=1; } ;;
+setting) settings_load() { DISABLE_QUIC=0; } ;;
 profile) printf 'has proxy-ips\nproxy-ip 8.8.8.8;443\n' >>"$PROFILE_FILE" ;;
 remote)
  printf 'https://example.org/list core\n' >"$RULES_FILE"
@@ -105,12 +105,16 @@ done
 nft_sh="$ROOT_DIR/rootfs/usr/lib/xraywrt/nft.sh"
 hashed="$(sed -n '/^nft_input_hash() {/,/^}/p' "$nft_sh" | grep -oE '[A-Z][A-Z0-9_]+' | sort -u)"
 # Derived or bookkeeping names: NFT_MARK_SET comes from NFT_INTERCEPT_MARK; the rest are paths/state.
-not_inputs='NFT_MARK_SET NFT_FILE NET_FP_FILE NFT_APPLIED_FILE FW4_INPUT_INCLUDE PKG_TMP_DIR'
+not_inputs='NFT_MARK_SET NFT_FILE NET_FP_FILE NFT_APPLIED_FILE FW4_INPUT_INCLUDE PKG_TMP_DIR NFT_PREFIXES_CAPTURED NFT_PREFIXES_4 NFT_PREFIXES_6'
 missing=""
 for var in $(sed '/^nft_input_hash() {/,/^}/d; /^nft_apply() {/,/^}/d; /^nft_cleanup() {/,/^}/d' "$nft_sh" |
 	grep -oE '\$\{?[A-Z][A-Z0-9_]+' | tr -d '${' | sort -u); do
 	case " $not_inputs " in *" $var "*) continue ;; esac
-	printf '%s\n' "$hashed" | grep -qx "$var" || missing="$missing $var"
+	case "
+$hashed
+" in *"
+$var
+"*) ;; *) missing="$missing $var" ;; esac
 done
 if [ -z "$missing" ]; then pass 'nft input hash covers every renderer variable'; else
 	echo "FAIL: nft_input_hash misses:$missing" >&2; failed=1; fi

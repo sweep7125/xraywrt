@@ -13,10 +13,10 @@ owned=0
 result=1
 # Required rows; the guest records the same names.
 ROWS=('nft syntax' 'control reachable' 'client IPv6 rejected' 'local and IPv4 retained'
-  'core and other ingress retained' 'NetBird synthetic' 'routes and DNS boundaries' 'local names' 'fake-IP direct devices' 'lifecycle'
+  'core and other ingress retained' 'routes and DNS boundaries' 'local names' 'fake-IP direct devices' 'lifecycle'
   'port forward and WAN service replies' 'IPv6 disabled' 'policy rule precedence' 'loopback TPROXY'
   'geodata download' 'geosite fake-IP' 'stale fake-IP' 'native DNS paths' 'DNS query types' 'server bootstrap'
-  'balancer overrides' 'hot subscription TCP' 'routing strategy restart' 'zapret marks' 'guest zone' 'sticky stop' 'DNS path fail-open')
+  'balancer overrides' 'hot subscription TCP' 'routing strategy restart' 'zapret marks' 'guest zone' 'sticky stop' 'DNS path fail-closed' 'core down')
 
 VM() {
   ROUTER_HOST=127.0.0.1 ROUTER_SSH_FORCE_DOCKER=1 ROUTER_CONTAINER=xraywrt-openwrt-test \
@@ -43,7 +43,6 @@ report() {
       "$(cat "$RUN/cleanup.status" 2>/dev/null || printf 'not reached')"
     printf '\n## Explicit exclusions\n\n'
     printf '| Row | Result | Reason |\n|---|---|---|\n'
-    printf '| Real NetBird peers / STUN / DERP / reconnect across NAT | NOT TESTED | No accounts or real peers. Synthetic marks are not a transport proof. |\n'
     printf '| Hardware / previously offloaded flows | NOT TESTED | QEMU; fresh flows only, no global conntrack flush or offloading changes. |\n'
     printf '| Telegram IPv4 fallback | NOT TESTED | Exact IPv6 refusal does not prove application fallback. |\n'
     printf '\nFull commands, expected/actual/exit status, kernel, rule/route snapshots and pcaps: `%s`.\n' "${RUN#"$PROJECT_ROOT/"}"
@@ -96,7 +95,7 @@ fi
 VM "test ! -e '$WORK' && test ! -L '$WORK' && mkdir -m 700 '$WORK' && echo xraywrt-task-22 > '$WORK/.owner'" >>"$RUN/host.log" 2>&1
 owned=1
 VM "cat > '$WORK/network-guest.sh'" <"$SCRIPT_DIR/network-guest.sh"
-# NETWORK_NODE_XRAY=<host binary>: the synthetic node's Xray (a client-only router core cannot serve).
+# NETWORK_NODE_XRAY=<host binary> overrides the synthetic node's Xray.
 if [[ -n "${NETWORK_NODE_XRAY:-}" ]]; then
   VM "cat > '$WORK/node-xray' && chmod 755 '$WORK/node-xray'" <"$NETWORK_NODE_XRAY"
 fi
@@ -119,5 +118,5 @@ else
   echo "Guest exit status: ${guest_exit:-timeout}" >>"$RUN/host.log"
 fi
 # A successful SSH alone is insufficient: require every row and clean restoration.
-VM "test \"\$(grep -c 'PASS' '$WORK/results.tsv')\" = ${#ROWS[@]} && test \"\$(cat '$WORK/cleanup.status')\" = PASS" >>"$RUN/host.log" 2>&1 || result=1
+VM "test \"\$(awk -F '\t' '\$2 == \"PASS\" { n++ } END { print n+0 }' '$WORK/results.tsv')\" = ${#ROWS[@]} && test \"\$(cat '$WORK/cleanup.status')\" = PASS" >>"$RUN/host.log" 2>&1 || result=1
 exit "$result"

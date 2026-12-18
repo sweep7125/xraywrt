@@ -11,12 +11,22 @@ route_families() {
 }
 
 route_state_read() {
+	local line=""
+
 	ROUTE_TABLE=""
 	ROUTE_PRIORITY=""
 	[ -r "$ROUTE_STATE_FILE" ] || return 1
-	ROUTE_TABLE="$(sed -n 's/^TABLE=//p' "$ROUTE_STATE_FILE")"
-	ROUTE_PRIORITY="$(sed -n 's/^PRIORITY=//p' "$ROUTE_STATE_FILE")"
-	is_uint "$ROUTE_TABLE" && is_uint "$ROUTE_PRIORITY"
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		TABLE=*)
+			[ -z "$ROUTE_TABLE" ] && is_uint "${line#TABLE=}" || return 1
+			ROUTE_TABLE="${line#TABLE=}" ;;
+		PRIORITY=*)
+			[ -z "$ROUTE_PRIORITY" ] && is_uint "${line#PRIORITY=}" || return 1
+			ROUTE_PRIORITY="${line#PRIORITY=}" ;;
+		esac
+	done <"$ROUTE_STATE_FILE"
+	[ -n "$ROUTE_TABLE" ] && [ -n "$ROUTE_PRIORITY" ]
 }
 
 # Print the first value in [min,max] that does not appear in the used list.
@@ -74,7 +84,7 @@ route_setup() {
 	else
 		route_allocate || return 1
 	fi
-	ensure_dir "$(dirname "$ROUTE_STATE_FILE")" || return 1
+	ensure_dir "${ROUTE_STATE_FILE%/*}" || return 1
 	printf 'TABLE=%s\nPRIORITY=%s\n' "$ROUTE_TABLE" "$ROUTE_PRIORITY" >"$ROUTE_STATE_FILE" || return 1
 	for fam in $(route_families); do
 		ip -"$fam" route replace local default dev lo table "$ROUTE_TABLE" || {

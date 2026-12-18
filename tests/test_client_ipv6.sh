@@ -34,8 +34,8 @@ load_with() {
 }
 
 load_with
-assert_eq 0 "$BLOCK_CLIENT_IPV6" "default off"
-pass "default off"
+assert_eq 1 "$BLOCK_CLIENT_IPV6" "default on"
+pass "default on"
 
 for v in true '"yes"' '"on"' 1 '"TRUE"' '" on "'; do
 	cfg ".xraywrt = {\"block-client-ipv6\": $v}" >"$XRAY_CONFIG"
@@ -110,28 +110,22 @@ cmp -s "$FAKE_UCI_DB" "$tmpdir/uci.before" || fail "provider value persisted int
 assert_false "no UCI commit" test -e "$tmpdir/commits"
 pass "no persistence"
 
-grep -q "option block_client_ipv6 '0'" "$ROOT_DIR/rootfs/etc/config/xraywrt" || fail "shipped default"
-pass "shipped default off"
+assert_false 'no pinned IPv6 default' grep -q block_client_ipv6 "$ROOT_DIR/rootfs/etc/config/xraywrt"
+pass "no pinned default"
 
 # Client boundary: real list resolution, custom interfaces and every supported
-# profile. Exact entry-chain assertions pin the path before list/NTP/QUIC rules.
+# profile. Exact entry-chain assertions pin the path before list/QUIC rules.
 (
  load_modules nft.sh route.sh
  fake_uci_reset
  settings_load
- LIST_DIR="$tmpdir/boundary-lists"
- RULES_FILE="$LIST_DIR/rules.txt"
- SRC_LIST_FILE="$LIST_DIR/src.txt"
- DIRECT_SRC_LIST_FILE="$LIST_DIR/direct_src.txt"
- POLICY_CACHE_DIR="$tmpdir/boundary-cache"
+ setup_list_paths "$tmpdir/boundary"
  lists_ensure_files
  # Entries with ports exist only in the provider's lists.
  printf 'profile-schema 1\nhas proxy-ips\nproxy-ip 2606:4700::/32\nproxy-ip 2606:4700::1111;443\nproxy-ip ;53\nhas direct-ips\ndirect-ip 2606:4700::/32\ndirect-ip 2606:4700::1111;443\ndirect-ip ;53\n' >"$PROFILE_FILE"
  printf '2001:db8::10\naa:bb:cc:dd:ee:ff\n;443\n' >"$SRC_LIST_FILE"
  cp "$SRC_LIST_FILE" "$DIRECT_SRC_LIST_FILE"
- SOURCE_INTERFACES='br-guest wt9'
- NETBIRD_INTERFACE=wt9
- BYPASS_NTP=1
+ SOURCE_INTERFACES='br-guest wg0'
  DISABLE_QUIC=1
  DNS_HIJACK=1
  ip() {
@@ -144,7 +138,7 @@ pass "shipped default off"
  mkdir -p "$work"
  rules="$tmpdir/boundary.nft"
  chain_rules() { grep -F "add rule inet xraywrt $1 " "$rules"; }
- for profile in direct-first:fake-ip proxy-first:fake-ip proxy-first:redir-host; do
+ for profile in fake-ip:fake-ip core:fake-ip core:redir-host; do
   POLICY_MODE="${profile%:*}"
   DNS_MODE="${profile#*:}"
   unset BLOCK_CLIENT_IPV6
@@ -155,22 +149,19 @@ pass "shipped default off"
   assert_true "$profile absent equals off" cmp -s "$rules" "$tmpdir/boundary-off.nft"
   assert_file_not_contains "$rules" client_ipv6_egress "$profile off has no boundary chain"
   assert_file_not_contains "$rules" 'iifname @source_ifaces meta nfproto ipv6 return' "$profile off has no client IPv6 guards"
-  assert_file_not_contains "$rules" 'reject with' "$profile off has no new rejects"
-  expected='add rule inet xraywrt dns_hijack iifname "wt9" return
-add rule inet xraywrt dns_hijack fib daddr type local return
-add rule inet xraywrt dns_hijack iifname @source_ifaces ip daddr != @localv4 meta l4proto { tcp, udp } th dport 53 redirect to :53
-add rule inet xraywrt dns_hijack iifname @source_ifaces ip6 daddr != @localv6 meta l4proto { tcp, udp } th dport 53 redirect to :53'
-  assert_eq "$expected" "$(chain_rules dns_hijack)" "$profile off protects router DNS before both redirects"
+  assert_file_not_contains "$rules" 'counter reject with' "$profile off has no boundary rejects"
+  dns_rules="$(chain_rules dns_hijack)"
+  assert_file_contains "$rules" 'dns_hijack fib daddr type local return' "$profile off protects router DNS"
+  assert_file_contains "$rules" 'dns_hijack iifname @source_ifaces udp dport 53 udp length >= 20 @th,80,7 0 @th,96,16 1 @th,112,32 0 @th,144,16 < 4 redirect to :53' "$profile dual-stack redirect"
   assert_file_contains "$rules" 'tproxy ip6 to [::1]:7894' "$profile off keeps IPv6 TPROXY"
   BLOCK_CLIENT_IPV6=1
   nft_render "$rules" "$work"
-  if [ "$POLICY_MODE" = proxy-first ]; then
+  if [ "$POLICY_MODE" = core ]; then
    assert_true "$profile flag on equals off" cmp -s "$rules" "$tmpdir/boundary-off.nft"
    continue
   fi
   assert_file_contains "$rules" 'add chain inet xraywrt client_ipv6_egress { type filter hook forward priority -1; policy accept; }' "$profile forward rejection"
   expected='add rule inet xraywrt client_ipv6_egress ct direction reply return
-add rule inet xraywrt client_ipv6_egress iifname "wt9" return
 add rule inet xraywrt client_ipv6_egress meta nfproto != ipv6 return
 add rule inet xraywrt client_ipv6_egress iifname != @source_ifaces return
 add rule inet xraywrt client_ipv6_egress fib daddr type local return
@@ -178,49 +169,36 @@ add rule inet xraywrt client_ipv6_egress ip6 daddr @localv6 return
 add rule inet xraywrt client_ipv6_egress meta nfproto ipv6 meta l4proto tcp counter reject with tcp reset
 add rule inet xraywrt client_ipv6_egress meta nfproto ipv6 counter reject with icmpv6 type admin-prohibited'
   assert_eq "$expected" "$(chain_rules client_ipv6_egress)" "$profile scoped rejection order; local returns, no accept/established/list loophole"
-  expected='add rule inet xraywrt mangle_prerouting iifname "wt9" return
-add rule inet xraywrt mangle_prerouting iifname @source_ifaces jump prerouting_policy'
+  expected='add rule inet xraywrt mangle_prerouting iifname @source_ifaces jump prerouting_policy'
   assert_eq "$expected" "$(chain_rules mangle_prerouting)" "$profile no IPv6 skip before policy"
-  expected='add rule inet xraywrt proxy_redirect iifname "wt9" return
-add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:7894
-add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:7894'
+  expected='add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:7894 accept
+add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:7894 accept
+add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta l4proto tcp meta mark set meta mark ^ 0x08000000 reject with tcp reset
+add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta mark set meta mark ^ 0x08000000 reject'
   assert_eq "$expected" "$(chain_rules proxy_redirect)" "$profile selected IPv6 reaches TPROXY"
-  expected='add rule inet xraywrt dns_hijack iifname "wt9" return
-add rule inet xraywrt dns_hijack fib daddr type local return
-add rule inet xraywrt dns_hijack iifname @source_ifaces ip daddr != @localv4 meta l4proto { tcp, udp } th dport 53 redirect to :53
-add rule inet xraywrt dns_hijack iifname @source_ifaces ip6 daddr != @localv6 meta l4proto { tcp, udp } th dport 53 redirect to :53'
-  assert_eq "$expected" "$(chain_rules dns_hijack)" "$profile IPv6 DNS redirect independent of flag"
-  for iface in br-guest wt9; do
+  assert_eq "$dns_rules" "$(chain_rules dns_hijack)" "$profile IPv6 DNS redirect independent of flag"
+  for iface in br-guest wg0; do
    assert_file_contains "$rules" "source_ifaces { \"$iface\" }" "$profile custom source interface"
   done
   assert_file_contains "$rules" 'localv6 { 2001:db8:1::/64 }' "$profile existing connected-local discovery"
   for expression in 'ip6 daddr' 'meta nfproto ipv6 meta l4proto { tcp, udp } th dport { 53 }'; do
    assert_file_contains "$rules" "prerouting_policy $expression" "$profile populated destination/port-only list rules remain behind guard"
   done
-  if [ "$POLICY_MODE" = direct-first ] || [ "$DNS_MODE" = redir-host ]; then
+  if [ "$POLICY_MODE" = fake-ip ] || [ "$DNS_MODE" = redir-host ]; then
    assert_file_contains "$rules" 'prerouting_policy ip6 saddr' "$profile source list behind guard"
    assert_file_contains "$rules" 'prerouting_policy ether saddr' "$profile MAC list behind guard"
   fi
-  assert_file_contains "$rules" 'prerouting_policy meta nfproto ipv6 udp dport 123 return' "$profile NTP remains behind entry guard"
   assert_file_not_contains "$rules" 'ct state established,related' "$profile no flow-state bypass"
   for pattern in '^add rule inet xraywrt mangle_output ' ' (ip |meta nfproto ipv4)'; do
    assert_eq "$(grep -E "$pattern" "$tmpdir/boundary-off.nft")" "$(grep -E "$pattern" "$rules")" "$profile router output and IPv4 expressions unchanged"
   done
-  assert_file_contains "$rules" 'mangle_output meta mark & 0x000000ff == 2 return' "$profile Xray routing-mark exemption unchanged"
+  assert_file_contains "$rules" 'mangle_output meta mark & 0x10000000 == 0x10000000 return' "$profile Xray routing-mark exemption unchanged"
   BLOCK_CLIENT_IPV6=0
   nft_render "$rules" "$work"
   assert_true "$profile disable removes all boundary rules" cmp -s "$rules" "$tmpdir/boundary-off.nft"
   pass "$profile client IPv6 boundary"
  done
 
- # NetBird router-output selection remains identical in both settings.
- for NETBIRD_PROXY in 0 1; do
-  for BLOCK_CLIENT_IPV6 in 0 1; do
-   nft_render "$rules" "$work"
-   chain_rules mangle_output >"$tmpdir/output-$BLOCK_CLIENT_IPV6"
-  done
-  assert_true "NetBird output unchanged ($NETBIRD_PROXY)" cmp -s "$tmpdir/output-0" "$tmpdir/output-1"
- done
  # The flag never suppresses the existing IPv6 policy route.
  route_families() { printf '4\n6\n'; }
  route_state_read() { ROUTE_TABLE=100; ROUTE_PRIORITY=50; }

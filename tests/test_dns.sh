@@ -8,7 +8,7 @@ tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 
 setup_fake_uci "$tmpdir"
-load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh lists.sh dns.sh service.sh
+load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh lists.sh dns.sh nft.sh service.sh
 setup_runtime_paths "$tmpdir"
 
 
@@ -24,25 +24,20 @@ dns_restart_dnsmasq() {
 fake_uci_set dhcp.cfg01 dnsmasq
 fake_uci_set dhcp.cfg01.confdir "$tmpdir/dnsmasq.d"
 fake_uci_set dhcp.cfg01.server "'9.9.9.9'"
-fake_uci_set system.ntp.server '0.openwrt.pool.ntp.org 192.0.2.10'
-BYPASS_NTP=1
-BYPASS_SUBSCRIPTION_DNS=1
-SUBSCRIPTION_URL='https://user@sub.example.com:8443/path?x=1'
+fake_uci_set system.ntp.server '0.openwrt.pool.ntp.org 1.openwrt.pool.ntp.org 192.0.2.10'
 printf '# Interface wan\nnameserver 10.0.0.1\nnameserver 127.0.0.1\n' >"$DNS_AUTO_RESOLVFILE"
 
-dns_render "$tmpdir/out"
+SUBSCRIPTION_URL='https://user@sub.example.com:8443/path?x=1' dns_render "$tmpdir/out"
 assert_eq "no-resolv" "$(sed -n 1p "$tmpdir/out")" "first line"
 assert_eq "server=127.0.0.1#7874" "$(sed -n 2p "$tmpdir/out")" "Xray DNS server line"
-assert_file_contains "$tmpdir/out" "server=/0.openwrt.pool.ntp.org/10.0.0.1" "NTP bypass"
-assert_file_contains "$tmpdir/out" "server=/sub.example.com/10.0.0.1" "subscription bypass"
-assert_file_not_contains "$tmpdir/out" "192.0.2.10" "IP NTP servers need no bypass"
 assert_file_not_contains "$tmpdir/out" "/127.0.0.1" "loopback ISP DNS skipped"
-bypass="$(dns_bypass_hosts)"
-# shellcheck disable=SC2086 # a fixed space-separated host list
-for host in api.github.com github.com objects.githubusercontent.com release-assets.githubusercontent.com; do
+for host in 0.openwrt.pool.ntp.org 1.openwrt.pool.ntp.org 192.0.2.10 sub.example.com; do
+	assert_file_not_contains "$tmpdir/out" "server=/$host/" "no WAN DNS exception for $host"
+done
+for host in github.com objects.githubusercontent.com release-assets.githubusercontent.com; do
 	assert_file_contains "$tmpdir/out" "server=/$host/10.0.0.1" "core channel bypass $host"
 done
-assert_file_not_contains "$tmpdir/out" "server=/[^/]*/127.0.0.1#7874" "no domain is sent to Xray separately"
+assert_false 'no domain is sent to Xray separately' grep -Eq '^server=/[^/]+/127\.0\.0\.1#7874$' "$tmpdir/out"
 mkdir -p "${PROFILE_FILE%/*}"
 printf 'server-host node.example.com\nserver-host bad#host\ngeodata geoip.dat https://geo.example.com:8443/geoip.dat\n' >"$PROFILE_FILE"
 dns_render "$tmpdir/out"
@@ -52,10 +47,6 @@ assert_file_not_contains "$tmpdir/out" "bad#host" "profile hosts sanitized"
 rm -f "$PROFILE_FILE"
 pass "render with bypass"
 
-BYPASS_NTP=0
-dns_render "$tmpdir/out"
-assert_file_not_contains "$tmpdir/out" "ntp.org" "NTP toggle off"
-BYPASS_NTP=1
 : >"$DNS_AUTO_RESOLVFILE"
 dns_render "$tmpdir/out"
 assert_eq 2 "$(wc -l <"$tmpdir/out" | tr -d ' ')" "no bypass without ISP DNS"
@@ -68,27 +59,44 @@ dns_apply
 assert_eq 1 "$(wc -l <"$restarts" | tr -d ' ')" "second apply must not restart dnsmasq"
 pass "apply idempotent"
 
-dns_cleanup
+printf 'dns-passthrough\n' >"$PROFILE_FILE"
+dns_apply
+rm -f "$PROFILE_FILE"
 [[ ! -e "$tmpdir/dnsmasq.d/xraywrt.conf" ]] || fail "conf file must be removed"
 assert_eq 2 "$(wc -l <"$restarts" | tr -d ' ')" "cleanup restarts once"
 dns_cleanup
 assert_eq 2 "$(wc -l <"$restarts" | tr -d ' ')" "clean cleanup is a no-op"
 pass "cleanup removes file"
+(
+ touch "$tmpdir/dnsmasq.d/$DNS_CONF_NAME"
+ echo dns-passthrough >"$PROFILE_FILE"
+ dns_restart_dnsmasq() { return 1; }
+ log() { fail "false success: $*"; }
+ assert_false 'passthrough propagates restart failure' dns_apply
+)
+rm -f "$PROFILE_FILE"
+
+: >"$tmpdir/bad-confdir"
+fake_uci_set dhcp.cfg02 dnsmasq
+fake_uci_set dhcp.cfg02.confdir "$tmpdir/bad-confdir"
+: >"$restarts"
+assert_false 'partial dns_apply still reports a failed write' dns_apply 2>"$tmpdir/apply.err"
+assert_file_contains "$tmpdir/apply.err" 'Failed to write' 'write error reported'
+assert_file_contains "$tmpdir/dnsmasq.d/$DNS_CONF_NAME" 'server=127.0.0.1#7874' 'first directory was updated'
+assert_eq restart "$(cat "$restarts")" 'partial dns_apply restarts for the changed directory'
+assert_false 'a persistently bad directory still fails' dns_apply 2>/dev/null
+assert_eq restart "$(cat "$restarts")" 'no restart on failure without a change'
+uci -q delete dhcp.cfg02
+dns_cleanup
+pass 'dns_apply restarts after a partial write'
 
 assert_eq "9.9.9.9" "$(dns_custom_servers | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')" "custom dnsmasq servers reported"
 pass "custom servers detected"
 
-fake_uci_set system.ntp.server 'good.ntp.org bad/host evil#x'
-BYPASS_NTP=1
-BYPASS_SUBSCRIPTION_DNS=0
-# shellcheck disable=SC2086 # a fixed space-separated host list
-assert_eq "good.ntp.org" "$(dns_bypass_hosts | grep -vxF "$(printf '%s\n' $CORE_RELEASE_HOSTS)")" "only plain host names reach dnsmasq"
-pass "bypass host names sanitized"
-
-# Spec 7.1: every download route (core, geodata, GitHub proxies) resolves via WAN DNS.
+# Spec 7.1: core releases, geodata and GitHub proxies resolve via WAN DNS.
 bypass="$(dns_bypass_hosts)"
 # shellcheck disable=SC2086 # a fixed space-separated host list
-for host in api.github.com github.com objects.githubusercontent.com release-assets.githubusercontent.com \
+for host in github.com objects.githubusercontent.com release-assets.githubusercontent.com \
 	raw.githubusercontent.com cdn.jsdelivr.net $GITHUB_PROXIES; do
 	grep -qxF "$host" <<<"$bypass" || fail "bypass host missing: $host"
 done
@@ -107,6 +115,8 @@ pass "net refresh requires running service"
 echo "$$" >"$RUNNING_MARKER"
 service_running() { return 0; }
 settings_load() { :; }
+runtime_refresh() { return 0; }
+route_setup() { return 0; }
 nft_connected_prefixes() { :; }
 dns_apply() { return 1; }
 nft_calls=0

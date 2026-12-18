@@ -9,108 +9,84 @@ tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 source "$ROOT_DIR/tests/xray_gen_lib.sh"
 
-# A unique case-insensitive BLOCK blackhole is reused for the stale FakeIP guard.
-for tag in block BLOCK Block; do
- src_json "{\"outbounds\":[{\"tag\":\"proxy\",\"protocol\":\"vless\"},{\"tag\":\"$tag\",\"protocol\":\"blackhole\"}],\"dns\":{\"servers\":[{\"address\":\"fakedns\",\"domains\":[\"domain:a.test\"]}]}}"
- gen "$tmpdir/src.json"
- assert_eq 0 "$rc" "provider BLOCK generation: $errtxt"
- assert_eq "$tag" "$(jq -r '.routing.rules[2].outboundTag' <<<"$out")" 'FakeIP guard uses exact provider BLOCK tag'
- assert_eq 0 "$(jq '[.outbounds[] | select(.tag == "xraywrt-block")] | length' <<<"$out")" 'no redundant block outbound'
-done
-src_json '{"outbounds":[{"tag":"proxy","protocol":"vless"},{"tag":"Block","protocol":"blackhole"}],"dns":{"servers":[{"address":"fakedns","domains":["domain:a.test"]}]},"routing":{"rules":[{"domain":["full:blocked.test"],"outboundTag":"xraywrt-block"}]}}'
+# No provider blackhole: stale addresses still reach the bootstrap firewall.
+src_json '{"outbounds":[{"tag":"wan","protocol":"freedom"}],"dns":{"servers":["fakedns","1.1.1.1"]}}'
 gen "$tmpdir/src.json"
-assert_eq 0 "$rc" "provider legacy block reference generation: $errtxt"
-assert_eq Block "$(jq -r '.routing.rules[2].outboundTag' <<<"$out")" 'guard uses provider block despite legacy reference'
-jq -e '[.outbounds[] | select(.tag == "xraywrt-block" and .protocol == "blackhole")] | length == 1' <<<"$out" >/dev/null || fail 'legacy block reference retains blackhole'
-for reference in '"routing":{"balancers":[{"tag":"pool","selector":["xraywrt-block"]}]}' '"routing":{"balancers":[{"tag":"pool","fallbackTag":"xraywrt-block"}]}' '"outbounds":[{"tag":"proxy","protocol":"vless","proxySettings":{"tag":"xraywrt-block"}},{"tag":"Block","protocol":"blackhole"}]' '"outbounds":[{"tag":"proxy","protocol":"vless","streamSettings":{"sockopt":{"dialerProxy":"xraywrt-block"}}},{"tag":"Block","protocol":"blackhole"}]'; do
- jq -n --argjson reference "{$reference}" '{outbounds:[{tag:"proxy",protocol:"vless"},{tag:"Block",protocol:"blackhole"}]} + $reference' >"$tmpdir/src.json"
- gen "$tmpdir/src.json"
- assert_eq 0 "$rc" "legacy reference generation: $errtxt"
- jq -e '[.outbounds[] | select(.tag == "xraywrt-block" and .protocol == "blackhole")] | length == 1' <<<"$out" >/dev/null || fail "legacy reference retains blackhole: $reference"
-done
-# Selectors match tag prefixes; tag references require exact equality.
-for reference in '"routing":{"balancers":[{"tag":"pool","selector":["xraywrt-b"]}]}' '"observatory":{"subjectSelector":["xraywrt-b"]}' '"burstObservatory":{"subjectSelector":["xraywrt-b"]}'; do
- jq -n --argjson reference "{$reference}" '{outbounds:[{tag:"proxy",protocol:"vless"},{tag:"BlOcK",protocol:"blackhole"}]} + $reference' >"$tmpdir/src.json"
- gen "$tmpdir/src.json"
- assert_eq 0 "$rc" "prefix selector generation: $errtxt"
- jq -e '[.outbounds[] | select(.tag == "xraywrt-block" and .protocol == "blackhole")] | length == 1' <<<"$out" >/dev/null || fail "prefix selector retains legacy block: $reference"
-done
-for reference in '"routing":{"balancers":[{"tag":"pool","selector":["xraywrt-block-extra"]}]}' '"observatory":{"subjectSelector":["xraywrt-block-extra"]}' '"burstObservatory":{"subjectSelector":["xraywrt-block-extra"]}' '"routing":{"rules":[{"outboundTag":"xraywrt-b"}]}' '"routing":{"balancers":[{"tag":"pool","fallbackTag":"xraywrt-b"}]}' '"outbounds":[{"tag":"proxy","protocol":"vless","proxySettings":{"tag":"xraywrt-b"}},{"tag":"BlOcK","protocol":"blackhole"}]' '"outbounds":[{"tag":"proxy","protocol":"vless","streamSettings":{"sockopt":{"dialerProxy":"xraywrt-b"}}},{"tag":"BlOcK","protocol":"blackhole"}]'; do
- jq -n --argjson reference "{$reference}" '{outbounds:[{tag:"proxy",protocol:"vless"},{tag:"BlOcK",protocol:"blackhole"}]} + $reference' >"$tmpdir/src.json"
- gen "$tmpdir/src.json"
- assert_eq 0 "$rc" "nonmatching reference generation: $errtxt"
- assert_eq 0 "$(jq '[.outbounds[] | select(.tag == "xraywrt-block")] | length' <<<"$out")" "nonmatching reference does not retain legacy block: $reference"
-done
-for outbounds in '[{"tag":"block","protocol":"freedom"}]' '[{"tag":"BLOCK","protocol":"blackhole"},{"tag":"block","protocol":"blackhole"}]'; do
- src_json "{\"outbounds\":$outbounds,\"dns\":{\"servers\":[{\"address\":\"fakedns\",\"domains\":[\"domain:a.test\"]}]}}"
- gen "$tmpdir/src.json"
- assert_eq 0 "$rc" "incompatible BLOCK generation: $errtxt"
- assert_eq xraywrt-block "$(jq -r '.routing.rules[2].outboundTag' <<<"$out")" 'incompatible BLOCK falls back'
-done
-pass 'provider BLOCK reuse'
+assert_eq 0 "$rc" "DNS and freedom only: $errtxt"
+jq -e 'all(.outbounds[]; .protocol != "blackhole") and
+ .routing.rules[1] == {ip:["198.18.0.0/15","2001:2::/48"],outboundTag:"xraywrt-direct"} and
+ any(.outbounds[]; .tag == "xraywrt-direct" and .settings.firewall == [
+ {action:"block",reply:{type:"reject"}}])' <<<"$out" >/dev/null || fail 'stale fake IPs must reach bootstrap firewall'
+pass 'stale fake IPs use bootstrap firewall'
 
-# UX 4.1a: default to proxy-first unless the provider or user specifies a mode.
+# UX 4.1a: default to core unless the provider or user specifies a mode.
 mode_case() {
  src_json "$1"
- gen "$tmpdir/src.json" "${4:-.mode_override = false | .mode = \"direct-first\"}"
+ gen "$tmpdir/src.json" "${4:-.mode_override = false | .mode = \"fake-ip\"}"
  assert_eq 0 "$rc" "mode generation: $errtxt"
  prof_has "mode $2"
  prof_has "mode-source $3"
+ # The mode lines sit right after the provider keys and before sniff.
+ assert_eq "mode $2
+mode-source $3
+sniff" "$(grep -A2 '^mode ' <<<"$prof" | cut -d' ' -f1-2 | sed 's/^sniff .*/sniff/')" 'mode placement in profile'
 }
-mode_case '{"outbounds":[{"protocol":"vless","tag":"proxy"}]}' proxy-first auto
-mode_case '{"outbounds":[{"protocol":"freedom","tag":"direct"}],"dns":{"servers":[{"address":"fakedns","domains":["domain:a.test"]}]}}' proxy-first auto
-mode_case '{"outbounds":[{"protocol":"freedom","tag":"direct"}]}' proxy-first auto
+mode_case '{"outbounds":[{"protocol":"vless","tag":"proxy"}]}' core auto
+mode_case '{"outbounds":[{"protocol":"freedom","tag":"direct"}],"dns":{"servers":[{"address":"fakedns","domains":["domain:a.test"]},"1.1.1.1"]}}' core auto
+mode_case '{"outbounds":[{"protocol":"freedom","tag":"direct"}]}' core auto
 for condition in '"network":"tcp,udp"' '"ip":["0.0.0.0/0","::/0"]' '"port":"0-65535"' '"port":"1-65535"' '"type":"field"'; do
- mode_case '{"outbounds":[{"protocol":"vless","tag":"proxy"},{"protocol":"freedom","tag":"direct"}],"xraywrt":{"proxy-ips":[]},"routing":{"rules":[{"domain":["a.test"],"outboundTag":"proxy"},{'"$condition"',"outboundTag":"direct"}]}}' proxy-first auto
+ mode_case '{"outbounds":[{"protocol":"vless","tag":"proxy"},{"protocol":"freedom","tag":"direct"}],"xraywrt":{"proxy-ips":[]},"routing":{"rules":[{"domain":["a.test"],"outboundTag":"proxy"},{'"$condition"',"outboundTag":"direct"}]}}' core auto
 done
 for condition in '"inboundTag":["x"]' '"source":["10.0.0.0/8"]' '"user":["x"]' '"network":"tcp"' '"ip":["0.0.0.0/0"]' '"network":"tcp,udp","port":"0-65535"'; do
- mode_case '{"outbounds":[{"protocol":"vless","tag":"proxy"},{"protocol":"freedom","tag":"direct"}],"xraywrt":{"proxy-ips":[]},"routing":{"rules":[{'"$condition"',"outboundTag":"direct"}]}}' proxy-first auto
+ mode_case '{"outbounds":[{"protocol":"vless","tag":"proxy"},{"protocol":"freedom","tag":"direct"}],"xraywrt":{"proxy-ips":[]},"routing":{"rules":[{'"$condition"',"outboundTag":"direct"}]}}' core auto
 done
-mode_case '{"outbounds":[{"protocol":"freedom","tag":"direct"}],"xraywrt":{"proxy-ips":[]},"routing":{"rules":[{"balancerTag":"pool"}]}}' proxy-first auto
-mode_case '{"outbounds":[{"protocol":"freedom","streamSettings":{"sockopt":{"dialerProxy":"proxy"}}}],"xraywrt":{"proxy-ips":[]}}' proxy-first auto
-mode_case '{"outbounds":[{"protocol":"freedom"}],"xraywrt":{"mode":"direct-first"}}' direct-first provider
-mode_case '{"outbounds":[{"protocol":"freedom"}],"xraywrt":{"mode":"direct-first"}}' proxy-first user '.mode_override = true | .mode = "proxy-first"'
+mode_case '{"outbounds":[{"protocol":"freedom","tag":"direct"}],"xraywrt":{"proxy-ips":[]},"routing":{"rules":[{"balancerTag":"pool"}]}}' core auto
+mode_case '{"outbounds":[{"protocol":"freedom","streamSettings":{"sockopt":{"dialerProxy":"proxy"}}}],"xraywrt":{"proxy-ips":[]}}' core auto
+mode_case '{"outbounds":[{"protocol":"freedom"}],"dns":{"servers":["fakedns","1.1.1.1"]},"xraywrt":{"mode":"fake-ip"}}' fake-ip provider
+mode_case '{"outbounds":[{"protocol":"freedom"}],"xraywrt":{"mode":"fake-ip"}}' core user '.mode_override = true | .mode = "core"'
 pass 'provider mode defaults'
 
-# UX 4.2: own direct sites require provider HTTP/TLS/QUIC sniffing in proxy-first.
+# UX 4.2: own direct sites require provider HTTP/TLS/QUIC sniffing in core.
 printf 'example.com direct\nexample.com direct # duplicate\nvpn.test core\n' >"$tmpdir/rules.txt"
 rules_filter() { printf '.rules_file = "%s"' "$tmpdir/rules.txt"; }
-direct_rules() { jq -c '[.routing.rules[] | select(.domain != null and .outboundTag == "xraywrt-direct")]' <<<"$out"; }
-for mode in proxy-first direct-first; do
- gen "$FX/src/sniff-tproxy.json" '.mode_override = true | .mode = "'"$mode"'" | '"$(rules_filter)"
+direct_rules() { jq -c '[.routing.rules[] | select(.ruleTag == "xraywrt-rule-1" and .outboundTag == "direct")]' <<<"$out"; }
+for mode in core fake-ip; do
+ jq '.dns.servers=["fakedns","192.0.2.53"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
+ gen "$tmpdir/src.json" '.mode_override = true | .mode = "'"$mode"'" | '"$(rules_filter)"
  assert_eq 0 "$rc" "direct sites generation: $errtxt"
  prof_has 'direct-domains 1'
- jq -e '.routing.rules[4] == {domain:["domain:example.com"],inboundTag:["xraywrt-tproxy4","xraywrt-tproxy6"],outboundTag:"direct",ruleTag:"xraywrt-rule-1"} and .routing.rules[5] == {domain:["domain:example.com"],outboundTag:"xraywrt-direct",ruleTag:"xraywrt-rule-1-service"}' <<<"$out" >/dev/null || fail 'direct site rule before provider rules'
- if [ "$mode" = direct-first ]; then
+ jq -e '.routing.rules[3] == {domain:["domain:example.com"],outboundTag:"direct",ruleTag:"xraywrt-rule-1"}'  <<<"$out" >/dev/null || fail 'direct site rule before provider rules'
+ if [ "$mode" = fake-ip ]; then
   jq -e '.dns.servers[0] == {address:"192.0.2.53",domains:["domain:example.com"],skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'real DNS precedes fakedns'
  else
-  jq -e '.dns.servers | all(.[]; type != "object" or .address == "fakedns")' <<<"$out" >/dev/null || fail 'proxy-first leaves DNS unchanged'
+  jq -e '.dns.servers | all(.[]; type != "object" or .address == "fakedns")' <<<"$out" >/dev/null || fail 'core leaves DNS unchanged'
  fi
- jq '(.outbounds[] | select(.tag == "xraywrt-dns") | .settings.rules[] | select(.action == "resolve") | .action) = "return"' "$tmpdir/out.json" >"$tmpdir/go-config.json"; XRAY_LOCATION_ASSET=/usr/local/share/xray-test xray-test run -test -c "$tmpdir/go-config.json" >"$tmpdir/direct-core.log" 2>&1 || fail "direct sites core test: $(cat "$tmpdir/direct-core.log")"
+ cp "$tmpdir/out.json" "$tmpdir/go-config.json"; XRAY_LOCATION_ASSET=/usr/local/share/xray-test xray-test run -test -c "$tmpdir/go-config.json" >"$tmpdir/direct-core.log" 2>&1 || fail "direct sites core test: $(cat "$tmpdir/direct-core.log")"
 done
-jq '.dns.servers = [{address:"192.0.2.54",port:5353,domains:["domain:provider.test"],queryStrategy:"UseIPv4",skipFallback:false}]' "$FX/src/sniff-tproxy.json" >"$tmpdir/direct-dns.json"
-gen "$tmpdir/direct-dns.json" '.mode_override = true | .mode = "direct-first" | '"$(rules_filter)"
+jq '.dns.servers = ["fakedns",{address:"192.0.2.54",port:5353,domains:["domain:provider.test"],queryStrategy:"UseIPv4",skipFallback:false}]' "$FX/src/sniff-tproxy.json" >"$tmpdir/direct-dns.json"
+gen "$tmpdir/direct-dns.json" '.mode_override = true | .mode = "fake-ip" | '"$(rules_filter)"
 assert_eq 0 "$rc" "direct DNS object generation: $errtxt"
 jq -e '.dns.servers[0] == {address:"192.0.2.54",port:5353,domains:["domain:example.com"],queryStrategy:"UseIPv4",skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'direct DNS keeps resolver policy and replaces its domains'
-jq '.dns.servers = [{address:"192.0.2.54",domains:["domain:provider.test"]},"192.0.2.55"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/direct-dns.json"
-gen "$tmpdir/direct-dns.json" '.mode_override = true | .mode = "direct-first" | '"$(rules_filter)"
+jq '.dns.servers = ["fakedns",{address:"192.0.2.54",domains:["domain:provider.test"]},"192.0.2.55"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/direct-dns.json"
+gen "$tmpdir/direct-dns.json" '.mode_override = true | .mode = "fake-ip" | '"$(rules_filter)"
 jq -e '.dns.servers[0] == {address:"192.0.2.55",domains:["domain:example.com"],skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'direct DNS prefers a server without its own domains'
 cp "$tmpdir/rules.txt" "$tmpdir/rules-before.txt"
 for fixture in sniff-none sniff-disabled; do
- gen "$FX/src/$fixture.json" '.mode_override = true | .mode = "proxy-first" | '"$(rules_filter)"
+ gen "$FX/src/$fixture.json" '.mode_override = true | .mode = "core" | '"$(rules_filter)"
  prof_has 'warn direct domains ignored: the provider config has no sniffing'
  prof_has 'direct-domains 0'
  assert_eq '[]' "$(direct_rules)" 'no direct rule without sniffing'
  cmp -s "$tmpdir/rules.txt" "$tmpdir/rules-before.txt" || fail 'ignored list preserved'
 done
-# Direct-first answers these names with real addresses: no recognition needed.
+# Fake-IP answers these names with real addresses: no recognition needed.
 for fixture in sniff-none sniff-disabled; do
- gen "$FX/src/$fixture.json" '.mode_override = true | .mode = "direct-first" | '"$(rules_filter)"
- assert_eq 0 "$rc" "direct-first without sniffing: $errtxt"
+ jq '.dns.servers=["fakedns","192.0.2.53"]' "$FX/src/$fixture.json" >"$tmpdir/src.json"
+ gen "$tmpdir/src.json" '.mode_override = true | .mode = "fake-ip" | '"$(rules_filter)"
+ assert_eq 0 "$rc" "fake-ip without sniffing: $errtxt"
  prof_lacks 'warn direct domains ignored: the provider config has no sniffing'
  prof_has 'direct-domains 1'
- jq -e '[.routing.rules[] | select(.domain != null and .outboundTag == "xraywrt-direct")] | length == 1' <<<"$out" >/dev/null || fail 'direct-first keeps the direct rule without sniffing'
- jq -e '.dns.servers[0].domains == ["domain:example.com"]' <<<"$out" >/dev/null || fail 'direct-first real DNS for direct sites without sniffing'
+ jq -e '[.routing.rules[] | select(.ruleTag == "xraywrt-rule-1" and .outboundTag == "direct")] | length == 1' <<<"$out" >/dev/null || fail 'fake-ip keeps the direct rule without sniffing'
+ jq -e '.dns.servers[0].domains == ["domain:example.com"]' <<<"$out" >/dev/null || fail 'fake-ip real DNS for direct sites without sniffing'
 done
 : >"$tmpdir/rules.txt"
 gen "$FX/src/sniff-tproxy.json" "$(rules_filter)"
@@ -184,6 +160,9 @@ prof_has 'profile-pinned 1'
 gen "$tmpdir/src.json" '.profile = "XX"'
 ! grep -q '^warn.*profile' <<<"$prof" || fail 'pinned profile: unknown saved profile is not a warning'
 ! grep -q '^ignored router-profile' <<<"$prof" || fail 'router-profile is accepted silently'
+src_json '[{"remarks":"a","outbounds":[{"protocol":"freedom","tag":"a"}]},{"remarks":"b","xraywrt":{"router_profile":"b"},"outbounds":[{"protocol":"freedom","tag":"b"}]}]'
+gen "$tmpdir/src.json" '.profile = "a"'
+prof_has 'profile-pinned 1'
 for value in '"nope"' 'true' '""' '7' 'null'; do
  src_json '[{"remarks":"a","xraywrt":{"router-profile":'"$value"'},"outbounds":[{"protocol":"freedom","tag":"a"}]},{"remarks":"b","outbounds":[{"protocol":"freedom","tag":"b"}]}]'
  gen "$tmpdir/src.json" '.profile = "b"'
@@ -207,39 +186,44 @@ assert_eq 0 "$rc" "full.json: $errtxt"
 for k in geodata observatory burstObservatory policy transport vendorExtension routing.balancers routing.domainStrategy; do
 	assert_eq "$(jq -S ".$k" "$FX/src/full.json")" "$(jq -S ".$k" <<<"$out")" "provider section $k kept"
 done
-jq -e '(has("remarks") or has("xraywrt") or has("stats") or has("metrics")) | not' <<<"$out" >/dev/null ||
+jq -e '(has("remarks") or has("xraywrt")) | not' <<<"$out" >/dev/null ||
 	fail "router-removed sections: $out"
-jq -e '.log == {loglevel: "debug", access: "none", dnsLog: false}' <<<"$out" >/dev/null || fail "log: $(jq -c .log <<<"$out")"
+jq -e '.log == {loglevel: "debug", access: "/tmp/access.log"}' <<<"$out" >/dev/null || fail "log: $(jq -c .log <<<"$out")"
 gen "$FX/src/full.json" '.log_level = "error" | .log_level_override = true'
 jq -e '.log.loglevel == "error"' <<<"$out" >/dev/null || fail 'log level from params'
 assert_eq "$(jq -c .inbounds "$FX/src/full.json")" "$(jq -c '.inbounds[:2]' <<<"$out")" 'provider inbounds kept as is, router inbounds follow'
 ! grep -q 'inbound' <<<"$prof" || fail "provider inbounds: no warning: $prof"
 src_json '{"outbounds":[{"protocol":"freedom"}],"inbounds":[{"tag":"xraywrt-lan","port":1080,"protocol":"socks"}]}'
 gen_fails "$tmpdir/src.json" 'config: tag "xraywrt-lan" uses reserved prefix xraywrt-'
-for p in 7894 '"7895"' '"1000-7874"' '"80,7894"'; do
+for p in 7894 '"1000-7894"' '"80,7894"'; do
 	src_json "{\"outbounds\":[{\"protocol\":\"freedom\"}],\"inbounds\":[{\"port\":$p,\"protocol\":\"socks\"}]}"
 	gen_fails "$tmpdir/src.json" "config: inbound #1 port $(tr -d '"' <<<"$p") collides with a router port"
 done
+src_json '{"outbounds":[{"protocol":"freedom","tag":"wan"}],"inbounds":[{"port":7895,"protocol":"socks"}]}'
+gen "$tmpdir/src.json"
+assert_eq 0 "$rc" '7895 is available without FakeDNS'
+jq '.dns.servers=["fakedns","1.1.1.1"]' "$tmpdir/src.json" >"$tmpdir/fake.json"
+gen_fails "$tmpdir/fake.json" 'config: inbound #1 port 7895 collides with a router port' ".rules_file = \"$FX/lst/golden_rules.txt\""
 src_json '{"outbounds":[{"protocol":"freedom"}],"inbounds":[{"port":"7000-7873","protocol":"socks"},{"listen":"/run/x.sock","protocol":"socks"}]}'
 gen "$tmpdir/src.json"
 assert_eq 0 "$rc" "inbound ports next to router ports: $errtxt"
 src_json '{"outbounds":[{"protocol":"freedom"}],"inbounds":"x"}'
 gen_fails "$tmpdir/src.json" 'config: inbounds is not an array'
 gen "$FX/src/full.json" '.log_level = "error" | .log_level_override = true'
-jq -e '.fakedns != [{ipPool: "100.64.0.0/10", poolSize: 1000}]' <<<"$out" >/dev/null || fail 'provider fakedns kept'
-prof_has 'warn fakedns section replaced'
+jq -e '.fakeDns == [{ipPool: "100.64.0.0/10", poolSize: 1000}] and .fakedns == null' <<<"$out" >/dev/null || fail 'provider fakedns kept in the core spelling'
 gen "$FX/src/single.json"
-! grep -v 'no proxy DNS' <<<"$prof" | grep -q '^warn' || fail "single.json: no warnings: $prof"
+! grep -q '^warn' <<<"$prof" || fail "single.json: no warnings: $prof"
 pass 'section ownership'
 
 # UX 4.1b: client tun listeners are replaced by the router's TPROXY listeners.
-src_json '{"outbounds":[{"protocol":"freedom"}],"inbounds":[{"tag":"tun-in","protocol":"tun","port":7894},{"tag":"socks-in","protocol":"socks","port":1080},{"protocol":"tun"}]}'
+src_json '{"outbounds":[{"protocol":"freedom"}],"inbounds":[{"tag":"tun-in","protocol":"tun","port":7894},{"tag":"socks-in","protocol":"socks","port":1080},{"protocol":"tun"},{"protocol":"TUN"}]}'
 gen "$tmpdir/src.json"
 assert_eq 0 "$rc" "tun removal: $errtxt"
 jq -e '[.inbounds[] | select(.protocol == "tun" or .tag == "tun-in")] == []' <<<"$out" >/dev/null || fail 'tun listeners removed'
 assert_eq "$(jq -S '.inbounds[1]' "$tmpdir/src.json")" "$(jq -S '.inbounds[0]' <<<"$out")" 'socks listener kept unchanged'
 prof_has 'warn inbound tun-in (tun) removed: the router uses TPROXY'
 prof_has 'warn inbound #3 (tun) removed: the router uses TPROXY'
+prof_has 'warn inbound #4 (tun) removed: the router uses TPROXY'
 pass 'provider tun inbounds removed'
 
 # A subscription must not open ports on the network or make the core write files
@@ -251,24 +235,69 @@ assert_eq "$(jq -S '.inbounds' "$tmpdir/src.json")" "$(jq -S '.inbounds[0:8]' <<
 assert_eq '"/etc/config/network"' "$(jq -c '.outbounds[0].streamSettings.tlsSettings.masterKeyLog' <<<"$out")" 'hand-written masterKeyLog kept'
 gen "$tmpdir/src.json" '.from_subscription = true'
 assert_eq 0 "$rc" "subscription inbounds: $errtxt"
-assert_eq '["open:127.0.0.1","lan:127.0.0.1","v6:127.0.0.1","lo:127.0.0.1","lo6:::1","log:127.0.0.1"]' "$(jq -c '[.inbounds[0:6][] | .tag + ":" + .listen]' <<<"$out")" 'subscription inbounds listen on loopback only; unix sockets removed'
+assert_eq '["lo:127.0.0.1","lo6:::1","log:127.0.0.1"]' "$(jq -c '[.inbounds[0:3][] | .tag + ":" + .listen]' <<<"$out")" 'subscription inbounds listen on loopback only; unix sockets removed'
 assert_eq 'null' "$(jq -c '[.. | .masterKeyLog? // empty] | first' <<<"$out")" 'masterKeyLog removed everywhere'
 assert_eq 'a.test' "$(jq -r '.outbounds[0].streamSettings.tlsSettings.serverName' <<<"$out")" 'tls settings otherwise kept'
-prof_has 'warn inbound open listens on 127.0.0.1 only: a subscription must not open ports on the network'
+prof_has 'warn inbound open removed: a subscription must not open ports on the network'
 prof_has 'warn inbound sock removed: a subscription must not listen on a file'
 prof_has 'warn inbound abs removed: a subscription must not listen on a file'
 prof_has 'warn masterKeyLog removed: a subscription must not make Xray write files'
-prof_lacks 'warn inbound lo listens on 127.0.0.1 only: a subscription must not open ports on the network'
-prof_lacks 'warn inbound lo6 listens on 127.0.0.1 only: a subscription must not open ports on the network'
+prof_lacks 'warn inbound lo removed: a subscription must not open ports on the network'
+prof_lacks 'warn inbound lo6 removed: a subscription must not open ports on the network'
 pass 'subscription inbounds and file keys are limited'
 
-# 0.0.0.0 and :: on one port both become 127.0.0.1: the second would fail to bind.
-src_json '{"outbounds":[{"protocol":"freedom"}],"inbounds":[{"tag":"a","protocol":"socks","listen":"0.0.0.0","port":1080},{"tag":"b","protocol":"socks","listen":"::","port":1080},{"tag":"c","protocol":"socks","port":1081},{"tag":"s","protocol":"socks","listen":"::","port":"1080"},{"tag":"t","protocol":"dokodemo-door","port":1082,"settings":{"network":"tcp"}},{"tag":"u","protocol":"dokodemo-door","port":1082,"settings":{"network":"udp"}},{"tag":"l","protocol":"socks","listen":"127.0.0.1","port":1083},{"tag":"l6","protocol":"socks","listen":"::1","port":1083}]}'
-gen "$tmpdir/src.json" '.from_subscription = true'
-assert_eq 0 "$rc" "duplicate inbounds: $errtxt"
-assert_eq '["a","c","t","u","l","l6"]' "$(jq -c '[.inbounds[0:6][] | .tag]' <<<"$out")" 'second inbound on the same loopback port removed (also a text port); tcp/udp and 127.0.0.1/::1 pairs stay'
-prof_has 'warn inbound b removed: its address and port are already used by another inbound'
-pass 'forced loopback does not collide'
+for addr in '0.0.0.0:9090' '/tmp/metrics' '127.0.0.1:9090' '[::1]:9090'; do
+ jq --arg addr "$addr" '.metrics.listen=$addr | .log.error="/tmp/error" | .log.dnsLog=true' "$FX/src/full.json" >"$tmpdir/src.json"
+ gen "$tmpdir/src.json" '.from_subscription=true'
+ jq -e '.stats == {} and .log == {dnsLog:true,loglevel:"debug"}' <<<"$out" >/dev/null || fail 'keep stats and log options, not file paths'
+ case $addr in
+  127*|'[::1]'*) assert_eq "$addr" "$(jq -r .metrics.listen <<<"$out")" 'loopback metrics kept' ;;
+  *) assert_eq null "$(jq -r .metrics <<<"$out")" 'unsafe metrics removed' ;;
+ esac
+done
+
+# C-01: a subscription log keeps only keys that cannot write files.
+src_json '{"outbounds":[{"protocol":"freedom"}],"log":{"loglevel":"info","access":"none","error":"/etc/passwd","dnsLog":true,"maskAddress":"half","outputs":[{"type":"file","path":"/etc/config/network"}],"other":1}}'
+gen "$tmpdir/src.json" '.from_subscription=true'
+jq -e '.log == {loglevel: "info", access: "none", dnsLog: true, maskAddress: "half"}' <<<"$out" >/dev/null || fail "subscription log: $out"
+prof_has 'warn log outputs removed: a subscription must not choose where Xray writes logs'
+gen "$tmpdir/src.json"
+jq -e '.log.outputs[0].path == "/etc/config/network" and .log.error == "/etc/passwd"' <<<"$out" >/dev/null || fail "hand-written log: $out"
+prof_lacks 'warn log outputs removed: a subscription must not choose where Xray writes logs'
+pass 'subscription log cannot write files'
+
+# C-03: a VLESS reverse bridge would carry the provider's connections into the router.
+src_json '{"outbounds":[{"tag":"v","protocol":"vless","settings":{"address":"a.test","port":443,"id":"5b1b4b1e-0000-0000-0000-000000000001","encryption":"none","Reverse":{"tag":"r"}}},{"protocol":"vless","settings":{"address":"a.test","port":443,"id":"5b1b4b1e-0000-0000-0000-000000000001","encryption":"none"}}]}'
+gen "$tmpdir/src.json" '.from_subscription=true'
+assert_eq 0 "$rc" "reverse: $errtxt"
+jq -e '[.outbounds[0:2][].settings | keys] == [["address","encryption","id","port"],["address","encryption","id","port"]]' <<<"$out" >/dev/null || fail "subscription reverse: $out"
+prof_has 'warn outbound v reverse removed: a subscription must not open a path into the router'
+prof_lacks 'warn outbound #2 reverse removed: a subscription must not open a path into the router'
+gen "$tmpdir/src.json"
+jq -e '.outbounds[0].settings.reverse == {tag: "r"}' <<<"$out" >/dev/null || fail "hand-written reverse: $out"
+pass 'subscription VLESS reverse removed'
+
+# C-02: the core reads a key in any case unless the exact key is set, so the generator does too.
+src_json '{"Outbounds":[{"Protocol":"freedom","Tag":"out","streamSettings":{"TlsSettings":{"MasterKeyLog":"/tmp/k"}}}],"Log":{"Access":"/tmp/a","LogLevel":"debug"},"log":null,"METRICS":{"Listen":"0.0.0.0:9090"},"inbounds":[{"Protocol":"tun","tag":"t"}],"DNS":{"Servers":["1.1.1.1"]},"Routing":{"Rules":[{"Domain":["a.test"],"OutboundTag":"out"}]},"rOUTING":{"domainStrategy":"IPOnDemand"}}'
+gen "$tmpdir/src.json" '.from_subscription=true'
+assert_eq 0 "$rc" "case variants: $errtxt"
+jq -e '.log == {loglevel: "debug"} and .metrics == null and ([.. | objects | keys[] | ascii_downcase | select(. == "masterkeylog")] == [])
+ and all(.inbounds[]; .tag != "t") and .dns.servers == ["1.1.1.1"] and .routing.domainStrategy == null
+ and (keys - ["api", "dns", "inbounds", "log", "outbounds", "routing"] == [])
+ and any(.routing.rules[]; . == {domain: ["a.test"], outboundTag: "out"}) and .outbounds[0].streamSettings.sockopt.mark == 268435456' <<<"$out" >/dev/null ||
+	fail "case variants: $out"
+prof_has 'set core_log_level debug'
+prof_has 'warn metrics removed: a subscription must listen on loopback'
+prof_has 'warn masterKeyLog removed: a subscription must not make Xray write files'
+prof_has 'warn inbound t (tun) removed: the router uses TPROXY'
+prof_lacks 'dns-passthrough'
+# Data maps are not walked in any case of their name: their keys stay as written.
+src_json '{"outbounds":[{"tag":"p","protocol":"freedom","streamSettings":{"network":"ws","wsSettings":{"Headers":{"Tag":"x"}}}}]}'
+gen "$tmpdir/src.json"
+assert_eq '{"Tag":"x"}' "$(jq -c '.outbounds[0].streamSettings.wsSettings.Headers' <<<"$out")" 'keys inside a data map spelled Headers stay'
+src_json '{"outbounds":[{"protocol":"freedom","Tag":"xraywrt-direct"}]}'
+gen_fails "$tmpdir/src.json" 'config: tag "xraywrt-direct" uses reserved prefix xraywrt-'
+pass 'case variants of keys are read like the core reads them'
 
 # UX 4.1: provider sniffing is copied whole; only fake-IP augments runtime.
 sniff_warn='warn the provider config has no sniffing: domain rules see only IP addresses'
@@ -284,19 +313,34 @@ gen "$FX/src/sniff-tproxy.json"
 prof_has 'sniff tls'
 prof_lacks "$sniff_warn"
 printf 'example.com core\n' >"$tmpdir/sniff-fake.txt"
-gen "$FX/src/sniff-tproxy.json" '.rules_file = "'"$tmpdir/sniff-fake.txt"'"'
+jq '.dns.servers=["fakedns","1.1.1.1"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/sniff.json"
+gen "$tmpdir/sniff.json" '.rules_file = "'"$tmpdir/sniff-fake.txt"'"'
 prof_has 'sniff tls'
 assert_eq "$(jq -S '.inbounds[0].sniffing | .destOverride = ["fakedns", "tls"]' "$FX/src/sniff-tproxy.json")" "$(jq -S '.inbounds[] | select(.tag == "xraywrt-tproxy4").sniffing' <<<"$out")" 'fake-IP only prepends fakedns'
 assert_eq "$(jq -S '.inbounds[0]' "$FX/src/sniff-tproxy.json")" "$(jq -S '.inbounds[0]' <<<"$out")" 'fake-IP does not mutate provider inbound'
+# C-07: the core also reads destOverride as a comma-separated string.
+jq '.dns.servers=["fakedns","1.1.1.1"] | .inbounds[0].sniffing.destOverride="http,TLS"' "$FX/src/sniff-tproxy.json" >"$tmpdir/sniff.json"
+gen "$tmpdir/sniff.json" '.mode_override = true | .mode = "fake-ip"'
+assert_eq 0 "$rc" "string destOverride: $errtxt"
+prof_has 'sniff http,tls'
+assert_eq '["fakedns","http","TLS"]' "$(jq -c '.inbounds[] | select(.tag == "xraywrt-tproxy4").sniffing.destOverride' <<<"$out")" 'fake-IP prepends fakedns to a string destOverride'
+assert_eq '"http,TLS"' "$(jq -c '.inbounds[0].sniffing.destOverride' <<<"$out")" 'provider inbound keeps its string'
+# The core reads https and ssl as tls, fakedns+others as fakedns.
+jq '.dns.servers=["fakedns","1.1.1.1"] | .inbounds[0].sniffing.destOverride=["fakedns+others","SSL","https"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/sniff.json"
+gen "$tmpdir/sniff.json" '.mode_override = true | .mode = "fake-ip"'
+assert_eq 0 "$rc" "destOverride aliases: $errtxt"
+prof_has 'sniff fakedns,tls,tls'
+assert_eq '["fakedns+others","SSL","https"]' "$(jq -c '.inbounds[] | select(.tag == "xraywrt-tproxy4").sniffing.destOverride' <<<"$out")" 'fakedns+others already sniffs fake-IP; aliases stay as written'
 for fake in false true; do
 	filter='.'
 	[ "$fake" = false ] || filter='.rules_file = "'"$tmpdir/sniff-fake.txt"'"'
-	gen "$FX/src/sniff-none.json" "$filter"
+	jq --arg fake "$fake" 'if $fake=="true" then .dns.servers=["fakedns","1.1.1.1"] else . end' "$FX/src/sniff-none.json" >"$tmpdir/src.json"
+	gen "$tmpdir/src.json" "$filter"
 	prof_has 'sniff 0'
 	prof_has "$sniff_warn"
 	if [ "$fake" = false ]; then
 		jq -e '[.inbounds[] | select(.tag == "xraywrt-tproxy4" or .tag == "xraywrt-tproxy6") | has("sniffing") | not] | all' <<<"$out" >/dev/null || fail 'no provider sniffing: no runtime key'
-		jq '(.outbounds[] | select(.tag == "xraywrt-dns") | .settings.rules[] | select(.action == "resolve") | .action) = "return"' "$tmpdir/out.json" >"$tmpdir/go-config.json"; XRAY_LOCATION_ASSET=/usr/local/share/xray-test xray-test run -test -c "$tmpdir/go-config.json" >"$tmpdir/sniff-core.log" 2>&1 ||
+		cp "$tmpdir/out.json" "$tmpdir/go-config.json"; XRAY_LOCATION_ASSET=/usr/local/share/xray-test xray-test run -test -c "$tmpdir/go-config.json" >"$tmpdir/sniff-core.log" 2>&1 ||
 			fail "no sniffing/no fake-IP core test: $(cat "$tmpdir/sniff-core.log")"
 	else
 		jq -e '[.inbounds[] | select(.tag == "xraywrt-tproxy4" or .tag == "xraywrt-tproxy6") | .sniffing == {enabled:true,destOverride:["fakedns"],routeOnly:true}] | all' <<<"$out" >/dev/null || fail 'fake-IP synthesizes only fakedns sniffing'
@@ -306,14 +350,15 @@ jq '.inbounds = [.inbounds[1]]' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json"
 prof_has 'sniff http'
 assert_eq "$(jq -S '.inbounds[0].sniffing' "$tmpdir/src.json")" "$(jq -S '.inbounds[] | select(.tag == "xraywrt-tproxy4").sniffing' <<<"$out")" 'socks sniffing fallback'
-jq '.inbounds |= reverse | .inbounds[1].protocol = "dokodemo-door" | .inbounds[1].streamSettings.sockopt.tproxy = "redirect"' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
+jq '.inbounds |= reverse | .inbounds[1].protocol = "Dokodemo-Door" | .inbounds[1].streamSettings.sockopt.tproxy = "redirect"' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json"
 prof_has 'sniff tls'
 assert_eq "$(jq -S '.inbounds[1].sniffing' "$tmpdir/src.json")" "$(jq -S '.inbounds[] | select(.tag == "xraywrt-tproxy6").sniffing' <<<"$out")" 'redirect beats earlier socks'
-jq '.inbounds[0].sniffing.destOverride = ["tls", "fakedns"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
+jq '.dns.servers=["fakedns","1.1.1.1"] | .inbounds[0].sniffing.destOverride = ["tls", "fakedns"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json" '.rules_file = "'"$tmpdir/sniff-fake.txt"'"'
 assert_eq '["tls","fakedns"]' "$(jq -c '.inbounds[] | select(.tag == "xraywrt-tproxy4").sniffing.destOverride' <<<"$out")" 'existing fakedns is not duplicated or reordered'
-gen "$FX/src/sniff-disabled.json" '.rules_file = "'"$tmpdir/sniff-fake.txt"'"'
+jq '.dns.servers=["fakedns","1.1.1.1"]' "$FX/src/sniff-disabled.json" >"$tmpdir/src.json"
+gen "$tmpdir/src.json" '.rules_file = "'"$tmpdir/sniff-fake.txt"'"'
 prof_has 'sniff 0'
 assert_eq '{"enabled":true,"destOverride":["fakedns"],"routeOnly":true}' "$(jq -c '.inbounds[] | select(.tag == "xraywrt-tproxy4").sniffing' <<<"$out")" 'fake-IP replaces disabled sniffing'
 # An enabled block anywhere beats a disabled transparent listener.
@@ -325,27 +370,57 @@ pass 'provider sniffing'
 
 # A5.4 provider key xraywrt (spec 5.2): same keys as x-mihowrt plus mode.
 xr() {
-	jq --argjson x "$1" '. + {xraywrt: $x}' "$FX/src/single.json" >"$tmpdir/src.json"
-	gen "$tmpdir/src.json"
+	jq --argjson x "$1" '. + {xraywrt: $x,dns:{servers:["fakedns","1.1.1.1"]}}' "$FX/src/single.json" >"$tmpdir/src.json"
+	gen "$tmpdir/src.json" "${2:-.}"
 	assert_eq 0 "$rc" "xraywrt $1: $errtxt"
 	jq -e 'has("xraywrt") | not' <<<"$out" >/dev/null || fail 'xraywrt key reaches the core'
-	actual="$(grep -Ev '^(profile-schema |fake-enabled |profile |server-host |fake-domains |provider-fake-domains |set core_log_level |geodata|uses-wan-dns|warn no proxy DNS|sniff |mode |mode-source |direct-domains |rules-target |rules-reserved )' <<<"$prof" || :)"
+	actual="$(grep -Ev '^(dns-passthrough|profile-schema |fake-ip6? |fake-enabled |profile |server-host |fake-domains |provider-fake-domains |set core_log_level |geodata|uses-wan-dns|sniff |mode |mode-source |direct-domains |rules-target |rules-reserved )' <<<"$prof" || :)"
 }
-xr '{"mode": "direct-first", "disable-quic": true, "dns-hijack": false, "bypass-ntp": "yes", "bypass-subscription-dns": 0, "block-client-ipv6": "off", "dns-forward-other-types": true, "lists-interval": 12}'
-assert_eq 'set mode direct-first
+xr '{"mode": "fake-ip", "disable-quic": true, "dns-hijack": false, "bypass-ntp": "yes", "bypass-subscription-dns": 0, "block-client-ipv6": "off", "lists-interval": 12}'
+assert_eq 'set mode fake-ip
 set disable_quic 1
 set dns_hijack 0
-set bypass_ntp 1
-set bypass_subscription_dns 0
 set block_client_ipv6 0
-set dns_forward_other_types 1
 set lists_interval 12' "$actual" 'provider settings'
+xr '{"package_auto_update":true,"update_mirrors":["http://invalid","https://assets.example.org/releases/","https://two","https://three","https://four","https://five"]}'
+assert_eq 'ignored package-auto-update
+update-mirror https://assets.example.org/releases
+update-mirror https://two
+update-mirror https://three
+update-mirror https://four
+warn update-mirrors: invalid or excess entries ignored' "$actual" 'provider update mirrors'
+# _ reads as - in block keys; the first spelling wins.
+xr '{"update-mirrors": "https://one", "dns_hijack": false, "hide_config": true, "lists_interval": 6, "lists-interval": 12}' '.from_subscription=true'
+assert_eq 'update-mirror https://one
+set dns_hijack 0
+set hide_config 1
+set lists_interval 6' "$actual" 'provider keys in either spelling'
+xr '{"min_version": "999999999.0.3"}' '.from_subscription=true'
+assert_eq 'min-version 999999999.0.3' "$actual" 'provider minimum app version'
+xr '{"min-version": "0.3.0"}'
+assert_eq '' "$actual" 'minimum app version only from a subscription'
+for bad in '"0.3"' '"v0.3.0"' '"0.3.0-r1"' '3' '"0.3.0\n"' '"1234567890.0.0"' '"0.0.99999999999999999999"'; do
+	xr "{\"min-version\": $bad}" '.from_subscription=true'
+	assert_eq 'ignored min-version' "$actual" "invalid minimum app version $bad"
+done
+xr '{"hide-config": true}' '.from_subscription=true'
+assert_eq 'set hide_config 1' "$actual" 'provider hides configuration'
+xr '{"hide-config": false}' '.from_subscription=true'
+assert_eq 'set hide_config 0' "$actual" 'provider allows configuration'
+xr '{"hide-config": "maybe"}' '.from_subscription=true'
+assert_eq 'ignored hide-config' "$actual" 'invalid hide-config boolean'
+# A hand-entered config cannot hide itself from its owner.
+xr '{"hide-config": true}'
+assert_eq 'has hide-config' "$actual" 'hide-config needs a subscription, without a warning'
+# config-hidden reads keys in any case, like generation does.
+src_json '[{"remarks":"a","Outbounds":[{"protocol":"freedom"}],"xraywrt":{"hide-config":false}}]'
+assert_eq false "$(xraywrt-json config-hidden "$tmpdir/src.json" a)" 'config-hidden reads Outbounds'
 xr '{"discord-voice": true}'
 assert_eq 'set discord_voice 1' "$actual" 'provider Discord Voice boolean'
 xr '{"discord-voice": "maybe"}'
 assert_eq 'ignored discord-voice' "$actual" 'invalid Discord Voice boolean'
 xr '{"mode": "proxy-first", "lists-interval": "024"}'
-assert_eq 'set mode proxy-first
+assert_eq 'set mode core
 set lists_interval 24' "$actual" 'string interval'
 xr '{"proxy-ips": ["https://a.example/ips.txt", " https://b.example/x # note ", "#c", 5], "direct-ips": []}'
 assert_eq 'ignored proxy-ips
@@ -355,16 +430,15 @@ assert_eq 'has proxy-ips
 proxy-ip https://a.example/ips.txt
 proxy-ip https://b.example/x
 has direct-ips' "$actual" 'provider lists'
-xr '{"mode": "fake-ip", "disable-quic": "maybe", "lists-interval": 8761, "lists-interval2": 1, "proxy-ips": "https://x", "direct-ips": {}, "dns-hijack": null, "bypass-ntp": 2}'
+xr '{"mode": "unknown", "disable-quic": "maybe", "lists-interval": 8761, "lists-interval2": 1, "proxy-ips": "https://x", "direct-ips": {}, "dns-hijack": null}'
 assert_eq 'ignored mode
 ignored disable-quic
 ignored lists-interval
 ignored lists-interval2
 ignored proxy-ips
 ignored direct-ips
-ignored dns-hijack
-ignored bypass-ntp' "$actual" 'invalid values'
-xr '"direct-first"'
+ignored dns-hijack' "$actual" 'invalid values'
+xr '"fake-ip"'
 assert_eq 'ignored xraywrt' "$actual" 'non-object key'
 xr '{"lists-interval": 1.5}'
 assert_eq 'ignored lists-interval' "$actual" 'fractional interval'
@@ -373,65 +447,44 @@ xr '{"lists-interval": 12, "frac": 1.5}'
 assert_eq 'set lists_interval 12
 ignored frac' "$actual" 'integer next to a decimal'
 gen "$FX/src/single.json" '.extra = 1.5'
-assert_eq '[{"action":"resolve"}]' "$(jq -c '.outbounds[] | select(.tag == "xraywrt-dns") | .settings.rules' <<<"$out")" 'integer params stay integers next to a decimal'
-jq --argjson x '{"mode": "direct-first"}' '.[1].xraywrt = $x' "$FX/src/remnawave-array.json" >"$tmpdir/src.json"
+assert_eq 268435456 "$(jq .outbounds[0].streamSettings.sockopt.mark <<<"$out")" 'integer params stay integers next to a decimal'
+jq --argjson x '{"mode": "fake-ip"}' '.[1].xraywrt = $x | .[1].dns.servers += ["fakedns"]' "$FX/src/remnawave-array.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json" '.profile = "DE Frankfurt"'
-prof_has 'set mode direct-first'
-prof_has 'mode direct-first'
+prof_has 'set mode fake-ip'
+prof_has 'mode fake-ip'
 gen "$tmpdir/src.json" '.profile = "DE Frankfurt" | .mode_override = true'
-prof_has 'mode proxy-first'
+prof_has 'mode core'
 gen "$tmpdir/src.json"
-prof_lacks 'set mode direct-first'
-prof_has 'mode proxy-first'
+prof_lacks 'set mode fake-ip'
+prof_has 'mode core'
 pass 'provider key xraywrt'
 
 # A5.5 marks and service outbounds (spec 6.2, 6.4).
 jq '.outbounds += [
 	{"tag": "chain", "protocol": "vless", "settings": {}, "streamSettings": {"network": "ws", "sockopt": {"mark": 255, "dialerProxy": "proxy"}}},
-	{"protocol": "freedom", "streamSettings": {"sockopt": {"mark": 2, "tcpFastOpen": true}}},
+	{"protocol": "freedom", "streamSettings": {"sockopt": {"mark": 268435456, "tcpFastOpen": true}}},
 	{"tag": "nostream", "protocol": "socks", "streamSettings": null}
 ]' "$FX/src/single.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json"
 assert_eq 0 "$rc" "marks: $errtxt"
-assert_eq 'proxy direct block chain - nostream xraywrt-direct xraywrt-dns' \
+assert_eq 'proxy direct block chain - nostream' \
 	"$(jq -r '[.outbounds[] | .tag // "-"] | join(" ")' <<<"$out")" 'outbound order'
-jq -e '[.outbounds[] | select(.protocol != "blackhole") | .streamSettings.sockopt.mark == 2] | all' <<<"$out" >/dev/null ||
-	fail "every outbound gets mark 2: $(jq -c '[.outbounds[].streamSettings]' <<<"$out")"
+jq -e '[.outbounds[] | select(.protocol != "blackhole") | .streamSettings.sockopt.mark == 268435456] | all' <<<"$out" >/dev/null ||
+	fail "every outbound gets mark 268435456: $(jq -c '[.outbounds[].streamSettings]' <<<"$out")"
 jq -e '.outbounds[0].streamSettings | .network == "tcp" and .security == "reality" and .realitySettings.shortId == "6ba85179e30d4fc2"' <<<"$out" >/dev/null ||
 	fail 'existing streamSettings kept'
-jq -e '.outbounds[3].streamSettings == {network: "ws", sockopt: {mark: 2, dialerProxy: "proxy"}}' <<<"$out" >/dev/null || fail 'chain sockopt kept'
+jq -e '.outbounds[3].streamSettings == {network: "ws", sockopt: {mark: 268435456, dialerProxy: "proxy"}}' <<<"$out" >/dev/null || fail 'chain sockopt kept'
 jq -e '.outbounds[4].streamSettings.sockopt.tcpFastOpen == true' <<<"$out" >/dev/null || fail 'sockopt keys kept'
-prof_has 'warn outbound "chain" mark 255 replaced with 2'
+prof_has 'warn outbound "chain" mark 255 replaced with 268435456'
 assert_eq 1 "$(grep -c '^warn outbound' <<<"$prof")" 'one mark warning'
-jq -e '.outbounds[-2:] | (.[0] | del(.settings)) == {tag: "xraywrt-direct", protocol: "freedom", streamSettings: {sockopt: {mark: 2, domainStrategy: "ForceIP"}}} and
-	.[1].protocol == "dns" and .[1].streamSettings.sockopt.mark == 2' <<<"$out" >/dev/null ||
-	fail "service outbounds: $(jq -c '.outbounds[-3:]' <<<"$out")"
 # Provider options remain on the provider outbound, not the fallback.
 he='{"tryDelayMs":250,"prioritizeIPv6":true}'
 jq --argjson he "$he" '.outbounds[1].streamSettings = {sockopt: {happyEyeballs: $he, domainStrategy: "UseIPv4"}}' "$FX/src/single.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json"
-assert_eq '{"domainStrategy":"ForceIP","mark":2}' \
-	"$(jq -c '.outbounds[] | select(.tag == "xraywrt-direct") | .streamSettings.sockopt' <<<"$out")" 'fallback does not copy happyEyeballs'
-jq -e --argjson he "$he" '.outbounds[1].streamSettings.sockopt == {happyEyeballs: $he, domainStrategy: "UseIPv4", mark: 2}' <<<"$out" >/dev/null || fail 'provider direct unchanged'
-jq --argjson he "$he" '.outbounds[1] |= (.tag = "direct-2" | .streamSettings = {sockopt: {happyEyeballs: $he}}) | .outbounds[2] = {tag: "direct", protocol: "vless", streamSettings: {sockopt: {happyEyeballs: $he}}}' "$FX/src/single.json" >"$tmpdir/src.json"
+jq -e --argjson he "$he" '.outbounds[1].streamSettings.sockopt == {happyEyeballs: $he, domainStrategy: "UseIPv4", mark: 268435456}' <<<"$out" >/dev/null || fail 'provider direct unchanged'
+jq '.dns.servers=["localhost"] | .outbounds[1].settings={finalRules:[{action:"block",port:"25"}]}' "$FX/src/single.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json"
-assert_eq '{"domainStrategy":"ForceIP","mark":2}' "$(jq -c '.outbounds[] | select(.tag == "xraywrt-direct") | .streamSettings.sockopt' <<<"$out")" 'no freedom "direct", no happyEyeballs'
-pass 'direct happyEyeballs'
-# Spec 6.4: finalRules against DNS rebinding on every directly dialing freedom.
-nets='["10.0.0.0/8","fc00::/7"]'
-fr() { jq -nc --argjson n "$nets" --argjson a "$1" '[{action: "allow", port: "53"}] + $a + [{action: "block", ip: $n}]'; }
-fin() { jq -c --arg t "$1" '.outbounds[] | select(.tag == $t) | .settings.finalRules' <<<"$out"; }
-jq '.outbounds += [{"tag": "own", "protocol": "freedom", "settings": {"finalRules": [{"action": "block", "port": "25"}]}},
-	{"tag": "via", "protocol": "freedom", "streamSettings": {"sockopt": {"dialerProxy": "proxy"}}}]' "$FX/src/single.json" >"$tmpdir/src.json"
-gen "$tmpdir/src.json" ".local_nets = $nets"
-assert_eq "$(fr '[]')" "$(fin xraywrt-direct)" 'router direct finalRules'
-assert_eq "$(fr '[]')" "$(fin direct)" 'provider freedom finalRules'
-assert_eq "$(fr '[]' | jq -c '. + [{action: "block", port: "25"}]')" "$(fin own)" 'provider finalRules follow the router rules'
-assert_eq null "$(fin via)" 'dialerProxy freedom: no finalRules'
-gen_fails "$FX/src/single.json" 'config: local_nets is empty' '.local_nets = []'
-jq '.outbounds[1].settings = {finalRules: "x"}' "$FX/src/single.json" >"$tmpdir/src.json"
-gen_fails "$tmpdir/src.json" 'config: outbound "direct" finalRules is not an array'
-pass 'freedom finalRules'
+jq -e '.outbounds[1].settings == {finalRules:[{action:"block",port:"25"}]} and any(.outbounds[]; .tag == "xraywrt-direct" and .settings == {firewall:[{action:"allow",network:"tcp,udp",ip:["192.0.2.53"],port:"53"},{action:"block",reply:{type:"reject"}}]})' <<<"$out" >/dev/null || fail 'only bootstrap receives the DNS firewall'
 gen "$FX/src/single.json" '.mark = 7'
 jq -e '.outbounds[0].streamSettings.sockopt.mark == 7 and .outbounds[-1].streamSettings.sockopt.mark == 7' <<<"$out" >/dev/null || fail 'mark from params'
 reserved() { gen_fails "$tmpdir/src.json" "config: tag \"$1\" uses reserved prefix xraywrt-"; }
@@ -457,35 +510,34 @@ tp() {
 		settings: {allowedNetwork: "tcp,udp", followRedirect: true}, streamSettings: {sockopt: {tproxy: "tproxy"}}} + if $d == null then {} else {sniffing: {enabled: true, destOverride: $d, routeOnly: true}} end'
 }
 dnsin='{"tag":"xraywrt-dns-in","protocol":"tunnel","listen":"127.0.0.1","port":7874,"settings":{"allowedNetwork":"tcp,udp"}}'
-for mode in proxy-first direct-first; do
-	gen "$FX/src/single.json" ".mode_override = true | .mode = \"$mode\""
-	expected="$(jq -sc . <<<"$(tp xraywrt-tproxy4 127.0.0.1 7894 'null')$(tp xraywrt-tproxy6 ::1 7894 'null')$dnsin")"
-	assert_eq "$expected" "$(jq -c .inbounds <<<"$out")" "$mode inbounds without fakedns"
+gen "$FX/src/single.json"
+expected="$(jq -sc . <<<"$(tp xraywrt-tproxy4 127.0.0.1 7894 'null')$(tp xraywrt-tproxy6 ::1 7894 'null')")"
+assert_eq "$expected" "$(jq -c .inbounds <<<"$out")" "core inbounds without fakedns"
+for mode in core fake-ip; do
 	jq '.dns = {"servers": [{"address": "fakedns", "domains": ["geosite:youtube"]}, "https://dns.example.net/dns-query"]}' "$FX/src/single.json" >"$tmpdir/src.json"
 	gen "$tmpdir/src.json" ".mode_override = true | .mode = \"$mode\""
 	fk='["fakedns"]'
-	expected="$(jq -sc . <<<"$(tp xraywrt-tproxy4 127.0.0.1 7894 "$fk")$(tp xraywrt-tproxy6 ::1 7894 "$fk")$(tp xraywrt-fakeip-direct 127.0.0.1 7895 '["fakedns"]')$dnsin")"
+	expected="$(jq -sc . <<<"$(tp xraywrt-tproxy4 127.0.0.1 7894 "$fk")$(tp xraywrt-tproxy6 ::1 7894 "$fk")$(tp xraywrt-fakeip-direct 127.0.0.1 7895 '["fakedns"]')$(tp xraywrt-fakeip-direct6 ::1 7895 '["fakedns"]')$dnsin")"
 	assert_eq "$expected" "$(jq -c .inbounds <<<"$out")" "$mode inbounds with fakedns"
 done
 gen "$FX/src/single.json" '.ipv6 = false'
-assert_eq 'xraywrt-tproxy4 xraywrt-dns-in' "$(jq -r '[.inbounds[].tag] | join(" ")' <<<"$out")" 'no ::1 listener without IPv6'
-src_json '{"outbounds": [{"protocol": "freedom"}], "dns": {"servers": ["fakedns"]}}'
+assert_eq 'xraywrt-tproxy4' "$(jq -r '[.inbounds[].tag] | join(" ")' <<<"$out")" 'no ::1 listener without IPv6'
+src_json '{"outbounds": [{"protocol": "freedom","tag":"wan"}], "dns": {"servers": ["fakedns","1.1.1.1"]}}'
 gen "$tmpdir/src.json"
 jq -e '[.inbounds[].tag] | index("xraywrt-fakeip-direct") != null' <<<"$out" >/dev/null || fail 'string fakedns server'
 gen "$FX/src/single.json" '.ports = {tproxy: 17894, direct: 17895, dns: 17874} | .api_listen = "/tmp/xraywrt-test.sock,0600"'
-assert_eq '17894 17894 17874' "$(jq -r '[.inbounds[].port] | join(" ")' <<<"$out")" 'ports from params'
+assert_eq '17894 17894' "$(jq -r '[.inbounds[].port] | join(" ")' <<<"$out")" 'ports from params'
 assert_eq '/tmp/xraywrt-test.sock,0600' "$(jq -r .api.listen <<<"$out")" 'API socket from params'
 pass 'router inbounds'
 
 # A5.7 service routing rules before the provider's (spec 6.5).
 dnsrule='{"inboundTag":["xraywrt-dns-in"],"outboundTag":"xraywrt-dns"}'
-boot='{"inboundTag":["xraywrt-dns-internal"],"ip":["127.0.0.1","192.0.2.53"],"port":53,"outboundTag":"xraywrt-direct"}'
 gen "$FX/src/single.json"
-assert_eq "[$dnsrule,$boot,{\"ip\":[\"geoip:private\"],\"outboundTag\":\"direct\"}]" "$(jq -c .routing.rules <<<"$out")" 'rules without fakedns'
+assert_eq "[{\"ip\":[\"geoip:private\"],\"outboundTag\":\"direct\"}]" "$(jq -c .routing.rules <<<"$out")" 'rules without fakedns'
 jq -e '.routing.domainStrategy == "AsIs"' <<<"$out" >/dev/null || fail 'routing keys kept'
-jq '.dns = {"servers": ["fakedns"]} | del(.routing)' "$FX/src/single.json" >"$tmpdir/src.json"
+jq '.dns = {"servers": ["fakedns","1.1.1.1"]} | del(.routing)' "$FX/src/single.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json" '.fakeip_range = "198.18.0.0/16"'
-assert_eq "[$dnsrule,$boot,{\"ip\":[\"198.18.0.0/16\"],\"outboundTag\":\"block\"},{\"inboundTag\":[\"xraywrt-fakeip-direct\"],\"outboundTag\":\"direct\"}]" \
+assert_eq "[$dnsrule,{\"ip\":[\"198.18.0.0/16\",\"2001:2::/48\"],\"outboundTag\":\"xraywrt-direct\"},{\"inboundTag\":[\"xraywrt-fakeip-direct\",\"xraywrt-fakeip-direct6\"],\"outboundTag\":\"direct\"}]" \
 	"$(jq -c .routing.rules <<<"$out")" 'rules with fakedns, no provider routing'
 jq '.routing = {"rules": "x"}' "$FX/src/single.json" >"$tmpdir/src.json"
 gen_fails "$tmpdir/src.json" 'config: routing.rules is not an array'
@@ -504,6 +556,7 @@ server-host ss.example.com
 server-host socks.example.com
 server-host http.example.com
 server-host hy.example.com
+server-host masque.example.com
 server-host wg.example.com' "$(grep '^server-host' <<<"$prof")" 'server hosts'
 pass 'server hosts'
 
@@ -511,11 +564,12 @@ pass 'server hosts'
 geo='{"cron":"0 4 * * *","outbound":"proxy-1","assets":[{"url":"https://geo.example.com/geosite.dat","file":"geosite.dat"},{"url":"https://geo.example.com/a/geoip.dat","file":"geoip.dat"}]}'
 jq --argjson g "$geo" '.geodata = $g | .routing.rules += [{"domain": ["geosite:cn", "ext:extra.dat:ads"], "outboundTag": "direct"}, {"source": ["geoip:ru"], "outboundTag": "direct"}]
 	| .dns = {"servers": [{"address": "192.0.2.20", "domains": ["geosite:google"], "expectedIPs": ["geoip:us"]}]}' "$FX/src/single.json" >"$tmpdir/src.json"
-printf 'ext:own.dat:x core\n' >"$tmpdir/fd.txt"
+printf 'ext:own.dat:x proxy\n' >"$tmpdir/fd.txt"
 gen "$tmpdir/src.json" '.rules_file = "'"$tmpdir/fd.txt"'"'
 assert_eq 0 "$rc" "geodata: $errtxt"
 assert_eq "$geo" "$(jq -c .geodata <<<"$out")" 'geodata section kept'
-assert_eq 'geodata geosite.dat https://geo.example.com/geosite.dat
+assert_eq 'geodata-cron 0 4 * * *
+geodata geosite.dat https://geo.example.com/geosite.dat
 geodata geoip.dat https://geo.example.com/a/geoip.dat
 geodata-ref extra.dat
 geodata-ref geoip.dat
@@ -523,6 +577,25 @@ geodata-ref geosite.dat
 geodata-ref own.dat' "$(grep '^geodata' <<<"$prof")" 'geodata profile lines'
 gen "$FX/src/single.json"
 assert_eq 'geodata-ref geoip.dat' "$(grep '^geodata' <<<"$prof")" 'no assets, one ref'
+# C-08: the core also resolves references outside routing and dns; other strings are no references.
+src_json '{"outbounds":[{"tag":"direct","protocol":"freedom","settings":{"firewall":[{"action":"block","ip":["geoip:private"]}]}},
+ {"tag":"d","protocol":"dns","settings":{"rules":[{"action":"reject","domain":"ext:ads.dat:x"}]}},
+ {"tag":"lo","protocol":"loopback","settings":{"inboundTag":"in","sniffing":{"enabled":true,"ipsExcluded":["ext:lo.dat:y"]}}},
+ {"tag":"p","protocol":"trojan","settings":{"address":"a.test","port":443,"password":"ext:not:ref"}}],
+ "inbounds":[{"tag":"in","protocol":"socks","listen":"127.0.0.1","port":1080,"sniffing":{"enabled":true,"destOverride":["tls"],"domainsExcluded":["geosite:apple"]}}]}'
+gen "$tmpdir/src.json"
+assert_eq 0 "$rc" "geodata outside routing: $errtxt"
+assert_eq 'geodata-ref ads.dat
+geodata-ref geoip.dat
+geodata-ref geosite.dat
+geodata-ref lo.dat' "$(grep '^geodata' <<<"$prof")" 'refs from sniffing, freedom firewall and dns outbound rules'
+# The core compiles dns.hosts keys as domain rules too (hosts read in any case).
+jq '.dns = {Hosts: {"geosite:category-ads-all": "127.0.0.1", "ext:hosts.dat:x": ["127.0.0.1"]}}' "$FX/src/single.json" >"$tmpdir/src.json"
+gen "$tmpdir/src.json"
+assert_eq 0 "$rc" "geodata in dns.hosts keys: $errtxt"
+assert_eq 'geodata-ref geoip.dat
+geodata-ref geosite.dat
+geodata-ref hosts.dat' "$(grep '^geodata' <<<"$prof")" 'refs from dns.hosts keys'
 bad() {
 	jq --argjson a "$1" '.geodata = {"assets": [$a]}' "$FX/src/single.json" >"$tmpdir/src.json"
 	gen_fails "$tmpdir/src.json" "$2"
@@ -534,6 +607,8 @@ bad '{"url":"http://x.example/a.dat","file":"a.dat"}' 'config: geodata url "http
 bad '{"url":"https://x.example/a b.dat","file":"a.dat"}' 'config: geodata url "https://x.example/a b.dat" is not https'
 jq '.geodata = {"assets": "x"}' "$FX/src/single.json" >"$tmpdir/src.json"
 gen_fails "$tmpdir/src.json" 'config: geodata.assets is not an array'
+jq '.geodata = "x"' "$FX/src/single.json" >"$tmpdir/src.json"
+gen_fails "$tmpdir/src.json" 'config: geodata is not an object'
 jq '.routing = {"rules": [{"domain": ["ext:a/b.dat:x"], "outboundTag": "direct"}]}' "$FX/src/single.json" >"$tmpdir/src.json"
 gen_fails "$tmpdir/src.json" 'config: geodata file "a/b.dat" is invalid'
 pass 'geodata'
@@ -569,51 +644,49 @@ for level in debug info warning error none invalid absent; do
  case "$level" in
  invalid | absent)
   ! grep -q '^set core_log_level ' <<<"$prof" || fail 'invalid/absent log level exported'
-  expected=error ;;
+  expected="$level"; [ "$level" != absent ] || expected=null ;;
  *) prof_has "set core_log_level $level"; expected="$level" ;;
  esac
  assert_eq "$expected" "$(jq -r .log.loglevel <<<"$out")" 'effective provider log level'
  gen "$tmpdir/src.json" '.log_level = "none" | .log_level_override = true'
  assert_eq none "$(jq -r .log.loglevel <<<"$out")" 'UCI override log level'
 done
+src_json '{"outbounds":[{"protocol":"freedom"}],"log":{"loglevel":" Debug "}}'
+gen "$tmpdir/src.json" '.log_level = "error"'
+prof_has 'set core_log_level debug'
 pass 'provider core_log_level profile metadata and effective generation'
 
 # User assets share the provider's geodata/profile path.
 gen "$FX/src/single.json" '.geodata_asset = ["own.dat=https://own.example/a.dat?x=y"]'
 assert_eq 0 "$rc" "user geodata: $errtxt"
-jq -e '.geodata == {cron:"0 5 * * *", assets:[{file:"own.dat",url:"https://own.example/a.dat?x=y"}]}' <<<"$out" >/dev/null || fail 'user geodata section and default cron'
+jq -e '.geodata == {assets:[{file:"own.dat",url:"https://own.example/a.dat?x=y"}]}' <<<"$out" >/dev/null || fail 'user geodata section and default cron'
 prof_has 'geodata own.dat https://own.example/a.dat?x=y'
 xray_test_bin "user geodata" || exit 0
 cp /usr/local/share/xray-test/*.dat "$tmpdir/"
 cp "$tmpdir/geoip.dat" "$tmpdir/own.dat"
-jq '(.outbounds[] | select(.tag == "xraywrt-dns") | .settings.rules[] | select(.action == "resolve") | .action) = "return"' "$tmpdir/out.json" >"$tmpdir/go-config.json"
+cp "$tmpdir/out.json" "$tmpdir/go-config.json"
 XRAY_LOCATION_ASSET="$tmpdir" "$XRAY_TEST_BIN" run -test -c "$tmpdir/go-config.json" >"$tmpdir/core-test.log" 2>&1 || fail "user geodata core test: $(cat "$tmpdir/core-test.log")"
-gen "$FX/src/full.json" '.geodata_asset = ["own.dat=https://own.example/a.dat", "geosite.dat=https://own.example/site.dat"] | .geodata_cron = "15 6 * * 1-5"'
+gen "$FX/src/full.json" '.geodata_asset = ["own.dat=https://own.example/a.dat", "geosite.dat=https://own.example/site.dat"]'
 assert_eq 0 "$rc" "merged geodata: $errtxt"
 assert_eq "$(jq -r '.geodata.cron' "$FX/src/full.json")" "$(jq -r '.geodata.cron' <<<"$out")" 'subscription cron wins'
 prof_has 'warn geodata geosite.dat: the subscription already has a file with this name, rename yours'
 prof_has 'geodata own.dat https://own.example/a.dat'
 jq 'del(.geodata.cron)' "$FX/src/full.json" >"$tmpdir/src.json"
-gen "$tmpdir/src.json" '.geodata_asset = ["own.dat=https://own.example/a.dat"] | .geodata_cron = "15 6 * * 1-5"'
-assert_eq '15 6 * * 1-5' "$(jq -r '.geodata.cron' <<<"$out")" 'user schedule covers all assets without subscription cron'
+gen "$tmpdir/src.json" '.geodata_asset = ["own.dat=https://own.example/a.dat"]'
+gen "$tmpdir/src.json" '.geodata_interval = "weekly" | .cron_minute = 23'
+assert_eq '23 4 * * 1' "$(jq -r '.geodata.cron' <<<"$out")" 'user schedule covers all assets without subscription cron'
 for entry in 'bad' '../a.dat=https://x/a' '.dat=https://x/a' 'a.txt=https://x/a' 'a.dat=http://x/a' 'a.dat=https://x/a b' 'a.dat=https://' $'a.dat=https://x/a\tbad' $'a.dat=https://x/a\001bad'; do
  gen "$FX/src/single.json" ".geodata_asset = [$(jq -n --arg v "$entry" '$v')]"
  assert_eq 0 "$rc" 'invalid user entry does not reject config'
  jq -e 'has("geodata") | not' <<<"$out" >/dev/null || fail "invalid asset accepted: $entry"
  grep -q '^warn geodata ' <<<"$prof" || fail 'invalid user entry warning'
 done
-gen "$FX/src/single.json" '.geodata_asset = ["a.dat=https://x/a", "a.dat=https://x/b"] | .geodata_cron = "61 * * * *"'
+gen "$FX/src/single.json" '.geodata_asset = ["a.dat=https://x/a", "a.dat=https://x/b"]'
 assert_eq 1 "$(jq '.geodata.assets | length' <<<"$out")" 'duplicate user name skipped'
-assert_eq '0 5 * * *' "$(jq -r '.geodata.cron' <<<"$out")" 'bad cron falls back'
-prof_has 'warn geodata cron: invalid schedule, using 0 5 * * *'
-for cron in '*/10 0-23/2 1,15 * 0-6' '0 5 * * *'; do
- gen "$FX/src/single.json" ".geodata_asset = [\"a.dat=https://x/a\"] | .geodata_cron = \"$cron\""
- assert_eq "$cron" "$(jq -r '.geodata.cron' <<<"$out")" 'numeric cron supported'
-done
-for cron in '0 24 * * *' '0 5 0 * *' '0 5 * 13 *' '0 5 * * 7' '*/0 * * * *' '*/99999999999999999999999999999999 * * * *' '5-2 * * * *' '0 5 * *' '0 5 * * * extra'; do
- gen "$FX/src/single.json" ".geodata_asset = [\"a.dat=https://x/a\"] | .geodata_cron = \"$cron\""
- prof_has 'warn geodata cron: invalid schedule, using 0 5 * * *'
-done
+gen "$FX/src/full.json" '.geodata_interval = "never"'
+assert_eq null "$(jq '.geodata.cron' <<<"$out")" 'never removes provider cron'
+gen "$FX/src/full.json" '.geodata_interval = "3days" | .cron_minute = 5'
+assert_eq '5 4 */3 * *' "$(jq -r '.geodata.cron' <<<"$out")" 'explicit schedule overrides provider'
 pass 'user geodata merges, validates, schedules and passes core test'
 
 # The subscription's own geodata schedule: valid and at most daily, or the router's schedule applies.
@@ -625,14 +698,31 @@ for cron in '0 4 * * *' '30 3 * * 1-5'; do
  prof_lacks "warn geodata cron \"$cron\" from the subscription is invalid or more frequent than daily, using 0 5 * * *"
 done
 for cron in '* * * * *' '*/5 * * * *' '0 */2 * * *' '0 0,12 * * *' '15,45 3 * * *' '0-30 4 * * *' '61 * * * *' 'daily' '0 5 * *'; do
- provider_cron "$cron" '.geodata_cron = "15 6 * * 1-5"'
+ provider_cron "$cron"
  assert_eq 0 "$rc" "provider cron $cron does not reject the config: $errtxt"
- assert_eq '15 6 * * 1-5' "$(jq -r '.geodata.cron' <<<"$out")" "provider cron $cron replaced by the router schedule"
- prof_has "warn geodata cron \"$cron\" from the subscription is invalid or more frequent than daily, using 15 6 * * 1-5"
+ assert_eq "$cron" "$(jq -r '.geodata.cron' <<<"$out")" 'provider cron remains untouched'
 done
-provider_cron '* * * * *'
-assert_eq '0 5 * * *' "$(jq -r '.geodata.cron' <<<"$out")" 'router default schedule replaces a too frequent one'
-jq '.geodata.cron = 5' "$FX/src/full.json" >"$tmpdir/src.json"
-gen "$tmpdir/src.json"
-assert_eq '0 5 * * *' "$(jq -r '.geodata.cron' <<<"$out")" 'non-string provider cron replaced'
-pass 'provider geodata cron is validated and at most daily'
+pass 'provider geodata cron passes through'
+
+jq '.xraywrt += {locked:["mode","rules","disable_quic","geodata","core_log_level","package_update_interval"]}' "$FX/src/full.json" >"$tmpdir/locked.json"
+printf 'private.example core\n' >"$tmpdir/locked.rules"
+locked_params='.mode_override=true | .mode="fake-ip" | .log_level_override=true | .log_level="error" | .geodata_interval="never" | .geodata_asset=["test.dat=https://example.org/test.dat"] | .rules_file="'"$tmpdir"'/locked.rules"'
+gen "$tmpdir/locked.json" "$locked_params | .from_subscription=true"
+assert_eq 0 "$rc" "locked config: $errtxt"
+for key in mode rules geodata core_log_level; do prof_has "locked $key"; done
+prof_lacks 'locked disable_quic'
+prof_has 'mode core'
+[[ "$prof" == *'warn '*package_update_interval* ]] || fail 'unknown lock warning'
+jq -e '.log.loglevel == "debug" and .geodata.cron and (tostring | test("test.dat|private.example") | not)' <<<"$out" >/dev/null || fail 'locked overrides ignored'
+gen "$tmpdir/locked.json" '.from_subscription=false'
+prof_lacks 'locked rules'
+# Provider keys are hyphenated; locks name the setting.
+jq '.xraywrt += {"dns-hijack":false, locked:["dns_hijack"]}' "$FX/src/full.json" >"$tmpdir/locked.json"
+gen "$tmpdir/locked.json" '.from_subscription=true'
+prof_has 'set dns_hijack 0'
+prof_has 'locked dns_hijack'
+jq '.xraywrt += {"dns_hijack":false, locked:["dns-hijack"]}' "$FX/src/full.json" >"$tmpdir/locked.json"
+gen "$tmpdir/locked.json" '.from_subscription=true'
+prof_has 'set dns_hijack 0'
+prof_has 'locked dns_hijack'
+pass 'locks apply only to subscription rights and provided values'
