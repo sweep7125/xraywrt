@@ -440,6 +440,40 @@ assert_file_contains "$ROOT_DIR/Makefile" './rootfs/usr/bin/xraywrt-read' "packa
 assert_file_contains "$ROOT_DIR/Makefile" './rootfs/lib/upgrade/keep.d/xraywrt' "package should install XrayWRT sysupgrade keep list"
 assert_file_contains "$ROOT_DIR/Makefile" './rootfs/www/luci-static/resources/view/xraywrt/*' "package should install LuCI view assets on upgrade"
 assert_file_contains "$ROOT_DIR/Makefile" './rootfs/www/luci-static/resources/xraywrt/*' "package should install LuCI helper assets on upgrade"
+# The install step puts the package version into every LuCI resource path: no browser cache entry of
+# another version can serve it. Every menu view and every require must resolve to an installed file.
+install_root="$tmpdir/install-root"
+# Expanded through call + eval like the SDK's BuildPackage, so $$$$ reaches the shell as $.
+{ package_makefile; printf 'define install_rule\ninstall-root:\n\t$(call Package/$(PKG_NAME)/install,%s)\nendef\n$(eval $(call install_rule))\n' "$install_root"; } >"$tmpdir/install.mk"
+(cd "$ROOT_DIR" && make -s -f "$tmpdir/install.mk" install-root CONFIG_USE_APK=y \
+	INSTALL_DIR='install -d -m0755' INSTALL_BIN='install -m0755' INSTALL_DATA='install -m0644' INSTALL_CONF='install -m0600' CP='cp -fpR') ||
+	fail 'package install step'
+luci_token="xraywrt_$(sed -n 's/^PKG_VERSION:=//p' "$ROOT_DIR/Makefile" | tr . _)_r$(sed -n 's/^PKG_RELEASE:=//p' "$ROOT_DIR/Makefile")"
+res="$install_root/www/luci-static/resources"
+src="$ROOT_DIR/rootfs/www/luci-static/resources"
+assert_eq "$res/view $res/$luci_token" "$(echo "$res"/*)" 'one versioned library directory'
+assert_eq "$luci_token" "$(ls "$res/view")" 'one versioned view directory'
+assert_eq "$(ls "$src/view/xraywrt")" "$(ls "$res/view/$luci_token")" 'every view installed'
+assert_eq "$(ls "$src/xraywrt")" "$(ls "$res/$luci_token")" 'every library file installed'
+assert_eq "$(cat "$src"/view/xraywrt/*.js "$src"/xraywrt/*.js | grep -c "^'require xraywrt\.")" \
+	"$(cat "$res/view/$luci_token"/*.js "$res/$luci_token"/*.js | grep -c "^'require $luci_token\.")" 'every require rewritten'
+if grep -rn "^'require xraywrt\." "$res"; then fail 'require left unrewritten'; fi
+# The pages compare this with the backend's version-release (job-status .app) and reload once on a mismatch.
+app_version="$(sed -n 's/^PKG_VERSION:=//p' "$ROOT_DIR/Makefile")-r$(sed -n 's/^PKG_RELEASE:=//p' "$ROOT_DIR/Makefile")"
+assert_eq "const APP_VERSION = 'dev';" "$(grep '^const APP_VERSION = ' "$src/xraywrt/api.js")" 'source api.js keeps the version placeholder'
+assert_eq "const APP_VERSION = '$app_version';" "$(grep '^const APP_VERSION = ' "$res/$luci_token/api.js")" 'installed api.js carries the package version'
+assert_file_contains "$install_root/usr/lib/xraywrt/constants.sh" "PKG_RELEASE=\"${app_version##*-r}\"" 'installed backend carries the package release'
+while read -r dep; do
+	[ -f "$res/${dep//.//}.js" ] || fail "require without a file: $dep"
+done < <(grep -rhoE "^'require $luci_token\.[^ ']+" "$res" | sed "s/^'require //" | sort -u)
+menu="$install_root/usr/share/luci/menu.d/luci-app-xraywrt.json"
+assert_eq "$(jq '[.[] | select(.action.type == "view")] | length' "$ROOT_DIR/rootfs/usr/share/luci/menu.d/luci-app-xraywrt.json")" \
+	"$(jq -r ".[] | select(.action.type == \"view\") | .action.path | select(startswith(\"$luci_token/\"))" "$menu" | wc -l | tr -d ' ')" 'every menu view path rewritten'
+for view in $(jq -r '.[] | select(.action.type == "view") | .action.path' "$menu"); do
+	[ -f "$res/view/$view.js" ] || fail "menu view without a file: $view"
+done
+assert_eq admin/services/xraywrt/overview "$(jq -r '."admin/services/xraywrt".action.path' "$menu")" 'menu URL alias unchanged'
+pass 'built package: versioned LuCI resource paths'
 assert_file_contains "$ROOT_DIR/Makefile" 'rm -f /tmp/luci-indexcache' "postinst should clear LuCI index cache after upgrade"
 assert_file_contains "$ROOT_DIR/Makefile" 'rm -rf /tmp/luci-modulecache' "postinst should clear LuCI module cache after upgrade"
 assert_file_contains "$tmpdir/conffiles" '/opt/xraywrt/lst/direct_dst.txt' "package conffiles should include direct destination list"

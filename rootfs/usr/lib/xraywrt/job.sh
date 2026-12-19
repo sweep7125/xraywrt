@@ -300,9 +300,10 @@ job_status_locked() {
 		id="$(readlink "$JOBS_DIR/active" 2>/dev/null)"
 		[ -n "$id" ] || id="$(xraywrt-json history sort-last "$JOBS_DIR"/*.json 2>/dev/null)"
 	fi
-	[ -n "$id" ] || { printf '{"state":"none"}\n'; return 0; }
+	# The running code's version, never the stored one: a LuCI page of another version reloads.
+	[ -n "$id" ] || { printf '{"state":"none","app":"%s"}\n' "$PKG_VERSION-r$PKG_RELEASE"; return 0; }
 	job_id_valid "$id" && [ -f "$JOBS_DIR/$id.json" ] || { err "Job not found: $id"; return 1; }
 	job_reconcile "$id" || return 1
 	# Router clock for the UI: the browser clock may differ.
-	xraywrt-json merge object --argjson now "$(date +%s)" "$JOBS_DIR/$id.json"
+	xraywrt-json merge object --argjson now "$(date +%s)" --arg app "$PKG_VERSION-r$PKG_RELEASE" "$JOBS_DIR/$id.json"
 }

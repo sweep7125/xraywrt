@@ -43,7 +43,7 @@ assert_eq 3 "$(wc -l <"$tmpdir/v4" | tr -d ' ')" "v4 entries deduplicated"
 assert_file_contains "$tmpdir/v4" "8.8.8.0/24;80" "remote entry inherits URL ports"
 assert_file_contains "$tmpdir/v4" ";53" "port-only entry in v4"
 assert_file_contains "$tmpdir/v6" "2001:db8::/32;443" "v6 entry"
-assert_file_contains "$tmpdir/v6" "2606:4700::1;8443" "remote v6 keeps own ports"
+assert_file_not_contains "$tmpdir/v6" "2606:4700::1" "a remote row with its own ports (old cache) is ignored"
 assert_file_contains "$tmpdir/v6" ";53" "port-only entry in v6"
 assert_file_not_contains "$tmpdir/v4" "999.1.1.1" "invalid entry skipped"
 pass "mixed families resolved"
@@ -72,30 +72,20 @@ pass 'provider transport selectors'
 assert_eq '1.1.1.1;443;udp' "$(printf '1.1.1.1;443;udp\n' | lists_classify 1 src)" 'device lists do not accept transport selectors'
 printf 'https://lists.example.com/a.txt;80;udp\nhttps://lists.example.com/a.txt;;tcp\n' | set_dst
 lists_resolve dst "$tmpdir/v4" "$tmpdir/v6" 2>/dev/null
-assert_file_contains "$tmpdir/v4" '8.8.8.0/24;80;udp' 'remote address inherits UDP and ports'
-assert_file_contains "$tmpdir/v6" '2606:4700::1;8443;udp' 'remote port override retains UDP'
-assert_file_contains "$tmpdir/v6" '2606:4700::1;8443;tcp' 'same cache retains TCP selector'
-pass 'remote transport inheritance'
+assert_eq $'8.8.8.0/24;80;udp\n8.8.8.0/24;;tcp' "$(LC_ALL=C sort "$tmpdir/v4")" 'a remote row takes the ports and protocol of each URL line'
+assert_eq '' "$(cat "$tmpdir/v6")" 'a remote row with its own ports (old cache) is ignored'
+pass 'remote rows take the URL qualifiers'
 (
  cache="$(lists_cache_file https://lists.example.com/a.txt)"
  cp "$cache" "$tmpdir/selector-cache-backup"
- printf '203.0.113.1;;tcp\n203.0.113.2;123;udp\n2001:db8::1;;tcp\n2001:db8::2;456;udp\n' >"$cache"
+ printf '203.0.113.1;;tcp\n203.0.113.2;123;udp\n;53\n2001:db8::2\n' >"$cache"
  printf 'https://lists.example.com/a.txt;;udp\n' | set_dst
- lists_resolve dst "$tmpdir/v4" "$tmpdir/v6" 2>/dev/null
- assert_eq '203.0.113.2;123;udp' "$(cat "$tmpdir/v4")" 'URL UDP excludes conflicting IPv4 TCP rows'
- assert_eq '2001:db8::2;456;udp' "$(cat "$tmpdir/v6")" 'URL UDP excludes conflicting IPv6 TCP rows'
+ lists_resolve dst "$tmpdir/v4" "$tmpdir/v6"
+ assert_eq '' "$(cat "$tmpdir/v4")" 'qualified and address-less rows of an old cache are ignored'
+ assert_eq '2001:db8::2;;udp' "$(cat "$tmpdir/v6")" 'a plain row of an old cache takes the URL protocol'
  cp "$tmpdir/selector-cache-backup" "$cache"
 )
-pass 'URL transport constrains cached rows'
-(
- mkdir -p "$tmpdir/inheritance-cache"
- POLICY_CACHE_DIR="$tmpdir/inheritance-cache"
- printf '203.0.113.2;;udp\n2001:db8::2;;udp\n' >"$(lists_cache_file https://lists.example.com/a.txt)"
- printf 'https://lists.example.com/a.txt;443;udp\n' | set_dst
- lists_resolve dst "$tmpdir/v4" "$tmpdir/v6"
- assert_eq '203.0.113.2;443;udp' "$(cat "$tmpdir/v4")" 'an explicit row protocol still inherits IPv4 URL ports'
- assert_eq '2001:db8::2;443;udp' "$(cat "$tmpdir/v6")" 'an explicit row protocol still inherits IPv6 URL ports'
-)
+pass 'old caches with qualified rows'
 
 printf 'https://lists.example.com/a.txt;80;invalid\n' | set_dst
 lists_resolve dst "$tmpdir/v4" "$tmpdir/v6" 2>/dev/null

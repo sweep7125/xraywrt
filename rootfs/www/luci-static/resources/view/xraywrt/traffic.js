@@ -156,7 +156,7 @@ return view.extend(api.guardView({
 				warning
 			];
 			const format = E('div', { class: 'cbi-value-description' }, [
-				E('p', text(_('One rule per line: a site, an IP address or subnet, or a link to a list of addresses, optionally followed by a space and a target. If several lines match a site, the first one wins. Write a site as its name, not its IP address.'))),
+				E('p', text(_('One rule per line: a site, an IP address or subnet, or a link to a list of sites and addresses, optionally followed by a space and a target. If several lines match a site, the first one wins, but a line with core or without a target gives way to a later line with another target. Write a site as its name, not its IP address.'))),
 				E('p', [ E('code', text('direct')), ' — ', _('straight to the internet'), '; ',
 					E('code', text('core')), ' — ', _('the rules of your subscription decide'),
 					'.' ].flat()),
@@ -167,8 +167,9 @@ return view.extend(api.guardView({
 					[ 'geosite:youtube', _('Site category, follow the subscription') ],
 					...(hidden ? [] : [[ 'full:www.example.com my-server', _('Exact name, via a server or server group') ]]),
 					[ '1.2.3.0/24 direct', _('IP address or subnet') ],
-					[ 'https://example.com/list.txt direct', _('URL of an IP list') ]
+					[ 'https://example.com/list.txt direct', _('Link to a list of sites and addresses') ]
 				].map(([ example, meaning ]) => E('li', [ E('code', text(example)), ' — ', meaning ]))),
+				E('p', text(_('A list has one site or address per line, without ports, geosite: and ext:; the ports and protocol of the link apply to every line. Hosts files and ad-blocker lists are not read. For a big list of sites, use a rule database: geosite:.'))),
 				E('p', text(_('Overlapping site rules can still apply after core. Avoid overlaps to let the subscription decide.'))),
 				E('p', text(_('Add ;443;tcp for TCP port 443 or ;;udp for any UDP port. For sites with a port or protocol, use direct or a named target. In regexp:, semicolons are part of the pattern.'))),
 				ports,

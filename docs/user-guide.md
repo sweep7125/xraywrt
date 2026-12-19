@@ -48,7 +48,7 @@ for Core and `direct-first` for Fake-IP.
 **Sites and IP addresses** is an ordered list of sites and addresses. Put one entry per line,
 optionally followed by a target. In both modes, omitting the target is the same as
 writing `core`: the subscription rules decide. This applies to sites, IP addresses,
-subnets and address list URLs. In **Core**, traffic already follows the
+subnets and list URLs. In **Core**, traffic already follows the
 subscription rules, so these entries usually change little. Use `direct` for exceptions:
 
 ```text
@@ -64,15 +64,25 @@ That outbound may itself chain through a proxy. Without a direct exit,
 both modes still work, but XrayWRT skips `direct` lines in **Sites and IP addresses**.
 Direct devices then use normal VPN routing for Fake-IP sites. XrayWRT
 reserves socket mark `0x10000000` to keep core traffic out of interception.
-`core` lets the configuration choose, and a server or balancer tag selects that target. Available tags appear under the list unless the provider hides the configuration. In that case, ask the provider for the tags and type them as usual. The first
-matching emitted Xray site route wins. An unqualified site `core` rule does not
-stop later overlapping rules with different site matchers; avoid that overlap
-when the provider should decide. Bare address lists keep direct bypasses ahead of
+`core` lets the configuration choose, and a server or balancer tag selects that target. Available tags appear under the list unless the provider hides the configuration. In that case, ask the provider for the tags and type them as usual. If several
+lines match a site, the first one wins, but a `core` line or a line without a
+target gives way to a later line with another target. Bare address lists keep direct bypasses ahead of
 overlapping addresses. With address selectors, the first matching personal
 address rule wins. Provider direct and device bypasses still apply. If a tag
 disappears, affected rules are skipped. Home warns unless the provider hides
 the configuration. Domain recognition can depend on provider sniffing; encrypted DNS
-or handshakes can limit it. Remote list URLs contain addresses, not site names.
+or handshakes can limit it.
+
+A remote list holds one address, subnet or site per line, without ports or a protocol:
+`example.com`, `domain:`, `full:`, `keyword:` or `regexp:`. A site without a
+prefix, with `domain:` or `full:` needs a dot. Tags such as `@cn` after a site are
+dropped. `include:` lines are not followed; Home warns that the list is incomplete. A
+downloaded list with a `regexp:` the core rejects is not used, and the previous copy stays.
+`geosite:`, `ext:`, lines with `;` (except `regexp:`), hosts files, ad-blocker and dnsmasq lists are not
+read; such lines are ignored. Every line takes the link's target, ports and protocol, as
+if typed on its line, and list sites count toward the 10,000-site limit. Lists are read up to
+10,000 site rows in total, in line order; the rest is ignored with the same warning. For a big list
+of sites, use a rule database (`geosite:`).
 
 Append `;ports`, `;ports;tcp`, or `;ports;udp` to a site, IP address, subnet, or list
 URL to match destination ports and transport. Qualified sites require an explicit `direct` or
@@ -82,9 +92,7 @@ fake-ip mode use an address or subnet for exact capture. The `regexp:` form
 does not support qualifiers: semicolons remain part of the expression. For example,
 `203.0.113.0/24;443;udp direct` bypasses only UDP destination port 443.
 Use `;80,443,8000-8080` for several ports or ranges, and `;;udp` for UDP on any
-port. Without a protocol, a port selector matches TCP and UDP. A remote row
-inherits missing qualifiers from the URL, keeps its explicit ports, and is
-skipped if its explicit protocol conflicts with the URL's protocol.
+port. Without a protocol, a port selector matches TCP and UDP.
 
 Choose the address type before selecting a device: selecting it adds the address to the editable list. If a MAC is unavailable, the picker adds the IP instead. Choosing IP when none is available adds nothing. A changing private Wi-Fi MAC may stop
 matching; keep it fixed for this network. MAC matching requires the same local
@@ -204,10 +212,14 @@ at night catches up in any hour: an install once twice the interval has passed s
 one, a check once two days have passed since the last successful check. Outside the 04:00 hour,
 these catch-ups and the repair of a missing core run at most once a day. A provider may supply
 `xraywrt.update-mirrors` (one HTTPS base URL or an array of up to four, used only for the active
-subscription after the official sources). Every source is checked and the newest signed
+subscription after the official sources). A signed manifest from GitHub itself is used at once,
+since no copy can be newer; otherwise every source is checked and the newest signed
 manifest is used, so a stale mirror cannot hold back updates.
 Old checkboxes migrate: subscription on is **From subscription**, off is **Never**; app and core
-on is **Daily**.
+on is **Daily**. **Update channel** beside the app and core schedule chooses **Stable** or **Beta**
+(beta versions come out earlier and may contain errors). Saving it installs nothing and never
+downgrades: the page checks the chosen channel at once, and later checks and installs use it.
+The install command with `XRAYWRT_CHANNEL` sets the same channel (see README).
 
 ### Provider locks
 

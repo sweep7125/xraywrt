@@ -97,6 +97,10 @@ version is kept until stable catches up; there is no downgrade. Before that
 release the stable channel has no update list: the command fails and the router
 stays on beta.
 
+An installed router can also switch in LuCI: **Services → XrayWRT → Updates**,
+**Update channel** (**Stable** or **Beta**). This installs nothing; the next check
+and update use the chosen channel, and there is no downgrade.
+
 ## If internet is lost
 
 Open LuCI at the router address, go to **Services → XrayWRT → Home**, and press

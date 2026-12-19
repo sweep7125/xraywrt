@@ -25,9 +25,13 @@ function cronLabel(cron) {
 		: day === '*' && /^[0-7]$/.test(week) ? _('Weekly') : cron;
 }
 
-async function applyChanges() {
+// afterApply runs once the change is applied, before the page reloads.
+async function applyChanges(afterApply) {
 	await uci.save();
-	document.addEventListener('uci-applied', () => api.reloadWithNotice(_('Changes applied.')), { once: true });
+	document.addEventListener('uci-applied', async () => {
+		await afterApply?.();
+		api.reloadWithNotice(_('Changes applied.'));
+	}, { once: true });
 	ui.changes.apply(true);
 }
 
@@ -51,6 +55,26 @@ function schedule(key, current, provider, locked) {
 		await applyChanges();
 	}));
 	return [ E('div', { class: 'mw-row' }, [ E('label', { for: id }, text(_('Schedule'))), select ]) ];
+}
+
+// Only the next check reads the other channel's manifest: nothing is installed or downgraded here.
+function channelSelect(current) {
+	const id = 'mw-update_channel';
+	const select = E('select', { id, class: 'cbi-input-select', disabled: api.readOnly() || null },
+		[ [ 'stable', _('Stable') ], [ 'beta', _('Beta') ] ].map(([ value, label ]) =>
+			E('option', { value, selected: value === current ? '' : null }, text(label))));
+	select.value = current;
+	select.addEventListener('change', () => api.busy(select, async () => {
+		const value = select.value;
+		select.value = current;
+		// Stable is the default: no option stored.
+		if (value === 'beta') uci.set('xraywrt', 'settings', 'update_channel', 'beta');
+		else uci.unset('xraywrt', 'settings', 'update_channel');
+		// The shown check belongs to the old channel.
+		await applyChanges(() => api.job('update-check').catch(() => {}));
+	}));
+	return [ E('div', { class: 'mw-row' }, [ E('label', { for: id }, text(_('Update channel'))), select ]),
+		...(current === 'beta' ? [ E('p', { class: 'cbi-value-description' }, text(_('Beta versions come out before stable ones and may contain errors.'))) ] : []) ];
 }
 
 // The subscription has one interval, its own: on or off. Without a valid one
@@ -109,11 +133,11 @@ function packageSection(status) {
 	}));
 	return E('div', { class: 'cbi-section' }, [
 		E('h3', text(_('XrayWRT %s · Xray %s').format(status.version || '—', status.core || '—'))),
-		...(state.channel === 'beta' ? [ E('p', { class: 'cbi-value-description' }, text('%s: %s'.format(_('Update channel'), _('beta', 'Update channel')))) ] : []),
 		line, checked, ...(readOnly ? [] : [ actions ]),
 		...schedule('package_update_interval', state.interval || 'never'),
 		// The select shows the saved value until the applied change re-renders the page.
-		...((state.interval || 'never') === 'never' ? [] : [ E('p', { class: 'cbi-value-description' }, text(_('Installs in the 04:00 hour, router time.'))) ])
+		...((state.interval || 'never') === 'never' ? [] : [ E('p', { class: 'cbi-value-description' }, text(_('Installs in the 04:00 hour, router time.'))) ]),
+		...channelSelect(state.channel === 'beta' ? 'beta' : 'stable')
 	]);
 }
 

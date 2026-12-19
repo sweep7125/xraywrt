@@ -63,13 +63,13 @@ list) printf '8.8.8.8 core\n' >"$RULES_FILE" ;;
 setting) settings_load() { DISABLE_QUIC=0; } ;;
 profile) printf 'has proxy-ips\nproxy-ip 8.8.8.8;443\n' >>"$PROFILE_FILE" ;;
 remote)
- printf 'https://example.org/list core\n' >"$RULES_FILE"
+ printf 'https://example.org/list;443 core\n' >"$RULES_FILE"
  cache="$(lists_cache_file https://example.org/list)"
- printf '1.1.1.1;443\n' >"$cache"
+ printf '1.1.1.1\n' >"$cache"
  lists_apply - - - >/dev/null
  : >"$test_root/renders"; echo render >"$test_root/renders"
  : >"$test_root/applies"; echo apply >"$test_root/applies"
- printf '8.8.8.8;443\n' >"$cache"
+ printf '8.8.8.8\n' >"$cache"
  ;;
 table_missing) touch "$test_root/missing" ;;
 ipv6) route_ipv6_enabled() { return 1; } ;;

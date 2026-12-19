@@ -11,6 +11,8 @@
 const READ = '/usr/bin/xraywrt-read';
 const WRITE = '/usr/bin/xraywrt';
 const INIT = '/etc/init.d/xraywrt';
+// The package build puts its version-release here; 'dev' turns the version check off.
+const APP_VERSION = 'dev';
 
 const CSS = `
 #tabmenu > .tabs { max-width: 100%; }
@@ -221,6 +223,8 @@ const ERRORS = {
 	rules_bad_entry: _('Line %s in “Sites and IP addresses” (%s) is not a site, an IP address, a subnet or a list link optionally followed by one target. Write a site as its bare name, for example example.com.'),
 	rules_https: _('Line %s in “Sites and IP addresses” (%s): the link must start with https://.'),
 	rules_qualified_domain_core: _('Line %s in “Sites and IP addresses” (%s): for a site with ports or a protocol, add direct or a named target.'),
+	rules_list_sites_core: _('Line %s in “Sites and IP addresses”: the sites of this list are skipped. For sites with ports or a protocol, add direct or a named target.'),
+	rules_list_include: _('The list from %s refers to other lists (include:). They are not read, so the list is incomplete.'),
 	rules_limit: _('“Sites and IP addresses” contains more than %s sites; the rest is ignored.'),
 	rules_target_missing: _('These targets in “Sites and IP addresses” cannot be used, so their lines are skipped: %s. Use a server or group from the subscription, or direct.'),
 	rules_sniff_override: _('Address rules with a named target and ports or a protocol were skipped because they conflict with site recognition. Specify a safe protocol or use direct or core.'),
@@ -823,6 +827,8 @@ function notify(message, level) {
 }
 
 const NOTICE_KEY = 'xraywrt-notice';
+// Backend version this tab already reloaded for: never reload twice for it.
+const APP_RELOAD_KEY = 'xraywrt-app-reload';
 // Last job whose result a page already showed (or waited for).
 const SEEN_JOB_KEY = 'xraywrt-seen-job';
 const JOB_ERROR_WINDOW = 600;
@@ -862,10 +868,37 @@ function showPendingNotice() {
 		const pending = raw ? JSON.parse(raw) : null;
 		if (pending?.text)
 			notify(pending.text, pending.type);
+		return !!pending?.text;
 	}
 	catch (e) {
 		// No session storage or a damaged value: there is no notice to show.
+		return false;
 	}
+}
+
+// A page of another app version (a tab open across an upgrade, a SPA theme's cached
+// menu of old paths) reloads once with a fresh LuCI menu to get the installed pages.
+function reloadForApp(app) {
+	if (APP_VERSION === 'dev' || !app || app === APP_VERSION)
+		return false;
+	try {
+		if (sessionStorage.getItem(APP_RELOAD_KEY) === app)
+			return false;
+		sessionStorage.setItem(APP_RELOAD_KEY, app);
+	}
+	catch (e) {
+		// Without session storage a reload loop cannot be ruled out.
+		return false;
+	}
+	ui.menu.flushCache();
+	location.reload();
+	return true;
+}
+
+// The updated app has other page paths: drop LuCI's cached menu of the old ones.
+function flushMenuAfterAppUpdate(result) {
+	if (result?.updated && String(result.changes ?? '').split(/\s+/).includes('app'))
+		ui.menu.flushCache();
 }
 
 function style() {
@@ -1005,6 +1038,7 @@ return baseclass.extend({
 	keepResult: result => keepNotice(resultNotice(result), result.apply_status === 'partial' ? 'warning' : 'info'),
 	resultNotice,
 	reloadResult: function(result, fallback) {
+		flushMenuAfterAppUpdate(result);
 		if (!result?.apply_status && !result?.warnings?.length) return this.reloadWithNotice(fallback);
 		this.reloadWithNotice(resultNotice(result, fallback), result.apply_status === 'partial' || result.warnings?.length ? 'warning' : 'info');
 	},
@@ -1014,7 +1048,7 @@ return baseclass.extend({
 	},
 	// subscriptionError: the stored reason of the last scheduled subscription update that the page shows itself.
 	jobNotice: function(subscriptionError) {
-		showPendingNotice();
+		const pending = showPendingNotice();
 		const notice = E('div', { class: 'mw-job', 'aria-live': 'polite' });
 		// A reload would lose what the user typed meanwhile.
 		let edited = false, alert;
@@ -1026,6 +1060,9 @@ return baseclass.extend({
 		};
 		const failed = (status, error) => _('"%s" failed: %s').format(this.jobLabel(status.op), jobErrorText(status.op, error));
 		this.read('job-status').then(async status => {
+			// Not over a running job, unsaved edits or a notice; the reloaded page shows a finished job's notice.
+			if (status.state !== 'running' && !edited && !pending && reloadForApp(status.app))
+				return;
 			// A job that finished while no page waited for it: show a failure or warning once.
 			const fresh = status.id && !jobSeen(status.id)
 				&& Number(status.now ?? Date.now() / 1000) - Number(status.finished) <= JOB_ERROR_WINDOW;
@@ -1066,6 +1103,7 @@ return baseclass.extend({
 				return;
 			}
 			markJobSeen(status.id);
+			flushMenuAfterAppUpdate(result);
 			if (edited) {
 				keepEdits(resultNotice(result, _('"%s" finished. Reload the page to see the result; your unsaved edits are still here.').format(this.jobLabel(status.op))));
 				if (result?.apply_status === 'partial') alert.setAttribute('class', 'alert-message warning');

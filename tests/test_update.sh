@@ -184,13 +184,14 @@ assert_false 'core-update needs a core for this architecture' package_update cor
 jq -e '.last_result.error|contains("core_arch")' "$UPDATE_STATE" >/dev/null
 pass 'missing core architecture fails only core-update'
 
-# Freshness: every source is asked and the newest signed manifest wins.
+# Freshness: nothing is newer than the origin, so its accepted manifest ends the search;
+# without one every source is asked and the newest signed manifest wins.
 manifest 24
 mv "$tmpdir/manifest" "$tmpdir/fresh"
 manifest 23
 usign() { :; }
 http_fetch() {
-	echo "$1" >>"$tmpdir/routes"
+	echo "$1 $4" >>"$tmpdir/routes"
 	case $1 in
 	*cdn.jsdelivr.net*) cp "$tmpdir/fresh" "$2" ;;
 	*ghproxy.net*) return 1 ;;
@@ -199,8 +200,47 @@ http_fetch() {
 }
 : >"$tmpdir/routes"
 package_update update-check >/dev/null
-assert_eq "$(($(update_sources | wc -l) * 2 - 1))" "$(wc -l <"$tmpdir/routes")" 'every source asked'
-assert_eq 24 "$(jq .published "$UPDATE_STATE")" 'newest signed manifest wins over an earlier stale source'
+raw="$(update_sources | head -1)"
+assert_eq "$raw 10
+$raw.sig 10" "$(cat "$tmpdir/routes")" 'origin valid: no other source asked, 10 s each'
+assert_eq 23 "$(jq .published "$UPDATE_STATE")" "origin's manifest used"
+for origin in failing unsigned replayed; do
+	echo '{}' >"$UPDATE_STATE"
+	case $origin in
+	failing) http_fetch() {
+		echo "$1" >>"$tmpdir/routes"
+		case $1 in
+		*raw.githubusercontent.com*) return 1 ;;
+		*cdn.jsdelivr.net*) cp "$tmpdir/fresh" "$2" ;;
+		*) cp "$tmpdir/manifest" "$2" ;;
+		esac
+	} ;;
+	unsigned) usign() { [[ $(tail -1 "$tmpdir/routes") != *raw.githubusercontent.com* ]]; }
+		http_fetch() {
+			echo "$1" >>"$tmpdir/routes"
+			case $1 in
+			*cdn.jsdelivr.net*) cp "$tmpdir/fresh" "$2" ;;
+			*) cp "$tmpdir/manifest" "$2" ;;
+			esac
+		} ;;
+	replayed) usign() { :; }
+		manifest 22
+		echo '{"published":23,"channel":"stable"}' >"$UPDATE_STATE"
+		http_fetch() {
+			echo "$1" >>"$tmpdir/routes"
+			case $1 in
+			*cdn.jsdelivr.net*) cp "$tmpdir/fresh" "$2" ;;
+			*raw.githubusercontent.com*) cp "$tmpdir/manifest" "$2" ;;
+			*) manifest 23; cp "$tmpdir/manifest" "$2" ;;
+			esac
+		} ;;
+	esac
+	: >"$tmpdir/routes"
+	package_update update-check >/dev/null
+	assert_file_contains "$tmpdir/routes" 'https://mirror.test/files/stable-v1.json.sig' "origin $origin: every source asked"
+	assert_eq 24 "$(jq .published "$UPDATE_STATE")" "origin $origin: newest signed manifest wins"
+done
+usign() { :; }
 manifest 26 2
 mv "$tmpdir/manifest" "$tmpdir/fresh"
 manifest 25

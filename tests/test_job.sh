@@ -142,9 +142,10 @@ rm -rf "$tmpdir/run/jobs"
 pass 'starter'
 
 start_job update-lists
-assert_eq running "$(cli job-status "$id" | jq -r .state)" 'running status'
+assert_eq running/dev-rdev "$(cli job-status "$id" | jq -r '.state + "/" + .app')" 'running status with the running app version'
 wait_job
-jq -e '.state == "ok" and .result.changed == true and .error == null and .finished >= .started and .now >= .finished and (keys | sort) == (["id","op","state","started","finished","result","error","now"] | sort)' <<<"$status" >/dev/null || fail "finished status: $status"
+jq -e '.state == "ok" and .result.changed == true and .error == null and .finished >= .started and .now >= .finished and .app == "dev-rdev" and (keys | sort) == (["id","op","state","started","finished","result","error","now","app"] | sort)' <<<"$status" >/dev/null || fail "finished status: $status"
+assert_eq null "$(jq .app "$tmpdir/run/jobs/$id.json")" 'the app version is printed, not stored'
 assert_eq 700 "$(stat -c %a "$tmpdir/run/jobs")" 'private jobs directory'
 pass 'start and finish'
 
@@ -378,7 +379,7 @@ for ext in pid out err; do
  assert_eq 5 "$(find "$tmpdir/run/jobs" -name "*.$ext" | wc -l | tr -d ' ')" "prunes $ext files"
 done
 rm -rf "$tmpdir/run/jobs"
-assert_eq '{"state":"none"}' "$(cli job-status)" 'empty job history'
+assert_eq '{"state":"none","app":"dev-rdev"}' "$(cli job-status)" 'empty job history'
 pass 'keeps five newest jobs'
 
 # X8: job .out and .err capped at JOB_LOG_MAX bytes, keeping tail; small output untouched.
@@ -440,7 +441,7 @@ cat >>"$tmpdir/lib/pkg.sh" <<'APP'
 package_update() {
  printf '#!/bin/sh\nexit 1\n' >"$JOB_TEST_DIR/xraywrt-json"
  touch "$JOB_TEST_DIR/replaced"
- xraywrt-json build object --argjson updated true --arg version 0.2.1-r1
+ xraywrt-json build object --argjson updated true --arg version 0.2.2-r1
 }
 APP
 assert_false 'direct app-update rejected' cli app-update 2>"$tmpdir/usage"
@@ -450,7 +451,7 @@ sed -i "/XRAYWRT_PACKAGE_HARDEN/a [ \"\$1\" != job-run ] || PATH=$tmpdir:\$PATH"
 echo ok >"$tmpdir/mode"
 start_job update; wait_job
 assert_true 'helper replaced' test -f "$tmpdir/replaced"
-jq -e '.op == "update" and .state == "ok" and .result.updated and .result.version == "0.2.1-r1"' <<<"$status" >/dev/null || fail "$status"
+jq -e '.op == "update" and .state == "ok" and .result.updated and .result.version == "0.2.2-r1"' <<<"$status" >/dev/null || fail "$status"
 assert_false 'update releases slot' test -L "$tmpdir/run/jobs/active"
 helper_removed() { ! compgen -G "$tmpdir/run/jobs/bin.*" >/dev/null; }
 wait_until 100 helper_removed || fail 'update left staged helper behind'

@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-xraywrt
-PKG_VERSION:=0.2.1
+PKG_VERSION:=0.2.2
 PKG_RELEASE:=1
 PKG_MAINTAINER:=ristavor <90447432+ristavor@users.noreply.github.com>
 PKG_LICENSE:=GPL-3.0-or-later
@@ -11,6 +11,9 @@ PKG_LICENSE_FILES:=LICENSE
 PKG_CONFIG_BACKUP_FILE:=/tmp/$(PKG_NAME).config.json.bak
 PKG_POLICY_LIST_BACKUP_DIR:=/tmp/$(PKG_NAME).policy-lists.bak
 XRAYWRT_LISTS:=always_proxy_dst always_proxy_src direct_dst direct_src rules
+# The version is in the path of every LuCI resource, so a browser never runs a cached file of
+# another version. Only [a-zA-Z0-9_]: LuCI's require turns dots into directories.
+XRAYWRT_LUCI:=xraywrt_$(subst .,_,$(PKG_VERSION))_r$(PKG_RELEASE)
 # Spec 3: the same list as CONFLICT_PACKAGES in constants.sh (test_pkg).
 XRAYWRT_CONFLICTS:=luci-app-mihowrt xray-core luci-app-xray podkop luci-app-podkop luci-app-passwall luci-app-passwall2 luci-app-openclash luci-app-homeproxy luci-app-nikki nikki luci-app-ssclash luci-app-v2raya luci-app-mihomo https-dns-proxy adguardhome
 
@@ -71,7 +74,7 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DIR) $(1)/usr/lib/xraywrt
 	$(CP) ./rootfs/usr/lib/xraywrt/* $(1)/usr/lib/xraywrt/
 	sed -i -f ./tools/harden.sed $(1)/usr/bin/xraywrt $(1)/usr/bin/xraywrt-read $(1)/usr/lib/xraywrt/helpers.sh $(1)/etc/init.d/xraywrt
-	sed -i 's/^PKG_VERSION=.*/PKG_VERSION="$(PKG_VERSION)"/' $(1)/usr/lib/xraywrt/constants.sh
+	sed -i -e 's/^PKG_VERSION=.*/PKG_VERSION="$(PKG_VERSION)"/' -e 's/^PKG_RELEASE=.*/PKG_RELEASE="$(PKG_RELEASE)"/' $(1)/usr/lib/xraywrt/constants.sh
 
 	$(INSTALL_DIR) $(1)/usr/share/xraywrt/keys
 	$(CP) ./rootfs/usr/share/xraywrt/keys/. $(1)/usr/share/xraywrt/keys/
@@ -79,15 +82,18 @@ define Package/$(PKG_NAME)/install
 
 	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
 	$(INSTALL_DATA) ./rootfs/usr/share/luci/menu.d/luci-app-xraywrt.json $(1)/usr/share/luci/menu.d/
+	sed -i 's|"path": "xraywrt/|"path": "$(XRAYWRT_LUCI)/|' $(1)/usr/share/luci/menu.d/luci-app-xraywrt.json
 
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./rootfs/usr/share/rpcd/acl.d/luci-app-xraywrt.json $(1)/usr/share/rpcd/acl.d/
 
-	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/xraywrt
-	$(CP) ./rootfs/www/luci-static/resources/view/xraywrt/* $(1)/www/luci-static/resources/view/xraywrt/
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/$(XRAYWRT_LUCI)
+	$(CP) ./rootfs/www/luci-static/resources/view/xraywrt/* $(1)/www/luci-static/resources/view/$(XRAYWRT_LUCI)/
 
-	$(INSTALL_DIR) $(1)/www/luci-static/resources/xraywrt
-	$(CP) ./rootfs/www/luci-static/resources/xraywrt/* $(1)/www/luci-static/resources/xraywrt/
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/$(XRAYWRT_LUCI)
+	$(CP) ./rootfs/www/luci-static/resources/xraywrt/* $(1)/www/luci-static/resources/$(XRAYWRT_LUCI)/
+	sed -i "s/^'require xraywrt\./'require $(XRAYWRT_LUCI)./" $(1)/www/luci-static/resources/view/$(XRAYWRT_LUCI)/*.js $(1)/www/luci-static/resources/$(XRAYWRT_LUCI)/*.js
+	sed -i "s/^const APP_VERSION = 'dev';/const APP_VERSION = '$(PKG_VERSION)-r$(PKG_RELEASE)';/" $(1)/www/luci-static/resources/$(XRAYWRT_LUCI)/api.js
 
 	$(INSTALL_DIR) $(1)/opt/xraywrt/bin
 	$(INSTALL_DIR) $(1)/opt/xraywrt/lst

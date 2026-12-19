@@ -187,11 +187,8 @@ fake_release
 out="$(install_packages ru 2>&1)" || fail "install_packages must succeed: $out"
 assert_eq "$RAW
 $RAW.sig
-https://cdn.jsdelivr.net/gh/sweep7125/xraywrt@updates/stable-v1.json
-https://gh-proxy.com/$RAW
-https://ghproxy.net/$RAW
 $BASE/luci-app-xraywrt-0.10.0-r1.apk
-$BASE/luci-i18n-xraywrt-ru-0.10.0-r1.apk" "$(cat "$tmpdir/downloads")" "every manifest source, then the manifest's URLs"
+$BASE/luci-i18n-xraywrt-ru-0.10.0-r1.apk" "$(cat "$tmpdir/downloads")" "the origin's manifest ends the search, then the manifest's URLs"
 [[ "$out" == *"Installing 0.10.0-r1..."* ]] || fail "version from the manifest: $out"
 assert_eq "apk add --allow-untrusted $WORK/luci-app-xraywrt.apk
 apk add --allow-untrusted $WORK/luci-i18n-xraywrt-ru.apk" "$(grep allow-untrusted "$apk_log")" "verified app and translation installed"
@@ -291,20 +288,31 @@ done
 rm -f "$UPDATE_STATE"
 pass "replayed manifest: nothing installed"
 
-# Every source is asked: a stale source cannot hide a newer signed manifest, in either order.
-for fresh in cdn.jsdelivr.net raw.githubusercontent.com; do
+# Nothing is newer than the origin: its accepted manifest ends the search. Without one every
+# source is asked: a stale source cannot hide a newer signed manifest.
+fake_release
+manifest 20 0.10.0-r2
+serve cdn.jsdelivr.net stable-v1.json
+out="$(install_packages en 2>&1)" || fail "origin: install must succeed: $out"
+[[ "$out" == *"Installing 0.10.0-r1..."* ]] || fail "origin's manifest used: $out"
+assert_file_not_contains "$tmpdir/downloads" cdn.jsdelivr.net 'origin valid: no other source asked'
+for origin in missing unsigned replayed; do
 	fake_release 0.10.0-r2
-	manifest 5 0.9.0-r1
-	serve raw.githubusercontent.com stable-v1.json
+	manifest 7 0.9.0-r1
 	serve ghproxy.net stable-v1.json
 	manifest 20 0.10.0-r2
-	serve "$fresh" stable-v1.json
-	[ "$fresh" = cdn.jsdelivr.net ] || { manifest 5 0.9.0-r1; serve cdn.jsdelivr.net stable-v1.json; }
-	out="$(install_packages en 2>&1)" || fail "fresh $fresh: install must succeed: $out"
-	[[ "$out" == *"Installing 0.10.0-r2..."* ]] || fail "fresh $fresh: newest published wins: $out"
-	assert_file_contains "$tmpdir/downloads" "$BASE/luci-app-xraywrt-0.10.0-r2.apk" "fresh $fresh: the fresh package"
+	serve cdn.jsdelivr.net stable-v1.json
+	case $origin in
+	missing) rm "$tmpdir/srv/raw.githubusercontent.com/stable-v1.json" ;;
+	unsigned) KEY="$tmpdir/other.sec" manifest 30 0.10.0-r2; serve raw.githubusercontent.com stable-v1.json ;;
+	replayed) manifest 5 0.9.0-r1; serve raw.githubusercontent.com stable-v1.json; echo '{"published":6,"channel":"stable"}' >"$UPDATE_STATE" ;;
+	esac
+	out="$(install_packages en 2>&1)" || fail "origin $origin: install must succeed: $out"
+	[[ "$out" == *"Installing 0.10.0-r2..."* ]] || fail "origin $origin: newest published wins: $out"
+	assert_file_contains "$tmpdir/downloads" "https://ghproxy.net/$RAW.sig" "origin $origin: every source asked"
+	rm -f "$UPDATE_STATE"
 done
-pass "stale source + fresh source: fresh one used"
+pass "origin manifest ends the search; otherwise the newest of all sources is used"
 
 # Dependency probes use the manager; update/add only when a dependency is absent.
 (
@@ -343,11 +351,11 @@ pass "missing dependencies only"
  download_file file:///mirror/stable-v1.json "$tmpdir/m" 2>"$tmpdir/file.err"
  assert_eq '' "$(cat "$tmpdir/file.err")" 'local mirror needs no warning'
  assert_file_not_contains "$tmpdir/curl.args" '--proto' "file mirror allowed"
- # Manifest sources as update.sh: one 30 s try each, so blocked ones cost little.
+ # Manifest sources as update.sh: one 10 s try each, so blocked or slow ones cost little.
  curl() { printf '%s\n' "$@" >"$tmpdir/curl.args"; return 22; }
  mkdir -p "$tmpdir/work.timing"
  (WORK="$tmpdir/work.timing" manifest_fetch en) >/dev/null 2>&1 || true
- assert_eq '0 30 15' "$(last_opt --retry) $(last_opt --max-time) $(last_opt --connect-timeout)" "manifest fetch timing"
+ assert_eq '0 10 15' "$(last_opt --retry) $(last_opt --max-time) $(last_opt --connect-timeout)" "manifest fetch timing"
 )
 assert_file_contains "$ROOT_DIR/README.md" 'xraywrt@v0.1.0/install.sh' "mirror pinned to release tag"
 assert_file_contains "$ROOT_DIR/README.md" 'third-party' "mirror trust risk documented"

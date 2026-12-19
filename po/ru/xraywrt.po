@@ -1162,8 +1162,8 @@ msgstr "В разделе «Сайты и IP-адреса» больше %s са
 msgid "Line %s in “Sites and IP addresses” (%s): there is no target \"%s\". Use one of: %s."
 msgstr "Строка %s в разделе «Сайты и IP-адреса» (%s): нет цели «%s». Используйте одну из: %s."
 
-msgid "One rule per line: a site, an IP address or subnet, or a link to a list of addresses, optionally followed by a space and a target. If several lines match a site, the first one wins. Write a site as its name, not its IP address."
-msgstr "Одно правило в строке: сайт, IP-адрес или подсеть либо ссылка на список адресов, затем при необходимости укажите цель через пробел. Если сайту подходит несколько строк, действует первая. Сайт указывайте именем, а не IP."
+msgid "One rule per line: a site, an IP address or subnet, or a link to a list of sites and addresses, optionally followed by a space and a target. If several lines match a site, the first one wins, but a line with core or without a target gives way to a later line with another target. Write a site as its name, not its IP address."
+msgstr "Одно правило в строке: сайт, IP-адрес или подсеть либо ссылка на список сайтов и адресов, затем при необходимости укажите цель через пробел. Если сайту подходит несколько строк, действует первая, но строка с core или без цели уступает строке ниже с другой целью. Сайт указывайте именем, а не IP."
 
 msgid "straight to the internet"
 msgstr "сразу в интернет"
@@ -1189,8 +1189,11 @@ msgstr "Категория сайтов, по правилам подписки"
 msgid "IP address or subnet"
 msgstr "IP-адрес или подсеть"
 
-msgid "URL of an IP list"
-msgstr "Ссылка на список IP-адресов"
+msgid "Link to a list of sites and addresses"
+msgstr "Ссылка на список сайтов и адресов"
+
+msgid "A list has one site or address per line, without ports, geosite: and ext:; the ports and protocol of the link apply to every line. Hosts files and ad-blocker lists are not read. For a big list of sites, use a rule database: geosite:."
+msgstr "В списке по одному сайту или адресу в строке, без портов, geosite: и ext:; порты и протокол ссылки действуют на все строки. Файлы hosts и списки блокировщиков рекламы не читаются. Большой список сайтов лучше взять из базы правил: geosite:."
 
 msgid "Other site forms: keyword:video, regexp:^cdn[0-9]+\\.example\\.com$, ext:custom.dat:tag. Comments start with #. Saving is refused until every line is valid."
 msgstr "Другие виды сайтов: keyword:video, regexp:^cdn[0-9]+\\.example\\.com$, ext:custom.dat:tag. Комментарии начинаются с #. Пока есть неверная строка, сохранить нельзя."
@@ -1233,6 +1236,12 @@ msgstr "Отключите другую службу DNS."
 
 msgid "Line %s in “Sites and IP addresses” (%s): for a site with ports or a protocol, add direct or a named target."
 msgstr "Строка %s раздела «Сайты и IP-адреса» (%s): для сайта с портами или протоколом добавьте direct или имя цели."
+
+msgid "The list from %s refers to other lists (include:). They are not read, so the list is incomplete."
+msgstr "Список с %s ссылается на другие списки (include:). Они не читаются, поэтому список неполный."
+
+msgid "Line %s in “Sites and IP addresses”: the sites of this list are skipped. For sites with ports or a protocol, add direct or a named target."
+msgstr "Строка %s раздела «Сайты и IP-адреса»: сайты из этого списка пропущены. Для сайтов с портами или протоколом добавьте direct или имя цели."
 
 msgid "Line %s in “Sites and IP addresses” (%s): the link must start with https://."
 msgstr "Строка %s раздела «Сайты и IP-адреса» (%s): ссылка должна начинаться с https://."
@@ -1636,6 +1645,15 @@ msgstr "Канал обновлений"
 msgctxt "Update channel"
 msgid "beta"
 msgstr "бета"
+
+msgid "Stable"
+msgstr "Стабильный"
+
+msgid "Beta"
+msgstr "Бета"
+
+msgid "Beta versions come out before stable ones and may contain errors."
+msgstr "Бета-версии выходят раньше стабильных и могут содержать ошибки."
 
 msgid "Last check for updates"
 msgstr "Последняя проверка обновлений"

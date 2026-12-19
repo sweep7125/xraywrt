@@ -255,16 +255,19 @@ print(join(" ", app.revoked), "\n");
 ' "$1" "$2" "$UPDATE_STATE" "$CHANNEL"
 }
 
-# manifest_fetch <lang>: as update_fetch in update.sh, every source is asked and
+# manifest_fetch <lang>: as update_fetch in update.sh, an accepted manifest of the
+# origin (first source) ends the search; otherwise every source is asked and
 # the usign-verified manifest with the newest "published" wins; its
 # manifest_plan goes to $WORK/plan. No valid manifest: XrayWRT is not installed.
 manifest_fetch() {
-	local url="" file="$WORK/candidate" keys="${XRAYWRT_UPDATE_KEYS:-$WORK/keys}" published="" best=0
+	local url="" file="$WORK/candidate" keys="${XRAYWRT_UPDATE_KEYS:-$WORK/keys}" published="" best=0 n=0
 
 	[ -n "${XRAYWRT_UPDATE_KEYS:-}" ] || write_keys "$keys" || die "cannot write the update keys"
 	for url in $(manifest_sources); do
-		download_file "$url" "$file" --max-filesize 65536 --retry 0 --max-time 30 || continue
-		download_file "$url.sig" "$file.sig" --max-filesize 4096 --retry 0 --max-time 30 || continue
+		n=$((n + 1))
+		[ "$n" != 2 ] || [ "$best" = 0 ] || break
+		download_file "$url" "$file" --max-filesize 65536 --retry 0 --max-time 10 || continue
+		download_file "$url.sig" "$file.sig" --max-filesize 4096 --retry 0 --max-time 10 || continue
 		usign -V -q -m "$file" -x "$file.sig" -P "$keys" </dev/null || continue
 		manifest_plan "$file" "$1" >"$file.plan" 2>>"$WORK/rejected" || continue
 		published="$(sed -n 1p "$file.plan")"

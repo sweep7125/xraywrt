@@ -24,6 +24,7 @@
         "address": "fakedns",
         "domains": [
           "geosite:youtube",
+          "domain:example.com",
           "full:api.example.org",
           "keyword:tracker",
           "regexp:^cdn[0-9]+\\.example\\.net$"

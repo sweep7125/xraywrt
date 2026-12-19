@@ -10,6 +10,9 @@
 # are. The user's own sites and addresses are one ordered list, My rules
 # ($RULES_FILE): `<what> [target]` per line, read by xraywrt-json rules. Its
 # addresses bypass or go to the core. Device lists are plain files.
+# Rows of a remote list carry no ports or protocol: those of the URL line apply
+# to all. A cache of a My rules link may also hold site rows (lists_site_rows);
+# the address readers (lists_resolve, each_address of the generator) skip them.
 
 LISTS_REMOTE_MAX_BYTES="${LISTS_REMOTE_MAX_BYTES:-1048576}"
 LISTS_OWN_MAX_BYTES=1048576
@@ -325,6 +328,41 @@ lists_classify() {
 	'
 }
 
+# Rows of a fetched list without comments and without the @tags of geosite
+# sources after the first word; words are joined by one space.
+lists_remote_rows() {
+	sed 's/#.*//' "$@" | awk '
+		{ gsub(/[[:space:]]/, " "); out = $1; for (i = 2; i <= NF; i++) if (substr($i, 1, 1) != "@") out = out " " $i }
+		NF { print out }
+	'
+}
+
+# Site rows of a fetched list of My rules (lists_remote_rows), written as typed
+# sites without ports (no prefix = domain:). Names need a dot and no inner
+# spaces, so the words of an error page or a hosts file are not sites. include:
+# rows are kept only to warn that the list is incomplete. Valid rows stay in
+# file order, repeats included; at most RULES_SITES_LIMIT site rows (as many as
+# xray-config.uc reads) are kept, and one more that tells it the list was cut.
+lists_site_rows() {
+	LC_ALL=C awk -v max="$((RULES_SITES_LIMIT + 1))" '
+		/^include:[!-~]+$/ { print; next }
+		n >= max { next }
+		/^regexp:[!-~]+$/ || /^keyword:[!-9<-~]+$/ { n++; print; next }
+		{
+			kind = "domain"; v = $0
+			if (match($0, /^(domain|full):/)) { kind = substr($0, 1, RLENGTH - 1); v = substr($0, RLENGTH + 1) }
+			v = tolower(v)
+			if (length(v) <= 253 && v ~ /\./ && v !~ /^[0-9.-]+$/ &&
+				v ~ /^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/) { n++; print kind ":" v }
+		}
+	' "$1"
+}
+
+# The site rows of a cache (none when it is missing).
+lists_site_lines() {
+	awk '/^(domain|full|keyword|regexp|include):/' "$1" 2>/dev/null || :
+}
+
 # Strip comments and whitespace.
 lists_clean_lines() {
 	sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$@"
@@ -421,7 +459,7 @@ lists_resolve() {
 		grep -v '^https\?://' "$src" || true
 		# Bare "https://" cannot be a local line here: it ends the diagnosed part.
 		printf '%s\n' 'https://'
-		# Remote entries inherit the URL's ports unless they carry their own.
+		# Remote entries take the URL's ports; rows with their own are of old caches.
 		sed -n '/^https\?:\/\//p' "$src" | while IFS= read -r line; do
 			url="${line%%;*}"
 			ports=""
@@ -431,17 +469,7 @@ lists_resolve() {
 			fi
 			cache="$(lists_cache_file "$url")"
 			[ -r "$cache" ] || continue
-			awk -v p="$ports" '
-				BEGIN { split(p, inherited, ";") }
-				{
-					n = split($0, entry, ";")
-					if (inherited[2] != "" && n == 3 && entry[3] != inherited[2]) next
-					if (n == 1 && p != "") $0 = $0 ";" p
-					else if (n == 2 && inherited[2] != "" && entry[2] != "") $0 = $0 ";" inherited[2]
-					else if (n == 3 && entry[2] == "" && inherited[1] != "") $0 = entry[1] ";" inherited[1] ";" entry[3]
-					print
-				}
-			' "$cache"
+			awk -v p="$ports" '!index($0, ";") { print $0 (p != "" ? ";" p : "") }' "$cache"
 		done
 	} | lists_classify 0 "$kind" "$out4" "$out6" "$outmac" "$src.bad" || {
 		rm -f "$src" "$src.bad"
@@ -489,12 +517,35 @@ lists_remote_fail() {
 	failed=$((failed + 1))
 }
 
+# A regexp the installed core rejects would stop it at the next start: new
+# regexp rows are tested with a config of one rule before they reach the cache.
+# Prints the reason when they cannot be used.
+lists_regexps_check() {
+	local new="$1" cache="$2" config="$PKG_TMP_DIR/list-regexp.$$.json" domains="" rc=0
+
+	grep -q '^regexp:' "$new" || return 0
+	[ "$(grep '^regexp:' "$new" | sha256sum)" != "$(grep '^regexp:' "$cache" 2>/dev/null | sha256sum)" ] || return 0
+	[ -x "$XRAY_BIN" ] || { echo "the core is missing to check its regexp rows"; return 1; }
+	if ! domains="$(grep '^regexp:' "$new" | xraywrt-json lines)" ||
+		! printf '{"routing":{"rules":[{"domain":%s,"outboundTag":"direct"}]},"outbounds":[{"protocol":"freedom","tag":"direct"}]}\n' "$domains" >"$config"; then
+		rm -f "$config"
+		echo "its regexp rows could not be checked"
+		return 1
+	fi
+	xray_config_test_run "$config" "$XRAY_BIN" "$XRAY_SHARE_DIR" || rc=$?
+	rm -f "$config"
+	# Killed (OOM, like config_test_oom): the regexp is not to blame.
+	[ "$rc" -le 128 ] || { echo "not enough memory to check its regexp rows"; return 1; }
+	[ "$rc" = 0 ] || { echo "the core does not accept a regexp in it"; return 1; }
+}
+
 # Fetch due remote lists into the cache. Prints "changed" or "unchanged".
 lists_update_remote() {
-	local force="${1:-0}" urls="" url="" cache="" tmp="" count=0 changed=0 failed=0 first_error=""
-	local total="" next_total=""
+	local force="${1:-0}" urls="" url="" cache="" tmp="" reason="" count=0 changed=0 failed=0 first_error=""
+	local total="" next_total="" rule_urls="" old_sites=""
 
 	urls="${2-$(lists_urls)}" || return 1
+	rule_urls="$(lists_rules_urls)" || return 1
 	ensure_dir "$POLICY_CACHE_DIR" && ensure_dir "$PKG_STATE_DIR/lists-stamp" || return 1
 	lists_cache_gc "$urls" || return 1
 	tmp="$PKG_TMP_DIR/list.$$"
@@ -516,14 +567,27 @@ lists_update_remote() {
 			lists_remote_fail "Remote list fetch failed: $(url_host "$url") ($FETCH_ERROR)"
 			continue
 		fi
-		lists_clean_lines "$tmp" | lists_classify | cut -d' ' -f2- >"$tmp.clean"
+		lists_remote_rows "$tmp" >"$tmp.rows"
+		# Ports and protocols belong to the link line, not to rows of the list.
+		{ grep -v ';' "$tmp.rows" || :; } | lists_clean_lines | lists_classify | cut -d' ' -f2- >"$tmp.clean"
+		# Only links of My rules may carry sites; provider and device lists stay addresses.
+		case "
+$rule_urls
+" in *"
+$url
+"*) lists_site_rows "$tmp.rows" >>"$tmp.clean" || {
+			lists_remote_fail "Remote list not used, its sites could not be read, previous copy kept: $(url_host "$url")"
+			continue
+		} ;; esac
 		# An error page or empty body must not wipe a working list.
-		if [ ! -s "$tmp.clean" ] && [ -s "$cache" ]; then
+		if ! grep -qv '^include:' "$tmp.clean" && [ -s "$cache" ]; then
 			lists_remote_fail "Remote list has no valid entries, previous copy kept: $(url_host "$url")"
 			continue
 		fi
 		if cmp -s "$tmp.clean" "$cache"; then
 			: >"$(lists_stamp_file "$cache")" && touch "$PKG_STATE_DIR/lists-stamp"
+		elif ! reason="$(lists_regexps_check "$tmp.clean" "$cache")"; then
+			lists_remote_fail "Remote list not used, $reason, previous copy kept: $(url_host "$url")"
 		else
 			# Count once, only when a fetch would change a cache. Failed writes
 			# do not consume space; replacing a cache releases its old bytes.
@@ -541,9 +605,12 @@ lists_update_remote() {
 				lists_remote_fail "$(code_message lists_large "Remote lists exceed 8 MiB in total")"
 				continue
 			fi
+			old_sites="$(lists_site_lines "$cache" | sha256sum)"
 			if atomic_copy "$tmp.clean" "$cache"; then
 				total="$next_total"
 				changed=1
+				# Sites live in the runtime config: lists_policy_apply rebuilds it.
+				[ "$old_sites" = "$(lists_site_lines "$cache" | sha256sum)" ] || : >"$PKG_STATE_DIR/lists-sites-changed"
 				: >"$(lists_stamp_file "$cache")" && touch "$PKG_STATE_DIR/lists-stamp"
 			else
 				lists_remote_fail "Remote list cache write failed: $(url_host "$url")"
@@ -551,7 +618,7 @@ lists_update_remote() {
 		fi
 	done
 	set +f
-	rm -f "$tmp" "$tmp.clean"
+	rm -f "$tmp" "$tmp.rows" "$tmp.clean"
 	if [ "$changed" -eq 1 ]; then
 		echo changed
 	else
@@ -696,10 +763,13 @@ lists_install() {
 	echo "$changed"
 }
 
-# Fetched lists changed: a list that feeds a routing rule needs the config
-# rebuilt, any other only the firewall. Called under the runtime lock.
+# Fetched lists changed: changed sites or a list that feeds a routing rule
+# need the config rebuilt, any other only the firewall. Called under the
+# runtime lock.
 lists_policy_apply() {
-	if [ -r "$RULES_FILE" ] && [ -n "$(lists_rule_targets | lists_rules routed-urls "$RULES_FILE")" ]; then
+	if [ -f "$PKG_STATE_DIR/lists-sites-changed" ] ||
+		{ [ -r "$RULES_FILE" ] && [ -n "$(lists_rule_targets | lists_rules routed-urls "$RULES_FILE")" ]; }; then
+		rm -f "$PKG_STATE_DIR/lists-sites-changed"
 		service_reload
 	else
 		nft_apply_if_ready

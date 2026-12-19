@@ -1,4 +1,5 @@
 PKG_VERSION="dev"
+PKG_RELEASE="dev"
 SUPERVISOR_CMD="/usr/bin/xraywrt run-service"
 # Anchored: a shell that merely mentions the command must not look like the supervisor.
 SUPERVISOR_PATTERN="^(/bin/a?sh )?$SUPERVISOR_CMD\$"

@@ -935,6 +935,61 @@ test('unseen completed partial job is announced as warning, not success', async 
   result: { apply_status: 'partial', warnings: ['Routing needs retry'] } });
  api.jobNotice(); await flush(); assert.deepEqual(n.shown, [['Routing needs retry', 'warning']]);
 });
+// Task 27: a page of another app version drops LuCI's cached menu and reloads once.
+function built(version, overrides) {
+	const flushes = [], reloads = [], { store, sessionStorage } = storage();
+	const source = nodefs.readFileSync(apiPath, 'utf8').replace(/^const APP_VERSION = 'dev';$/m, `const APP_VERSION = '${version}';`);
+	const { module } = h.evaluateLuCIModule(apiPath, { E, ui: { addNotification() {}, menu: { flushCache: () => flushes.push(1) } },
+		sessionStorage, location: { reload: () => reloads.push(1) }, setTimeout: () => {}, ...overrides }, source);
+	return { api: module, flushes, reloads, store };
+}
+test('app version mismatch flushes the menu and reloads once per tab', async () => {
+	const { api, flushes, reloads, store } = built('0.2.2-r1');
+	api.read = async () => ({ state: 'none', app: '0.2.2-r2' });
+	api.jobNotice(); await flush();
+	assert.equal(flushes.length, 1); assert.equal(reloads.length, 1);
+	assert.equal(store['xraywrt-app-reload'], '0.2.2-r2');
+	api.jobNotice(); await flush();
+	assert.equal(reloads.length, 1, 'still another version after the reload: no loop');
+	assert.equal(flushes.length, 1);
+});
+test('app version equal, missing or placeholder build: no reload', async () => {
+	for (const [version, app] of [['0.2.2-r1', '0.2.2-r1'], ['0.2.2-r1', undefined], ['dev', '0.2.2-r2']]) {
+		const { api, flushes, reloads } = built(version);
+		api.read = async () => ({ state: 'ok', id: '1-1', op: 'update-lists', app });
+		api.jobNotice(); await flush();
+		assert.equal(reloads.length + flushes.length, 0, `${version} vs ${app}`);
+	}
+});
+test('app version mismatch waits for a running job, then the job reload flushes the menu', async () => {
+	const timers = [], { api, flushes, reloads } = built('0.2.2-r1', { setTimeout: (fn, ms) => { timers.push({ fn, ms }); } });
+	let count = 0;
+	api.read = async () => ++count === 1 ? { id: '7-1', op: 'update', state: 'running', app: '0.2.2-r2' }
+		: { id: '7-1', state: 'ok', app: '0.2.2-r2', result: { updated: true, changes: 'app core', warnings: [] } };
+	api.jobNotice(); await flush();
+	assert.equal(reloads.length, 0, 'no reload over a running job');
+	await tick(timers);
+	assert.equal(reloads.length, 1); assert.equal(flushes.length, 1, 'the app update drops the cached menu');
+});
+test('app version mismatch does not reload over unsaved edits or a pending notice', async () => {
+	const listeners = {};
+	const edits = built('0.2.2-r1', { document: { addEventListener: (type, fn) => { listeners[type] = fn; } } });
+	edits.api.read = async () => { listeners.input(); return { state: 'none', app: '0.2.2-r2' }; };
+	edits.api.jobNotice(); await flush();
+	assert.equal(edits.reloads.length, 0);
+	const notice = built('0.2.2-r1');
+	notice.store['xraywrt-notice'] = JSON.stringify({ text: 'Update finished.', type: 'info' });
+	notice.api.read = async () => ({ state: 'none', app: '0.2.2-r2' });
+	notice.api.jobNotice(); await flush();
+	assert.equal(notice.reloads.length, 0);
+});
+test('reloadResult flushes the menu only after an app update', () => {
+	const { api, flushes, reloads } = built('0.2.2-r1');
+	api.reloadResult({ updated: true, changes: 'core', warnings: [] }, 'Update finished.');
+	assert.equal(flushes.length, 0);
+	api.reloadResult({ updated: true, changes: 'app', warnings: [] }, 'Update finished.');
+	assert.equal(flushes.length, 1); assert.equal(reloads.length, 2);
+});
 let done = 0;
 process.on('exit', () => {
 	if (done === tests.length) return;

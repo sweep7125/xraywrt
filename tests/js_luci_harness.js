@@ -45,8 +45,7 @@ if (!String.prototype.format) {
 	return context;
 }
 
-function evaluateLuCIModule(relativePath, globals = {}) {
-	const source = readSource(relativePath);
+function evaluateLuCIModule(relativePath, globals = {}, source = readSource(relativePath)) {
 	const context = createContext(globals);
 	const names = Object.keys(context);
 	const wrapper = `(function(${names.join(',')}) {\n${source}\n})`;

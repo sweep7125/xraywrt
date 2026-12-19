@@ -23,8 +23,10 @@ $(call Package/$(PKG_NAME)/install,$(DESTDIR))
 endef
 $(eval $(InstallTest))
 EOF
-(cd "$ROOT_DIR" && make -s -f "$tmpdir/package.mk" install-test PKG_VERSION=9.9.9 DESTDIR="$tmpdir/root" CONFIG_USE_APK=y)
+(cd "$ROOT_DIR" && make -s -f "$tmpdir/package.mk" install-test PKG_VERSION=9.9.9 PKG_RELEASE=7 DESTDIR="$tmpdir/root" CONFIG_USE_APK=y)
 assert_file_contains "$tmpdir/root/usr/lib/xraywrt/constants.sh" 'PKG_VERSION="9.9.9"' "installed version should come from Makefile"
+assert_file_contains "$XRAYWRT_LIB_DIR/constants.sh" 'PKG_RELEASE="dev"' "repository release should be dev"
+assert_file_contains "$tmpdir/root/usr/lib/xraywrt/constants.sh" 'PKG_RELEASE="7"' "installed release should come from Makefile"
 assert_true 'the default config is installed for deleting the last subscription' cmp -s "$tmpdir/root/usr/share/xraywrt/config.json" "$ROOT_DIR/rootfs/opt/xraywrt/config.json"
 # Exercise the installed bootstrap before any module load or command dispatch.
 read -r -a seams <<<"$(sed -n 's/^unset \(.*\)\\$/\1/p' "$ROOT_DIR/tools/harden.sed")"

@@ -708,6 +708,8 @@ function dns_copy(s, domains) {
 }
 
 const FAKE_LIMIT = 10000;
+// Of names written by lists.sh lists_site_rows (lowercase).
+const HOST_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789_-.';
 // Addresses of one routing rule of My rules, typed or fetched.
 const RULE_IPS_LIMIT = 10000;
 // Reserved targets: never a provider tag.
@@ -766,7 +768,7 @@ function selector_text(e) {
 	return e.value + (e.ports || e.proto ? ';' + e.ports : '') + (e.proto ? ';' + e.proto : '');
 }
 
-function address_selector(word, cached) {
+function address_selector(word) {
 	let parts = split(word, ';'), value = parts[0], ports = '', proto = parts[2] ?? '';
 	if (length(parts) > 3 || (length(parts) == 3 && !(proto in ['tcp', 'udp']))) return null;
 	if (length(parts) == 2 || parts[1]) {
@@ -779,9 +781,9 @@ function address_selector(word, cached) {
 		if (bits != null && bits > length(addr) * 8) return null;
 		return {kind: 'ip', value: arrtoip(addr) + (bits != null ? '/' + bits : ''), ports, proto, family: length(addr) == 4 ? 'ip' : 'ip6'};
 	}
-	if (cached && value == '' && (ports || proto)) return {kind: 'ip', value, ports, proto, family: 'any'};
 	// A link needs a path: https://youtube.com is a site, written without the scheme.
-	if (!cached && match(value, /^https?:\/\/[^\/;[:space:][:cntrl:]]+\/[^;[:space:][:cntrl:]]+$/)) return {kind: 'url', value, ports, proto};
+	// The prefix test first: this regexp is slow and every site row of a list comes here.
+	if (substr(value, 0, 4) == 'http' && match(value, /^https?:\/\/[^\/;[:space:][:cntrl:]]+\/[^;[:space:][:cntrl:]]+$/)) return {kind: 'url', value, ports, proto};
 	return null;
 }
 
@@ -842,21 +844,65 @@ function rule_routed_urls(text, tags) {
 	return uniq(map(filter(entries, (e) => e.kind == 'url'), (e) => e.value));
 }
 
+// Site rows of fetched lists (lists.sh lists_site_rows) act as if typed on
+// the link's line, after its addresses. A link with ports or a protocol to
+// core cannot take sites: one error entry stands for all of them. include:
+// rows are not followed: one error entry per list says it is incomplete.
+// At most FAKE_LIMIT site rows are read from all lists together: the
+// rest is over the site limit, so a big list cannot exhaust the router.
+function list_sites(entries, remote, readfile) {
+	let out = [], cache = {}, left = FAKE_LIMIT;
+	for (let e in entries) {
+		push(out, e);
+		let path = e.kind == 'url' && !e.error ? remote?.[e.value] : null;
+		if (!path) continue;
+		let no_sites = (e.ports || e.proto) && e.target == 'core';
+		let list = cache[path], seen = list != null;
+		if (!list || (list.partial && !no_sites)) {
+			// Read one row past what is left, to know that the limit cut it;
+			// past the limit no site of a list applies, so it is not read.
+			// A link that cannot take sites needs only the first: a later link reads on.
+			let cap = no_sites ? 0 : left;
+			list = cache[path] = {include: false, sites: [], partial: no_sites};
+			for (let line in cap < 0 ? [] : split(readfile(path) ?? '', '\n')) {
+				if (substr(line, 0, 8) == 'include:') list.include = true;
+				else if (length(list.sites) <= cap) {
+					let i = index(line, ':'), kind = i > 0 ? substr(line, 0, i) : null, v = substr(line, i + 1), site;
+					// Names were checked when the cache was written: a damaged one
+					// still holds only host name characters, which the core accepts.
+					if (kind == 'domain' || kind == 'full') site = length(v) && trim(v, HOST_CHARS) == '' ? line : null;
+					else if (kind == 'keyword' || kind == 'regexp') site = fake_entry(line);
+					if (site != null) push(list.sites, site);
+				}
+			}
+			if (list.include && !seen) push(out, {...e, kind: 'site', error: 'list_include'});
+		}
+		let sites = list.sites;
+		if (length(sites) && no_sites) push(out, {...e, kind: 'site', error: 'list_sites_core'});
+		else for (let site in sites) {
+			if (left-- <= 0) { push(out, {...e, kind: 'site', error: 'limit'}); break; }
+			push(out, {...e, kind: 'site', value: site});
+		}
+	}
+	return out;
+}
+
 // Every list link of My rules, whatever its target: its cache stays.
 function rule_urls(text) {
 	return uniq(map(filter(parse_rules(text, []), (e) => e.kind == 'url' && (e.error == null || e.error == 'unknown_target')), (e) => e.value));
 }
 
-// Both renderers consume the same expanded selector; URL qualifiers fill only
-// missing row fields, and a conflicting explicit transport excludes the row.
+// Both renderers consume the same expanded selector: list rows take the URL's
+// qualifiers. Rows with their own are of old caches and are skipped.
 function each_address(e, remote, readfile, visit) {
 	if (e.kind != 'url') { visit(e); return; }
 	let path = remote?.[e.value];
 	for (let line in split(path ? readfile(path) ?? '' : '', '\n')) {
-		let row = address_selector(line, true);
-		if (!row || (row.proto && e.proto && row.proto != e.proto)) continue;
-		row.ports ||= e.ports;
-		row.proto ||= e.proto;
+		// Skip most site rows (domain:, keyword:..., not full:) fast: an IPv6 group has at most 4 digits.
+		let row = index(line, ';') < 0 && index(line, ':') <= 4 ? address_selector(line) : null;
+		if (row?.kind != 'ip') continue;
+		row.ports = e.ports;
+		row.proto = e.proto;
 		if (!visit(row)) break;
 	}
 }
@@ -903,22 +949,19 @@ function prepare_address_run(run, remote, readfile, sniffing) {
 	return false;
 }
 
-// Keep site deduplication and run boundaries identical for core and packet policy.
+// Keep run boundaries identical for core and packet policy. Every site row is
+// written as it is: the user's lines are not optimised, a repeat included.
 function group_rule_runs(entries, on_error, on_limit) {
-	let runs = [], seen = {}, site_core = {}, sites = 0, limited = false;
+	let runs = [], sites = 0, limited = false;
 	for (let e in entries) {
-		if (e.error) { if (on_error) on_error(e); continue; }
-		let key = selector_text(e);
-		if (e.kind == 'site' && (seen[key] || site_core[e.value])) continue;
-		if (e.kind == 'site') seen[key] = true;
-		if (e.kind == 'site' && e.target == 'core') site_core[e.value] = true;
+		if (e.error && e.error != 'limit') { if (on_error) on_error(e); continue; }
 		let kind = e.kind == 'site' ? 'site' : 'ip';
-		if (kind == 'site' && sites >= FAKE_LIMIT) {
+		// The error limit: list_sites read no more rows.
+		if (kind == 'site' && (e.error || sites++ >= FAKE_LIMIT)) {
 			if (!limited && on_limit) on_limit();
 			limited = true;
 			continue;
 		}
-		if (kind == 'site') sites++;
 		let last = runs[-1];
 		if (last && last.kind == kind && last.target == e.target && (kind != 'site' || (last.ports == e.ports && last.proto == e.proto))) push(last.items, e);
 		else push(runs, {kind, target: e.target, ports: e.ports, proto: e.proto, items: [e]});
@@ -926,11 +969,19 @@ function group_rule_runs(entries, on_error, on_limit) {
 	return runs;
 }
 
+// A run of sites that go direct without ports or protocol: core mode ignores
+// them when the provider's sniffing cannot recognize them.
+function direct_sites(r) {
+	return r.kind == 'site' && r.target == 'direct' && !r.ports && !r.proto;
+}
+
 // An ordered packet policy is needed only when the expanded input contains a
 // selector. Plain legacy lists retain their direct-before-intercept policy.
+// skip_direct repeats the filter of own_rules, so the runs are the same.
 function rule_packet_addresses(text, tags, remote, readfile, sniffing, skip_direct) {
 	let entries = parse_rules(text, tags);
 	if (skip_direct) entries = filter(entries, (e) => e.target != 'direct');
+	entries = list_sites(entries, remote, readfile);
 	let runs = group_rule_runs(entries, null, null);
 	let rows = [], seen = {}, ordered = false, skipped = false;
 	for (let run in runs) {
@@ -1092,34 +1143,38 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 	let missing = [];
 	let entries = parse_rules(text, found.tags);
 	if (params.direct_only) entries = filter(entries, (e) => e.target == 'direct');
-	// Skip before deduplication so a later usable rule can still match.
+	// Skip before reading list sites, so skipped ones do not use up the row bound.
 	let skip_direct = !direct && length(filter(entries, (e) => !e.error && e.target == 'direct'));
 	if (skip_direct) {
 		profile_record(profile, 'skip-direct', 1);
 		entries = filter(entries, (e) => e.error || e.target != 'direct');
 	}
-	let runs = group_rule_runs(entries, (e) => {
-		if (e.error == 'unknown_target') {
-			if (!(e.target in missing)) push(missing, e.target);
-		} else warn_code(profile, 'rule_ignored', 'My rules: line %s "%s" ignored', e.line, e.text);
-	}, () => warn_code(profile, 'rules_limit', 'My rules has more than %s sites, the rest is ignored', FAKE_LIMIT));
-	if (length(missing)) warn_code(profile, 'rules_target_missing', 'My rules: the targets %s cannot be used, their lines are skipped; use a server or group from the subscription, or direct', join(', ', missing));
-	let bootstrap = router_dns(cfg, params, profile);
+	entries = list_sites(entries, params.rules_remote, api.readfile);
 	let servers = cfg.dns?.servers ?? [];
-	if (!direct && (skip_direct || params.mode == 'fake-ip' || length(filter(servers, is_fakedns))))
-		warn_code(profile, 'direct_missing', 'The subscription has no direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists.');
 	// Provider standard: in core, own FakeDNS copies need the provider's
 	// FakeDNS server and FakeDNS sniffing to map fake addresses back.
-	let fake_ip = params.mode == 'fake-ip', fake_src = filter(servers, is_fakedns)[0];
+	let fake_ip = params.mode == 'fake-ip', fake_src = filter(arr(servers), is_fakedns)[0];
 	let core_fake = !fake_ip && fake_src != null && length(filter(split(sniff, ','), (s) => s in ['fakedns', 'fakedns+others'])) > 0;
 	// UX 4.2: sniffing must recognize direct sites in core. Fake-IP answers
 	// these names with real addresses, so they never reach the core.
 	let recognizes = core_fake || length(filter(split(sniff, ','), (s) => s in ['http', 'tls', 'quic'])) > 0;
-	let direct_sites = filter(runs, (r) => r.kind == 'site' && r.target == 'direct' && !r.ports && !r.proto);
-	if (!fake_ip && length(direct_sites) && !recognizes) {
-		warn_code(profile, 'direct_no_sniffing', 'direct domains ignored: the provider config has no sniffing');
-		runs = filter(runs, (r) => !(r.kind == 'site' && r.target == 'direct' && !r.ports && !r.proto));
-	}
+	let runs = group_rule_runs(entries, (e) => {
+		if (e.error == 'unknown_target') {
+			if (!(e.target in missing)) push(missing, e.target);
+		} else if (e.error == 'list_sites_core') {
+			warn_code(profile, 'rules_list_sites_core', 'My rules: line %s: the sites of this list are skipped; for sites with ports or a protocol, add direct or a named target', e.line);
+		} else if (e.error == 'list_include') {
+			let host = match(e.value, /^https?:\/\/([^\/?#]*@)?(\[[^\]]*\]|[^\/?#:]*)/)?.[2];
+			warn_code(profile, 'rules_list_include', 'The list from %s refers to other lists (include:). They are not read, so the list is incomplete.', trim(host, '[]'));
+		} else warn_code(profile, 'rule_ignored', 'My rules: line %s "%s" ignored', e.line, e.text);
+	}, () => warn_code(profile, 'rules_limit', 'My rules has more than %s sites, the rest is ignored', FAKE_LIMIT));
+	let no_sniffing = !fake_ip && !recognizes && length(filter(runs, direct_sites)) > 0;
+	if (no_sniffing) runs = filter(runs, (r) => !direct_sites(r));
+	if (length(missing)) warn_code(profile, 'rules_target_missing', 'My rules: the targets %s cannot be used, their lines are skipped; use a server or group from the subscription, or direct', join(', ', missing));
+	let bootstrap = router_dns(cfg, params, profile);
+	if (!direct && (skip_direct || params.mode == 'fake-ip' || length(filter(servers, is_fakedns))))
+		warn_code(profile, 'direct_missing', 'The subscription has no direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists.');
+	if (no_sniffing) warn_code(profile, 'direct_no_sniffing', 'direct domains ignored: the provider config has no sniffing');
 	let routes = dns_routes(cfg, servers, direct);
 	// Direct sites in fake-ip need a real address: without a direct-DNS server
 	// use a general one, since one limited to its own domains may not answer.
@@ -1210,7 +1265,7 @@ function router_fakedns(cfg, params, own, profile) {
 	for (let pool in pools) {
 		let value = pool?.ipPool;
 		if (type(value) != 'string' || has_control(value) || !match(value, /^[0-9a-fA-F:.]+\/[0-9]+$/)) invalid('invalid FakeDNS pool');
-		let row = address_selector(value, false);
+		let row = address_selector(value);
 		if (!row) invalid('invalid FakeDNS pool');
 		push(ranges[row.family], row.value);
 	}

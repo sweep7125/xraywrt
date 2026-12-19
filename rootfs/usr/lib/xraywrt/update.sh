@@ -11,16 +11,19 @@ update_sources() {
 	update_mirror_routes "$name"
 }
 
-# Every source is asked: a stale mirror or proxy must not hide a newer signed manifest.
+# The origin (first source) is asked first: nothing can be newer, so its accepted manifest ends the search.
+# Otherwise every source is asked: a stale mirror or proxy must not hide a newer signed manifest.
 update_fetch() {
-	local url="" file="$dir/candidate" ru="" arch="" core="$installed_core" published="" best=0 schema_rejected=""
+	local url="" file="$dir/candidate" ru="" arch="" core="$installed_core" published="" best=0 schema_rejected="" n=0
 
 	arch="$(openwrt_arch)"
 	ru="$(pkg_version luci-i18n-xraywrt-ru)" || return 1
 	[ "$op" != core-update ] || core="${core:-missing}"
 	while IFS= read -r url; do
-		http_fetch "$url" "$file" 65536 30 0 </dev/null || continue
-		http_fetch "$url.sig" "$file.sig" 4096 30 0 </dev/null || continue
+		n=$((n + 1))
+		[ "$n" != 2 ] || [ "$best" = 0 ] || break
+		http_fetch "$url" "$file" 65536 10 0 </dev/null || continue
+		http_fetch "$url.sig" "$file.sig" 4096 10 0 </dev/null || continue
 		usign -V -q -m "$file" -x "$file.sig" -P "$UPDATE_KEYS" </dev/null || continue
 		if xraywrt-json update-plan "$file" "$dir/state" "$arch" "$installed_app" "$core" "$ru" "$UPDATE_CHANNEL" >"$file.plan" 2>"$dir/rejected"; then
 			published="$(xraywrt-json get published "$file.plan")" || return 1

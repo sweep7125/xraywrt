@@ -47,17 +47,17 @@ mode_case '{"outbounds":[{"protocol":"freedom"}],"xraywrt":{"mode":"fake-ip"}}' 
 pass 'provider mode defaults'
 
 # UX 4.2: own direct sites require provider HTTP/TLS/QUIC sniffing in core.
-printf 'example.com direct\nexample.com direct # duplicate\nvpn.test core\n' >"$tmpdir/rules.txt"
+printf 'example.com direct\nexample.com direct # a repeat is written too\nvpn.test core\n' >"$tmpdir/rules.txt"
 rules_filter() { printf '.rules_file = "%s"' "$tmpdir/rules.txt"; }
 direct_rules() { jq -c '[.routing.rules[] | select(.ruleTag == "xraywrt-rule-1" and .outboundTag == "direct")]' <<<"$out"; }
 for mode in core fake-ip; do
  jq '.dns.servers=["fakedns","192.0.2.53"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
  gen "$tmpdir/src.json" '.mode_override = true | .mode = "'"$mode"'" | '"$(rules_filter)"
  assert_eq 0 "$rc" "direct sites generation: $errtxt"
- prof_has 'direct-domains 1'
- jq -e '.routing.rules[3] == {domain:["domain:example.com"],outboundTag:"direct",ruleTag:"xraywrt-rule-1"}'  <<<"$out" >/dev/null || fail 'direct site rule before provider rules'
+ prof_has 'direct-domains 2'
+ jq -e '.routing.rules[3] == {domain:["domain:example.com","domain:example.com"],outboundTag:"direct",ruleTag:"xraywrt-rule-1"}'  <<<"$out" >/dev/null || fail 'direct site rule before provider rules'
  if [ "$mode" = fake-ip ]; then
-  jq -e '.dns.servers[0] == {address:"192.0.2.53",domains:["domain:example.com"],skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'real DNS precedes fakedns'
+  jq -e '.dns.servers[0] == {address:"192.0.2.53",domains:["domain:example.com","domain:example.com"],skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'real DNS precedes fakedns'
  else
   jq -e '.dns.servers | all(.[]; type != "object" or .address == "fakedns")' <<<"$out" >/dev/null || fail 'core leaves DNS unchanged'
  fi
@@ -66,10 +66,10 @@ done
 jq '.dns.servers = ["fakedns",{address:"192.0.2.54",port:5353,domains:["domain:provider.test"],queryStrategy:"UseIPv4",skipFallback:false}]' "$FX/src/sniff-tproxy.json" >"$tmpdir/direct-dns.json"
 gen "$tmpdir/direct-dns.json" '.mode_override = true | .mode = "fake-ip" | '"$(rules_filter)"
 assert_eq 0 "$rc" "direct DNS object generation: $errtxt"
-jq -e '.dns.servers[0] == {address:"192.0.2.54",port:5353,domains:["domain:example.com"],queryStrategy:"UseIPv4",skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'direct DNS keeps resolver policy and replaces its domains'
+jq -e '.dns.servers[0] == {address:"192.0.2.54",port:5353,domains:["domain:example.com","domain:example.com"],queryStrategy:"UseIPv4",skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'direct DNS keeps resolver policy and replaces its domains'
 jq '.dns.servers = ["fakedns",{address:"192.0.2.54",domains:["domain:provider.test"]},"192.0.2.55"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/direct-dns.json"
 gen "$tmpdir/direct-dns.json" '.mode_override = true | .mode = "fake-ip" | '"$(rules_filter)"
-jq -e '.dns.servers[0] == {address:"192.0.2.55",domains:["domain:example.com"],skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'direct DNS prefers a server without its own domains'
+jq -e '.dns.servers[0] == {address:"192.0.2.55",domains:["domain:example.com","domain:example.com"],skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'direct DNS prefers a server without its own domains'
 cp "$tmpdir/rules.txt" "$tmpdir/rules-before.txt"
 for fixture in sniff-none sniff-disabled; do
  gen "$FX/src/$fixture.json" '.mode_override = true | .mode = "core" | '"$(rules_filter)"
@@ -84,9 +84,9 @@ for fixture in sniff-none sniff-disabled; do
  gen "$tmpdir/src.json" '.mode_override = true | .mode = "fake-ip" | '"$(rules_filter)"
  assert_eq 0 "$rc" "fake-ip without sniffing: $errtxt"
  prof_lacks 'warn direct domains ignored: the provider config has no sniffing'
- prof_has 'direct-domains 1'
+ prof_has 'direct-domains 2'
  jq -e '[.routing.rules[] | select(.ruleTag == "xraywrt-rule-1" and .outboundTag == "direct")] | length == 1' <<<"$out" >/dev/null || fail 'fake-ip keeps the direct rule without sniffing'
- jq -e '.dns.servers[0].domains == ["domain:example.com"]' <<<"$out" >/dev/null || fail 'fake-ip real DNS for direct sites without sniffing'
+ jq -e '.dns.servers[0].domains == ["domain:example.com","domain:example.com"]' <<<"$out" >/dev/null || fail 'fake-ip real DNS for direct sites without sniffing'
 done
 : >"$tmpdir/rules.txt"
 gen "$FX/src/sniff-tproxy.json" "$(rules_filter)"

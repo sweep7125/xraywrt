@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2
+
+- Checking for updates takes seconds instead of up to a minute: a signed manifest from GitHub itself is used at once, and the manifest and its signature wait at most 10 seconds per source.
+- Choose the update channel (Stable or Beta) on the Updates page; the page then checks the chosen channel. Nothing is installed or downgraded by the switch.
+- After an update the browser can no longer run pages of the previous version: the version is part of the address of every XrayWRT page file. A tab left open across an update (also with a theme that switches pages without reloading, such as Footstrap) reloads itself once to get the new pages.
+- A list link in Sites and IP addresses may list sites too (no `geosite:` or `ext:`). Rows of a downloaded list carry no ports or protocol: those of the link apply to every row, and rows with their own are ignored. Hosts files and ad-blocker lists are not read; `@tags` are dropped and `include:` is not followed (Home warns). A list with a `regexp:` the installed core rejects is refused and the previous copy is kept.
+
 ## 0.2.1
 
 - Upgrade from 0.1.10 with the install command: it installs the new app first, then the new app installs XrayWRT core 0.29.0 or newer, which is required. Home warns about older core packages without stopping the service.

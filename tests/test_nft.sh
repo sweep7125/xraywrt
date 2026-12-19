@@ -281,7 +281,7 @@ test_ordered_personal_addresses() {
  printf 'profile-schema 1\nhas direct-ips\ndirect-ip 192.0.2.0/24\nrules-target tagged\n' >"$PROFILE_FILE"
  printf '192.0.2.1/32;0443;udp tagged\n192.0.2.1 direct\n2001:db8::42;80-90;tcp direct\n2001:db8::42 core\n198.51.100.1 direct\nhttps://lists.example/selectors;4567;udp core\n' >"$RULES_FILE"
  mkdir -p "$POLICY_CACHE_DIR"
- printf '198.51.100.1;;udp\n2001:db8::43;;tcp\n' >"$(lists_cache_file https://lists.example/selectors)"
+ printf '198.51.100.1\n' >"$(lists_cache_file https://lists.example/selectors)"
  printf 'fd00::10\n' >"$DIRECT_SRC_LIST_FILE"
  for POLICY_MODE in fake-ip core; do
   render

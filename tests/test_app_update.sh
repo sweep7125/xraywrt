@@ -10,7 +10,7 @@ installed=0.1.9-r1
 with_ru=0 broken=0 fail_add=0 ready=1 fault=none active=1
 pkg_version() {
 	if [[ $1 == luci-i18n-xraywrt-ru && -f $tmpdir/ru-mismatch ]]; then
-		echo 0.2.1-r1
+		echo 0.2.2-r1
 	elif [[ $1 == luci-app-xraywrt || $with_ru == 1 ]]; then
 		cat "$state"
 	fi
@@ -30,9 +30,9 @@ manifest() {
 	done | jq -s --arg v "$1" '{app:{version:$v,assets:add}}'
 }
 UPDATE_MANIFEST="$tmpdir/new.json"
-manifest 0.2.1-r1 >"$UPDATE_MANIFEST"
+manifest 0.2.2-r1 >"$UPDATE_MANIFEST"
 manifest "$installed" >"$tmpdir/state"
-upgrade() { app_upgrade "$tmpdir" 0.2.1-r1 "$installed" "${no_rollback:-false}"; }
+upgrade() { app_upgrade "$tmpdir" 0.2.2-r1 "$installed" "${no_rollback:-false}"; }
 http_fetch() {
 	local file=${1##*/} tag=${1%/*}
 	tag=${tag##*/}
@@ -49,7 +49,7 @@ http_fetch() {
 	esac
 }
 apk() {
-	local version=0.2.1-r1 name
+	local version=0.2.2-r1 name
 	[[ $* != */old/* ]] || version=$installed
 	case "$1" in
 	version) command apk "$@" ;;
@@ -66,7 +66,7 @@ apk() {
 			[[ $fault != restore-mismatch ]] || return 0
 			if [[ $fault == restore-ru-mismatch ]]; then touch "$tmpdir/ru-mismatch"; fi
 		fi
-		if [[ $fault == revision && $version != "$installed" ]]; then version=0.2.1-r2; fi
+		if [[ $fault == revision && $version != "$installed" ]]; then version=0.2.2-r2; fi
 		echo "$version" >"$state"
 		if [[ $fault == space && $version != "$installed" ]]; then echo 'No space left on device' >&2; return 1; fi
 		[[ $fail_add != 2 || $version == "$installed" ]] ;;
@@ -87,7 +87,7 @@ done
 for fault in network ru; do
 	echo "$installed" >"$state"
 	rollback_optional=true upgrade 2>/dev/null | jq -e '.updated and (.warnings | length == 1)' >/dev/null
-	assert_eq 0.2.1-r1 "$(cat "$state")" "optional rollback $fault installs"
+	assert_eq 0.2.2-r1 "$(cat "$state")" "optional rollback $fault installs"
 	rm "$tmpdir/adds"
 	pass "app installs without rollback copy when optional: $fault"
 done
@@ -145,7 +145,7 @@ assert_file_contains "$tmpdir/error" '[E:app_start_no_rollback]' 'startup failur
 pass 'app startup failure without rollback is an error'
 echo "$installed" >"$state"
 ready=1
-upgrade 2>/dev/null | jq -e '.updated and .version == "0.2.1-r1" and (.warnings | length == 1)' >/dev/null
+upgrade 2>/dev/null | jq -e '.updated and .version == "0.2.2-r1" and (.warnings | length == 1)' >/dev/null
 pass 'unpublished installed release warns without blocking the app update'
 
 load_modules update.sh
@@ -174,7 +174,7 @@ for fault in postinst revision space; do
 		pass 'app retries after partial installation runs out of space'
 		continue
 	fi
-	package_update nightly | jq -e '.skipped=="app 0.2.1-r1"' >/dev/null
+	package_update nightly | jq -e '.skipped=="app 0.2.2-r1"' >/dev/null
 	pass "$fault rollback suppresses repeat installation"
 done
 fault=network with_ru=0 fail_add=0
@@ -189,6 +189,6 @@ for run in nightly update revoked; do
 	op=update revoked='[]'
 	if [[ $run == revoked ]]; then op=nightly revoked="[\"$installed\"]"; fi
 	package_update "$op" | jq -e '.updated and (.warnings | length == 1)' >/dev/null
-	assert_eq 0.2.1-r1 "$(cat "$state")" "$run installs without the rollback copy"
+	assert_eq 0.2.2-r1 "$(cat "$state")" "$run installs without the rollback copy"
 done
 pass 'rollback download failure blocks only a nightly update of a non-revoked app'
