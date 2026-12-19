@@ -1,22 +1,22 @@
 {
   "schema": 1,
-  "published": 1797556981,
+  "published": 1797722884,
   "channel": "beta",
   "app": {
-    "version": "0.2.1-r1",
+    "version": "0.2.2-r1",
     "revoked": [],
     "assets": {
       "luci-app-xraywrt": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt/releases/download/v0.2.1-rc1/luci-app-xraywrt-0.2.1-r1.apk"
+          "https://github.com/sweep7125/xraywrt/releases/download/v0.2.2-rc1/luci-app-xraywrt-0.2.2-r1.apk"
         ],
-        "sha256": "4c17b52f4404a55856233e6142aaa54b9ecea70b06171b572807e7c805ae3cb1"
+        "sha256": "fa3c1151879dab41969e24bef251abe2fcef19266e0e3989578b4ec5c7d05f65"
       },
       "luci-i18n-xraywrt-ru": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt/releases/download/v0.2.1-rc1/luci-i18n-xraywrt-ru-0.2.1-r1.apk"
+          "https://github.com/sweep7125/xraywrt/releases/download/v0.2.2-rc1/luci-i18n-xraywrt-ru-0.2.2-r1.apk"
         ],
-        "sha256": "c9b9dd48b5283d27b64f3b7a1e98cdde3e3bcbd4e6fb5b5e4f4049d7d63367a4"
+        "sha256": "01e3f2e6d23a80ca32405ebae5db153370b23e60064e8f574f35da7e383449f8"
       }
     }
   },
