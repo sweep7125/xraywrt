@@ -295,6 +295,19 @@ lists_classify() {
 			return dbl ? g <= 7 : g == 8
 		}
 		diag != "" && $0 == "https://" { remote = 1; next }
+		# Fast path, one regexp per row: canonical IPv4 and IPv6 prefixes, as most
+		# rows of a list and of its cache are, are valid and in normal form.
+		!index($0, ";") {
+			fam = ""
+			if ($0 ~ /^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\/(3[0-2]|[12]?[0-9]))?$/) fam = "4"
+			else if ($0 ~ /^[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){0,6}::(\/(12[0-8]|1[01][0-9]|[1-9]?[0-9]))?$/) fam = "6"
+			if (fam != "") {
+				if (bad) next
+				if (o4 == "") print fam " " $0
+				else print >(fam == "4" ? o4 : o6)
+				next
+			}
+		}
 		{
 			n = split($0, parts, ";"); addr = parts[1]; ports = parts[2]; proto = parts[3]
 			fam = ""
@@ -348,6 +361,8 @@ lists_site_rows() {
 		/^include:[!-~]+$/ { print; next }
 		n >= max { next }
 		/^regexp:[!-~]+$/ || /^keyword:[!-9<-~]+$/ { n++; print; next }
+		# A name has no slash: skip address prefixes without the checks below.
+		index($0, "/") { next }
 		{
 			kind = "domain"; v = $0
 			if (match($0, /^(domain|full):/)) { kind = substr($0, 1, RLENGTH - 1); v = substr($0, RLENGTH + 1) }
@@ -469,7 +484,8 @@ lists_resolve() {
 			fi
 			cache="$(lists_cache_file "$url")"
 			[ -r "$cache" ] || continue
-			awk -v p="$ports" '!index($0, ";") { print $0 (p != "" ? ";" p : "") }' "$cache"
+			# Site rows are never valid addresses: an IPv6 group has at most 4 digits, full: is no group.
+			awk -v p="$ports" '!index($0, ";") && index($0, ":") <= 5 && substr($0, 1, 5) != "full:" { print $0 (p != "" ? ";" p : "") }' "$cache"
 		done
 	} | lists_classify 0 "$kind" "$out4" "$out6" "$outmac" "$src.bad" || {
 		rm -f "$src" "$src.bad"

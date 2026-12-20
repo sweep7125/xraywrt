@@ -16,3 +16,4 @@ fake-enabled 0
 geodata-cron 0 4 * * *
 geodata geosite.dat https://geo.example.com/geosite.dat
 geodata-ref geoip.dat
+balancer-choice 0

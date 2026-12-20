@@ -245,21 +245,26 @@ xray_config_test_key() {
 # Always execute the core on these assets, without publishing or caching them.
 # Returns the core's status: above 128 means a signal, usually the OOM killer.
 xray_config_test_run() {
-	local config="$1" bin="$2" assets="$3" rc=0
+	local config="$1" bin="$2" assets="$3" rc=0 reason=""
 
 	CONFIG_TEST_OUTPUT="$(
 		{ printf '1000\n' >/proc/self/oom_score_adj; } 2>/dev/null || :
 		XRAY_LOCATION_ASSET="$assets" exec "$bin" run -test -c "$config" 2>&1
 	)" || rc=$?
 	[ "$rc" != 0 ] || return 0
+	# Deprecation warnings (one per server) would push the reason out of the stored 4096 bytes.
+	# Keep them only if nothing else was printed.
+	reason="$(printf '%s\n' "$CONFIG_TEST_OUTPUT" | grep -Ev '^(Xray|ferrum) [^ ]+ \(|^A unified platform|^[0-9/]+ [0-9:.]+ \[(Info|Debug|Warning)\] ')" || :
+	[ -z "$reason" ] || CONFIG_TEST_OUTPUT="$reason"
 	printf '%s\n' "$CONFIG_TEST_OUTPUT" | tail -n 20 >&2
 	return "$rc"
 }
 
 # Validate a generated config with Xray itself (`run -test`). Its own error
 # text is the most useful message for the user, so it is passed through.
+# <previous>: see geodata_ensure. <settle>: hold keeps the geodata backups for config_install.
 xray_config_test() {
-	local config="$1" bin="${2:-$XRAY_BIN}" key="${3:-}" assets="$XRAY_SHARE_DIR" file="" warning="" rc=0
+	local config="$1" bin="${2:-$XRAY_BIN}" key="${3:-}" previous="${4:-}" settle="${5:-ok}" assets="$XRAY_SHARE_DIR" file="" warning="" rc=0
 
 	CONFIG_TEST_OUTPUT=""
 	CONFIG_REJECTED=0
@@ -270,7 +275,7 @@ xray_config_test() {
 		return 1
 	}
 	# Missing files are staged in RAM; the core must read the candidate set.
-	geodata_ensure "$config.profile" || {
+	geodata_ensure "$config.profile" 0 "$previous" || {
 		CONFIG_TEST_OUTPUT="$GEODATA_ERROR"
 		case "$GEODATA_ERROR" in
 		*'[E:geodata_missing|'*)
@@ -293,7 +298,7 @@ xray_config_test() {
 	[ -z "$GEODATA_FETCHED" ] || { key=""; assets="$GEODATA_TMP_DIR/assets"; }
 	xray_config_test_run "$config" "$bin" "$assets" || rc=$?
 	if [ "$rc" = 0 ]; then
-		if ! geodata_publish || ! geodata_settle ok; then
+		if ! geodata_publish || ! geodata_settle "$settle"; then
 			geodata_settle err
 			CONFIG_TEST_OUTPUT="$GEODATA_ERROR"
 			return 1

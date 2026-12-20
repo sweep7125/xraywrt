@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.3
+
+- When the core rejects a configuration, the error shows its reason instead of a list of deprecation warnings, even for a subscription with many servers.
+- XrayWRT core 0.30.0 or newer is required. Updating from the Updates page or with the install command installs it together with the app. Home warns about an older core without stopping the service.
+- XrayWRT starts, saves and refreshes its pages faster with large lists in Sites and IP addresses (for example a full country list).
+- The warning about a list that refers to other lists (`include:`) names its line in Sites and IP addresses, so lists from one host can be told apart.
+- Restart and Stop finish about a second faster: XrayWRT no longer waits out a full second after the core has already stopped.
+- The Xray core can now be installed and updated on routers with little free memory: when memory is short, the downloaded core is checked on flash instead, and the backup copy of the previous core is kept on flash.
+- Site lines of Sites and IP addresses with `direct` or a server or group now need the standard tags in the configuration (`xwrt-direct`, `xwrt-dns-to-direct`, `xwrt-dns-to-proxy`); XrayWRT no longer guesses the direct exit and the DNS servers.
+- A rule database whose link the provider changed (same file name) is downloaded again when the subscription is updated or a configuration is saved, and replaces the old file only if the core accepts the new configuration with it. Before, the old file was kept and every update was refused (`code ... not found in loaded geodata`); such a router heals on its next subscription update.
+- Lines in Sites and IP addresses that send sites or addresses to a provider's `loopback` outbound (or to a group of them) work: the connection no longer matches the same line again and breaks.
+
 ## 0.2.2
 
 - Checking for updates takes seconds instead of up to a minute: a signed manifest from GitHub itself is used at once, and the manifest and its signature wait at most 10 seconds per source.

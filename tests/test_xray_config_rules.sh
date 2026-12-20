@@ -13,7 +13,11 @@ export XRAY_LOCATION_ASSET="$XRAY_TEST_ASSETS"
 
 proxy_ob='{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"192.0.2.1","port":1080}]}}'
 second_ob='{"tag":"second","protocol":"socks","settings":{"servers":[{"address":"192.0.2.2","port":1080}]}}'
-direct_ob='{"tag":"direct","protocol":"freedom"}'
+direct_ob='{"tag":"xwrt-direct","protocol":"freedom"}'
+# Provider standard: site lines need these DNS servers (dns_routes).
+dns_d='{"address":"192.0.2.53","tag":"xwrt-dns-to-direct"}'
+dns_p='{"address":"192.0.2.54","tag":"xwrt-dns-to-proxy"}'
+tagged_dns='"fakedns",'"$dns_d,$dns_p"
 # gen_rules <mode> <rules text> [extra jq filter]
 gen_rules() {
 	printf '%s\n' "$2" >"$tmpdir/rules.txt"
@@ -57,7 +61,7 @@ selector_routes() (
 )
 
 sniffing='"inbounds":[{"tag":"in","protocol":"socks","listen":"127.0.0.1","port":1081,"sniffing":{"enabled":true,"destOverride":["tls"]}}]'
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},\"outbounds\":[$direct_ob,$proxy_ob,$second_ob],\"routing\":{\"balancers\":[{\"tag\":\"pool\",\"selector\":[\"proxy\",\"second\"]}]},$sniffing}"
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},\"outbounds\":[$direct_ob,$proxy_ob,$second_ob],\"routing\":{\"balancers\":[{\"tag\":\"pool\",\"selector\":[\"proxy\",\"second\"]}]},$sniffing}"
 
 # The site run between address runs must split both consumers in the same order.
 gen_rules fake-ip $'198.51.100.1;80;udp proxy\nfirst.test proxy\n198.51.100.2;80;udp proxy\nsecond.test direct'
@@ -71,16 +75,16 @@ pass 'core and packet policies preserve interleaved run order'
 for mode in fake-ip core; do
  gen_rules "$mode" $'overlap.example;443;udp direct\noverlap.example;443;tcp proxy\nother.example;;udp pool'
  jq -e '[.routing.rules[] | select((.ruleTag // "") | startswith("xraywrt-rule-")) | {domain,port,network,outboundTag,balancerTag}] == [
-  {domain:["domain:overlap.example"],port:"443",network:"udp",outboundTag:"direct",balancerTag:null},
+  {domain:["domain:overlap.example"],port:"443",network:"udp",outboundTag:"xwrt-direct",balancerTag:null},
   {domain:["domain:overlap.example"],port:"443",network:"tcp",outboundTag:"proxy",balancerTag:null},
   {domain:["domain:other.example"],port:null,network:"udp",outboundTag:null,balancerTag:"pool"}]' <<<"$out" >/dev/null || fail "$mode: qualified site tuples: $(own_rules)"
- assert_eq '["fakedns","192.0.2.53"]' "$(dns_servers)" "$mode: qualified sites do not add DNS entries"
+ assert_eq "[$tagged_dns]" "$(dns_servers)" "$mode: qualified sites do not add DNS entries"
  core_test "$mode qualified sites"
 done
 gen_rules fake-ip $'example.com;443;udp proxy\nexample.com direct'
-jq -e '[.[] | {domain,port,network,outboundTag}] == [{domain:["domain:example.com"],port:"443",network:"udp",outboundTag:"proxy"},{domain:["domain:example.com"],port:null,network:null,outboundTag:"direct"}]' <<<"$(own_rules)" >/dev/null || fail 'qualified route precedes unqualified route'
+jq -e '[.[] | {domain,port,network,outboundTag}] == [{domain:["domain:example.com"],port:"443",network:"udp",outboundTag:"proxy"},{domain:["domain:example.com"],port:null,network:null,outboundTag:"xwrt-direct"}]' <<<"$(own_rules)" >/dev/null || fail 'qualified route precedes unqualified route'
 gen_rules fake-ip $'example.com direct\nexample.com;443;udp proxy'
-jq -e '[.[] | .outboundTag] == ["direct","proxy"]' <<<"$(own_rules)" >/dev/null || fail 'an unqualified route stays ahead of a later qualified route'
+jq -e '[.[] | .outboundTag] == ["xwrt-direct","proxy"]' <<<"$(own_rules)" >/dev/null || fail 'an unqualified route stays ahead of a later qualified route'
 gen_rules fake-ip $'domain:example.com core\ndomain:example.com;443;udp proxy\nfull:api.example.com;443;udp proxy'
 jq -e '[.[] | .domain] == [["domain:example.com","full:api.example.com"]]' <<<"$(own_rules)" >/dev/null || fail 'a core site gives way to later qualified lines'
 gen_rules fake-ip 'regexp:^foo;bar$ proxy'
@@ -90,20 +94,20 @@ pass 'My rules: qualified sites use native tuple routing without DNS changes'
 # Interleaved blocks: a change of target starts a new rule and a new DNS entry, in line order.
 for mode in fake-ip core; do
 	gen_rules "$mode" $'a.test direct\nb.test direct\nc.test proxy\nd.test pool\ne.test direct\n# comment\n\nf.test direct'
-	assert_eq '[{"domain":["domain:a.test","domain:b.test"],"outboundTag":"direct","ruleTag":"xraywrt-rule-1"},{"domain":["domain:c.test"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-2"},{"domain":["domain:d.test"],"balancerTag":"pool","ruleTag":"xraywrt-rule-3"},{"domain":["domain:e.test","domain:f.test"],"outboundTag":"direct","ruleTag":"xraywrt-rule-4"}]' "$(own_rules)" "$mode: runs become rules in line order"
+	assert_eq '[{"domain":["domain:a.test","domain:b.test"],"outboundTag":"xwrt-direct","ruleTag":"xraywrt-rule-1"},{"domain":["domain:c.test"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-2"},{"domain":["domain:d.test"],"balancerTag":"pool","ruleTag":"xraywrt-rule-3"},{"domain":["domain:e.test","domain:f.test"],"outboundTag":"xwrt-direct","ruleTag":"xraywrt-rule-4"}]' "$(own_rules)" "$mode: runs become rules in line order"
 	jq -e '[.routing.rules[] | .ruleTag // empty | select(endswith("-service") | not)] == ["xraywrt-rule-1","xraywrt-rule-2","xraywrt-rule-3","xraywrt-rule-4"]' <<<"$out" >/dev/null || fail "$mode: own rules are before the provider's"
 	core_test "$mode interleaved"
 done
 gen_rules fake-ip $'a.test direct\nb.test direct\nc.test proxy\nd.test pool\ne.test direct'
-assert_eq '[{"address":"192.0.2.53","domains":["domain:a.test","domain:b.test"],"skipFallback":true,"finalQuery":true},{"address":"fakedns","domains":["domain:c.test"],"skipFallback":true},{"address":"fakedns","domains":["domain:d.test"],"skipFallback":true},{"address":"192.0.2.53","domains":["domain:e.test"],"skipFallback":true,"finalQuery":true},"fakedns","192.0.2.53"]' "$(dns_servers)" 'fake-ip: one DNS server entry per run, in line order'
+assert_eq '[{"address":"192.0.2.53","tag":"xwrt-dns-to-direct","domains":["domain:a.test","domain:b.test"],"skipFallback":true,"finalQuery":true},{"address":"fakedns","domains":["domain:c.test"],"skipFallback":true},{"address":"192.0.2.54","tag":"xwrt-dns-to-proxy","domains":["domain:c.test"],"skipFallback":true,"finalQuery":true},{"address":"fakedns","domains":["domain:d.test"],"skipFallback":true},{"address":"192.0.2.54","tag":"xwrt-dns-to-proxy","domains":["domain:d.test"],"skipFallback":true,"finalQuery":true},{"address":"192.0.2.53","tag":"xwrt-dns-to-direct","domains":["domain:e.test"],"skipFallback":true,"finalQuery":true},"fakedns",'"$dns_d,$dns_p]" "$(dns_servers)" 'fake-ip: one DNS server entry per run, in line order'
 gen_rules core $'a.test direct\nc.test proxy'
-assert_eq '["fakedns","192.0.2.53"]' "$(dns_servers)" 'core: no DNS copies without FakeDNS sniffing or a classified DNS server'
+assert_eq '[{"address":"192.0.2.53","tag":"xwrt-dns-to-direct","domains":["domain:a.test"],"skipFallback":true,"finalQuery":true},{"address":"192.0.2.54","tag":"xwrt-dns-to-proxy","domains":["domain:c.test"],"skipFallback":true,"finalQuery":true},'"$tagged_dns]" "$(dns_servers)" 'core: copies only to the tagged DNS servers'
 pass 'My rules: runs of sites'
 
 # Model the provider's tagged DoH, including an overlapping FakeDNS domain.
-resolver='{"address":"https://dns.example/dns-query","port":443,"tag":"dns-direct","expectedIPs":["192.0.2.0/24"],"unexpectedIPs":["192.0.2.66"],"queryStrategy":"UseIP"}'
+resolver='{"address":"https://dns.example/dns-query","port":443,"tag":"xwrt-dns-to-direct","expectedIPs":["192.0.2.0/24"],"unexpectedIPs":["192.0.2.66"],"queryStrategy":"UseIP"}'
 fake='{"address":"fakedns","domains":["domain:overlap.example"],"skipFallback":true,"queryStrategy":"UseIP"}'
-src_json "{\"outbounds\":[$direct_ob,$proxy_ob],\"dns\":{\"servers\":[$fake,$resolver]},\"routing\":{\"rules\":[{\"inboundTag\":[\"dns-direct\"],\"outboundTag\":\"direct\"},{\"network\":\"tcp,udp\",\"outboundTag\":\"proxy\"}]},$sniffing}"
+src_json "{\"outbounds\":[$direct_ob,$proxy_ob],\"dns\":{\"servers\":[$fake,$resolver]},\"routing\":{\"rules\":[{\"inboundTag\":[\"xwrt-dns-to-direct\"],\"outboundTag\":\"xwrt-direct\"},{\"network\":\"tcp,udp\",\"outboundTag\":\"proxy\"}]},$sniffing}"
 for mode in fake-ip core; do
  gen_rules "$mode" $'overlap.example;443;udp direct\noverlap.example;443;tcp proxy'
  jq -e --argjson resolver "$resolver" --argjson fake "$fake" '.dns.servers == [$fake, $resolver]' <<<"$out" >/dev/null || fail "$mode: qualified overlap preserves provider DNS"
@@ -113,33 +117,21 @@ for mode in fake-ip core; do
  gen_rules "$mode" 'overlap.example direct'
  jq -e --argjson resolver "$resolver" --argjson fake "$fake" '
   .dns.servers == [($resolver + {domains:["domain:overlap.example"],skipFallback:true,finalQuery:true}), $fake, $resolver]
-  and any(.routing.rules[]; .inboundTag == ["dns-direct"] and .outboundTag == "direct")
+  and any(.routing.rules[]; .inboundTag == ["xwrt-dns-to-direct"] and .outboundTag == "xwrt-direct")
  ' <<<"$out" >/dev/null || fail "$mode: tagged resolver policy kept, DNS selection ends after the match"
  core_test "$mode tagged direct DoH"
 done
 pass 'My rules: direct DNS keeps provider policy without FakeDNS fallback'
 
-# A resolver sharing the provider DNS tag must follow the provider route.
-src_json "{\"outbounds\":[$direct_ob,$proxy_ob],\"dns\":{\"tag\":\"dns-direct\",\"servers\":[$fake,$resolver]},\"routing\":{\"rules\":[{\"inboundTag\":[\"dns-direct\"],\"outboundTag\":\"direct\"},{\"network\":\"tcp,udp\",\"outboundTag\":\"proxy\"}]},$sniffing}"
-for mode in fake-ip core; do
- gen_rules "$mode" 'overlap.example direct'
- jq -e --argjson resolver "$resolver" --argjson fake "$fake" '
-  .dns.servers == [($resolver + {tag:"dns-direct",domains:["domain:overlap.example"],skipFallback:true,finalQuery:true}), $fake, $resolver]
-  and any(.routing.rules[]; .inboundTag == ["dns-direct"] and .outboundTag == "direct")
- ' <<<"$out" >/dev/null || fail "$mode: shared resolver tag follows provider DNS route without changing provider records"
- core_test "$mode shared DNS tag"
-done
-pass 'My rules: shared DNS tag follows provider route'
-
 # Restore the common source for the remaining tests.
 # Selector mechanics use non-overriding sniffing; overriding behavior has separate tests.
 sniffing='"inbounds":[{"tag":"in","protocol":"socks","listen":"127.0.0.1","port":1081,"sniffing":{"enabled":true,"destOverride":["tls"],"routeOnly":true}}]'
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},\"outbounds\":[$direct_ob,$proxy_ob,$second_ob],\"routing\":{\"balancers\":[{\"tag\":\"pool\",\"selector\":[\"proxy\",\"second\"]}]},$sniffing}"
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},\"outbounds\":[$direct_ob,$proxy_ob,$second_ob],\"routing\":{\"balancers\":[{\"tag\":\"pool\",\"selector\":[\"proxy\",\"second\"]}]},$sniffing}"
 
 # The target decides the rule; core makes none, so a later line of the name applies.
 gen_rules fake-ip $'a.test core\nb.test core\nc.test proxy\na.test direct'
-assert_eq '[{"domain":["domain:c.test"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-2"},{"domain":["domain:a.test"],"outboundTag":"direct","ruleTag":"xraywrt-rule-3"}]' "$(own_rules)" 'core: no routing rule, a later direct line of the name has its rule'
-assert_eq '[{"address":"fakedns","domains":["domain:a.test","domain:b.test"],"skipFallback":true},{"address":"fakedns","domains":["domain:c.test"],"skipFallback":true},{"address":"192.0.2.53","domains":["domain:a.test"],"skipFallback":true,"finalQuery":true},"fakedns","192.0.2.53"]' "$(dns_servers)" 'core and a tag are fake-IP names'
+assert_eq '[{"domain":["domain:c.test"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-2"},{"domain":["domain:a.test"],"outboundTag":"xwrt-direct","ruleTag":"xraywrt-rule-3"}]' "$(own_rules)" 'core: no routing rule, a later direct line of the name has its rule'
+assert_eq '[{"address":"fakedns","domains":["domain:a.test","domain:b.test"],"skipFallback":true},{"address":"fakedns","domains":["domain:c.test"],"skipFallback":true},{"address":"192.0.2.54","tag":"xwrt-dns-to-proxy","domains":["domain:c.test"],"skipFallback":true,"finalQuery":true},{"address":"192.0.2.53","tag":"xwrt-dns-to-direct","domains":["domain:a.test"],"skipFallback":true,"finalQuery":true},"fakedns",'"$dns_d,$dns_p]" "$(dns_servers)" 'core and a tag are fake-IP names'
 prof_has 'fake-domains 3'
 prof_has 'direct-domains 1'
 pass 'My rules: core target'
@@ -184,6 +176,27 @@ for mode in fake-ip core; do
  core_test "$mode all-port shadow"
 done
 
+
+# Shadows off the path of every named row (192.0.2.0/24, the IPv6 one) change no rule; those above or below it cut ports.
+gen_rules core $'10.0.0.0/8;443;tcp core\n10.1.2.0/24;80 core\n192.0.2.0/24;443 direct\n2001:db8::/32;53;udp core\n10.1.0.0/16;;tcp proxy\n10.1.2.3;80-90 second\n192.0.2.7 core\n198.51.100.0/24;443 proxy'
+assert_eq '[{"ip":["10.1.0.0/23","10.1.3.0/24","10.1.4.0/22","10.1.8.0/21","10.1.16.0/20","10.1.32.0/19","10.1.64.0/18","10.1.128.0/17"],"port":"0-442,444-65535","network":"tcp","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-4"},{"ip":["10.1.2.0/24"],"port":"0-79,81-442,444-65535","network":"tcp","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-4-2"},{"ip":["10.1.2.3"],"port":"81-90","network":"tcp","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"second","ruleTag":"xraywrt-rule-5"},{"ip":["10.1.2.3"],"port":"81-90","network":"udp","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"second","ruleTag":"xraywrt-rule-5-2"},{"ip":["198.51.100.0/24"],"port":"443","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-7"}]' "$(own_rules)" 'shadows on and off the path of named rows'
+core_test 'shadows on and off the path of named rows'
+pass 'My rules: only shadows on the path of a named row cut it'
+
+# A direct list claims rows only of a later named run that can have addresses: a list of
+# sites has none; a list with an IPv6 row (its first ':' where full: has it) or a typed address has.
+printf '%s\n' 2001:db8::1 9.9.9.9 >"$tmpdir/direct-list.txt"
+printf '%s\n' domain:a.example full:b.example >"$tmpdir/site-list.txt"
+printf '%s\n' full:c.example 2001:db8::1 2001:db8::2 >"$tmpdir/mixed-list.txt"
+remote="{\"https://list.test/direct\": \"$tmpdir/direct-list.txt\", \"https://list.test/sites\": \"$tmpdir/site-list.txt\", \"https://list.test/mixed\": \"$tmpdir/mixed-list.txt\"}"
+sites_rule='{"domain":["domain:a.example","full:b.example"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-3"}'
+gen_rules core $'https://list.test/direct direct\nhttps://list.test/sites proxy' ".rules_remote = $remote"
+assert_eq "[$sites_rule]" "$(own_rules)" 'a direct list before a list of sites'
+gen_rules core $'https://list.test/direct direct\nhttps://list.test/sites proxy\nhttps://list.test/mixed proxy' ".rules_remote = $remote"
+assert_eq "[$sites_rule"',{"ip":["2001:db8::2"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-4"},{"domain":["full:c.example"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-5"}]' "$(own_rules)" 'a later list with addresses loses those of the direct list'
+gen_rules core $'https://list.test/direct direct\nhttps://list.test/sites proxy\n9.9.9.9 second' ".rules_remote = $remote"
+assert_eq "[$sites_rule]" "$(own_rules)" 'a later typed address of the direct list is claimed'
+pass 'My rules: a direct list is read for later named addresses only'
 
 # A tag gets IP rules for plain and scoped rows; direct and core need no outbound.
 cat >"$tmpdir/cache.txt" <<'EOF'
@@ -241,33 +254,33 @@ prof_has 'warn My rules: line 4 "not a rule at all" ignored'
 prof_has 'warn My rules: line 5 "c.test proxy extra" ignored'
 prof_has 'warn My rules: line 8 "1.2.3.0/33 core" ignored'
 prof_has 'warn My rules: the targets gone, other cannot be used, their lines are skipped; use a server or group from the subscription, or direct'
-assert_eq '[{"domain":["domain:a.test"],"outboundTag":"direct","ruleTag":"xraywrt-rule-1"}]' "$(own_rules)" 'only valid explicit routes are emitted'
+assert_eq '[{"domain":["domain:a.test"],"outboundTag":"xwrt-direct","ruleTag":"xraywrt-rule-1"}]' "$(own_rules)" 'only valid explicit routes are emitted'
 pass 'My rules: bad lines and unknown targets'
 
-# direct and core are reserved targets: a provider tag of that name is no target; a tag direct is the direct exit.
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},\"outbounds\":[{\"tag\":\"wan\",\"protocol\":\"freedom\"},{\"tag\":\"direct\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"10.0.0.9\",\"port\":443,\"users\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"encryption\":\"none\"}]}]}},{\"tag\":\"core\",\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"192.0.2.8\",\"port\":1}]}},$proxy_ob],\"routing\":{\"balancers\":[{\"tag\":\"core\",\"selector\":[\"proxy\"]}]},$sniffing}"
+# direct and core are reserved targets: a provider tag of that name is no target, nor the direct exit.
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},\"outbounds\":[$direct_ob,{\"tag\":\"direct\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"10.0.0.9\",\"port\":443,\"users\":[{\"id\":\"11111111-1111-1111-1111-111111111111\",\"encryption\":\"none\"}]}]}},{\"tag\":\"core\",\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"192.0.2.8\",\"port\":1}]}},$proxy_ob],\"routing\":{\"balancers\":[{\"tag\":\"core\",\"selector\":[\"proxy\"]}]},$sniffing}"
 gen_rules fake-ip $'example.com direct\nexample.org core\nexample.net proxy'
-assert_eq '[{"domain":["domain:example.com"],"outboundTag":"direct","ruleTag":"xraywrt-rule-1"},{"domain":["domain:example.net"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-3"}]' "$(own_rules)" 'tag direct is the exit; core is no tag'
+assert_eq '[{"domain":["domain:example.com"],"outboundTag":"xwrt-direct","ruleTag":"xraywrt-rule-1"},{"domain":["domain:example.net"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-3"}]' "$(own_rules)" 'a tag direct is no target or exit; core is no tag'
 prof_has 'rules-target proxy'
 prof_lacks 'rules-target direct'
 prof_lacks 'rules-target core'
 prof_has 'rules-reserved direct'
 prof_has 'rules-reserved core'
 core_test 'reserved tags'
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},\"outbounds\":[$direct_ob,$proxy_ob]}"
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},\"outbounds\":[$direct_ob,$proxy_ob]}"
 gen_rules fake-ip 'example.com direct'
 prof_lacks 'rules-reserved direct'
 pass 'My rules: reserved targets'
 
 # A null inbound is the provider's mistake for Xray to reject: a named-address rule must not crash on it.
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},\"outbounds\":[$direct_ob,$proxy_ob],\"inbounds\":[null]}"
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},\"outbounds\":[$direct_ob,$proxy_ob],\"inbounds\":[null]}"
 gen_rules fake-ip '1.2.3.4 proxy'
 assert_eq '["xraywrt-rule-1"]' "$(own_rules | jq -c '[.[].ruleTag]')" 'named-address rule with a null inbound'
 pass 'My rules: null inbound'
 
 # Inbound scope, packet fallback and per-run expansion limits.
-wan_outbounds='"outbounds":[{"tag":"wan","protocol":"freedom"},'"$proxy_ob"']'
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},$wan_outbounds}"
+wan_outbounds='"outbounds":['"$direct_ob,$proxy_ob"']'
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},$wan_outbounds}"
 for mode in fake-ip core; do
  gen_rules "$mode" $'resolver.test;443 proxy\nunqualified.test proxy'
  jq -e '[.routing.rules[] | select((.ruleTag // "") | startswith("xraywrt-rule-")) | .inboundTag] == [["xraywrt-tproxy4","xraywrt-tproxy6"],null]' <<<"$out" >/dev/null || fail "$mode qualified site inbound scope"
@@ -289,6 +302,23 @@ printf '%s\n' 'https://list.test/large;443;udp proxy' >"$tmpdir/rules.txt"
 printf 'proxy\n' | xraywrt-json rules packet-addresses "$tmpdir/rules.txt" "$tmpdir/remote.json" >"$tmpdir/packet"
 assert_true 'oversized-only policy disables legacy fallback' test -s "$tmpdir/packet"
 pass 'oversized named run skipped by both renderers'
+printf '%s\n' 'https://list.test/large proxy' >"$tmpdir/rules.txt"
+printf 'proxy\n' | xraywrt-json rules packet-addresses "$tmpdir/rules.txt" "$tmpdir/remote.json" >"$tmpdir/packet"
+grep -q '^# skipped oversized run$' "$tmpdir/packet" || fail 'a list of 10001 rows alone must be skipped'
+head -10000 "$tmpdir/large" >"$tmpdir/exact"
+printf '{"https://list.test/large":"%s/exact"}\n' "$tmpdir" >"$tmpdir/exact.json"
+printf 'proxy\n' | xraywrt-json rules packet-addresses "$tmpdir/rules.txt" "$tmpdir/exact.json" >"$tmpdir/packet"
+assert_eq '' "$(cat "$tmpdir/packet")" 'a list of exactly 10000 rows is not skipped'
+pass 'packet-addresses limit boundary'
+printf '{damaged' >"$tmpdir/damaged.json"
+printf '%s\n' '203.0.113.1 proxy' >"$tmpdir/rules.txt"
+for runtime in damaged missing; do
+ printf 'proxy\n' | xraywrt-json rules packet-addresses "$tmpdir/rules.txt" "$tmpdir/remote.json" "$tmpdir/$runtime.json" >"$tmpdir/packet" || fail "nothing to do must not read a $runtime runtime config"
+ assert_eq '' "$(cat "$tmpdir/packet")" "nothing to do with a $runtime runtime config"
+done
+printf '%s\n' '203.0.113.1;443;udp proxy' >"$tmpdir/rules.txt"
+if printf 'proxy\n' | xraywrt-json rules packet-addresses "$tmpdir/rules.txt" "$tmpdir/remote.json" "$tmpdir/damaged.json" >/dev/null 2>&1; then fail 'ports need sniffing: a damaged runtime config must fail'; fi
+pass 'packet-addresses reads the runtime config only when needed'
 printf '%s\n' 'https://list.test/large;443;udp proxy' 'https://list.test/large;443;udp direct' >"$tmpdir/rules.txt"
 printf 'proxy\n' | xraywrt-json rules packet-addresses "$tmpdir/rules.txt" "$tmpdir/remote.json" >"$tmpdir/packet"
 grep -q '^direct;ip;10.0.0.1;443;udp$' "$tmpdir/packet" || fail 'skipped URL must not claim later direct URL'
@@ -312,14 +342,14 @@ gen "$tmpdir/src.json" ".rules_file = \"$tmpdir/rules.txt\""
 jq -e '[.routing.rules[] | select(.outboundTag == "proxy" and (.ip // [] | index("203.0.113.7"))) | .inboundTag[]?] | (index("resolver-dedicated") != null and index("provider-dns") != null and index("provider-listener") != null)' <<<"$out" >/dev/null || fail 'carved bare route keeps resolver, internal and provider tags'
 pass 'carved bare route keeps explicit resolver tags'
 
-src_json '{"dns":{"servers":["fakedns","192.0.2.53"]},"inbounds":[{"tag":"provider","protocol":"socks","port":1081,"sniffing":{"enabled":true,"destOverride":["http","tls"]}}],'"$wan_outbounds}"
+src_json '{"dns":{"servers":['"$tagged_dns"']},"inbounds":[{"tag":"provider","protocol":"socks","port":1081,"sniffing":{"enabled":true,"destOverride":["http","tls"]}}],'"$wan_outbounds}"
 printf '%s\n' '203.0.113.8;443;tcp proxy' '203.0.113.9;443;udp proxy' >"$tmpdir/rules.txt"
 gen "$tmpdir/src.json" ".rules_file = \"$tmpdir/rules.txt\""
 jq -e '[.routing.rules[] | select(.outboundTag == "proxy") | .ip[]?] | (index("203.0.113.8") == null and index("203.0.113.9") != null)' <<<"$out" >/dev/null || fail 'sniff-overridden named TCP skipped, safe UDP retained'
 prof_has 'warn My rules: qualified named address selectors incompatible with sniffing are skipped'
 pass 'sniff-overridden named TCP skipped, safe UDP retained'
 # Uppercase overrides and partially filtered cached URLs must leave fallback tuples eligible.
-src_json '{"dns":{"servers":["fakedns","192.0.2.53"]},"inbounds":[{"tag":"provider","protocol":"socks","port":1081,"sniffing":{"enabled":true,"destOverride":["TLS"]}}],'"$wan_outbounds}"
+src_json '{"dns":{"servers":['"$tagged_dns"']},"inbounds":[{"tag":"provider","protocol":"socks","port":1081,"sniffing":{"enabled":true,"destOverride":["TLS"]}}],'"$wan_outbounds}"
 printf '203.0.113.10\n' >"$tmpdir/mixed-tcp"
 printf '203.0.113.11\n' >"$tmpdir/mixed-udp"
 printf '%s\n' 'https://list.test/tcp;443;tcp proxy' 'https://list.test/udp;443;udp proxy' 'https://list.test/tcp;443;tcp direct' >"$tmpdir/rules.txt"
@@ -362,7 +392,7 @@ pass 'URL selector reads deduplicated per run'
 gen_rules core 'recognized.example direct'
 prof_has 'sniff tls'
 prof_lacks 'warn direct domains ignored: the provider config has no sniffing'
-jq -e '[.routing.rules[] | select(.outboundTag == "wan") | .domain[]?] | index("domain:recognized.example") != null' <<<"$out" >/dev/null || fail 'uppercase TLS recognizes bare direct site'
+jq -e '[.routing.rules[] | select(.outboundTag == "xwrt-direct") | .domain[]?] | index("domain:recognized.example") != null' <<<"$out" >/dev/null || fail 'uppercase TLS recognizes bare direct site'
 jq -e '[.inbounds[] | select(.tag == "provider") | .sniffing.destOverride] == [["TLS"]]' <<<"$out" >/dev/null || fail 'provider sniffing is unchanged'
 pass 'uppercase sniff profile recognizes direct sites without mutating provider'
 
@@ -387,7 +417,7 @@ pass 'unique cap boundary and early stop'
 
 # Fetched lists may hold sites (lists.sh lists_site_rows): each acts as if typed on
 # the link's line, after the list's addresses.
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},\"outbounds\":[$direct_ob,$proxy_ob],$sniffing}"
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},\"outbounds\":[$direct_ob,$proxy_ob],$sniffing}"
 printf '%s\n' 203.0.113.5 'domain:example.com' 'full:www.example.org' 'keyword:video' 'regexp:^cdn[0-9]+\.example$' '2001:db8::/32' 'geosite:youtube' 'not a site' >"$tmpdir/sites.txt"
 printf '%s\n' 203.0.113.5 '2001:db8::/32' >"$tmpdir/addrs.txt"
 printf '%s\n' 'domain:direct.example' >"$tmpdir/direct-sites.txt"
@@ -444,7 +474,8 @@ printf '%s\n' 'https://user@list.test:8443/inc proxy' 'https://user@list.test:84
 gen "$tmpdir/src.json" ".mode_override = true | .mode = \"fake-ip\" | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {\"https://user@list.test:8443/inc\": \"$tmpdir/inc.txt\", \"https://list.test/sites\": \"$tmpdir/sites.txt\"}"
 assert_eq 0 "$rc" "include rows: $errtxt"
 assert_eq 1 "$(grep -c 'rules_list_include' <<<"$prof")" 'one include warning per list'
-prof_has 'warn The list from list.test refers to other lists (include:). They are not read, so the list is incomplete.'
+prof_has 'warn The list on line 1 (list.test) refers to other lists (include:). They are not read, so the list is incomplete.'
+assert_true 'the warning carries the line and the host for the page' grep -qF ' [E:rules_list_include|1|list.test]' <<<"$prof"
 assert_false 'include rows reach neither rules nor DNS' grep -q 'include\|other' <<<"$(jq -c '.routing, .dns' <<<"$out")"
 assert_eq '["domain:example.com","domain:example.com"]' "$(own_rules | jq -c '[.[] | select(.outboundTag == "proxy") | .domain[]?] | map(select(. == "domain:example.com"))')" 'the rows of the list itself are applied, and the same row of the next list'
 core_test 'include rows'
@@ -455,11 +486,11 @@ pass 'My rules: include rows warn once per list'
 
 # Sites are written as typed (group_rule_runs): subdomains, full: rows, repeats
 # and later lines of a site with another target all stay.
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},\"outbounds\":[$direct_ob,$proxy_ob,$second_ob],$sniffing}"
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},\"outbounds\":[$direct_ob,$proxy_ob,$second_ob],$sniffing}"
 domains() { own_rules | jq -c '[.[] | [.outboundTag // "-", .domain]]'; }
 gen_rules fake-ip $'example.com proxy\na.example.com proxy\nfull:example.com proxy\nexample.com proxy\nexample.com direct'
-assert_eq '[["proxy",["domain:example.com","domain:a.example.com","full:example.com","domain:example.com"]],["direct",["domain:example.com"]]]' "$(domains)" 'subdomains, full rows, a repeat and a later target stay'
-assert_eq '[{"address":"fakedns","domains":["domain:example.com","domain:a.example.com","full:example.com","domain:example.com"],"skipFallback":true},{"address":"192.0.2.53","domains":["domain:example.com"],"skipFallback":true,"finalQuery":true},"fakedns","192.0.2.53"]' "$(dns_servers)" 'and get DNS copies'
+assert_eq '[["proxy",["domain:example.com","domain:a.example.com","full:example.com","domain:example.com"]],["xwrt-direct",["domain:example.com"]]]' "$(domains)" 'subdomains, full rows, a repeat and a later target stay'
+assert_eq '[{"address":"fakedns","domains":["domain:example.com","domain:a.example.com","full:example.com","domain:example.com"],"skipFallback":true},{"address":"192.0.2.54","tag":"xwrt-dns-to-proxy","domains":["domain:example.com","domain:a.example.com","full:example.com","domain:example.com"],"skipFallback":true,"finalQuery":true},{"address":"192.0.2.53","tag":"xwrt-dns-to-direct","domains":["domain:example.com"],"skipFallback":true,"finalQuery":true},"fakedns",'"$dns_d,$dns_p]" "$(dns_servers)" 'and get DNS copies'
 # Every ordered pair of targets of one site generates a config the core accepts.
 for mode in fake-ip core; do for first in core direct proxy; do for second in core direct proxy second; do
 	[ "$first" != "$second" ] || continue
@@ -524,7 +555,7 @@ awk 'BEGIN { for (i = 0; i < 15000; i++) printf "domain:d%d.ru\n", i }' >"$tmpdi
 awk 'BEGIN { for (i = 0; i < 8000; i++) printf "domain:p%d.com\n", i }' >"$tmpdir/proxy.txt"
 printf '%s\n' 'https://list.test/direct direct' 'https://list.test/proxy proxy' >"$tmpdir/rules.txt"
 printf '{"https://list.test/direct": "%s", "https://list.test/proxy": "%s"}\n' "$tmpdir/direct.txt" "$tmpdir/proxy.txt" >"$tmpdir/remote.json"
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},\"outbounds\":[$proxy_ob],$sniffing}"
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},\"outbounds\":[$proxy_ob],$sniffing}"
 gen "$tmpdir/src.json" ".mode_override = true | .mode = \"fake-ip\" | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = $(cat "$tmpdir/remote.json")"
 assert_eq 0 "$rc" "skipped direct list: $errtxt"
 prof_has 'skip-direct 1'
@@ -535,7 +566,7 @@ pass 'My rules: a big list is bounded'
 # Caches come from lists.sh lists_site_rows: it keeps as many site rows as
 # list_sites reads (FAKE_LIMIT and one more), so the cut is the same.
 # Exact repeats count toward the limit.
-src_json "{\"dns\":{\"servers\":[\"fakedns\",\"192.0.2.53\"]},\"outbounds\":[$direct_ob,$proxy_ob],$sniffing}"
+src_json "{\"dns\":{\"servers\":[$tagged_dns]},\"outbounds\":[$direct_ob,$proxy_ob],$sniffing}"
 site_rows() (load_modules constants.sh lists.sh; lists_site_rows "$1")
 list_limit=$(sed -n 's/^RULES_SITES_LIMIT="\(.*\)"$/\1/p' "$XRAYWRT_LIB_DIR/constants.sh")
 {
@@ -564,14 +595,18 @@ gen "$tmpdir/src.json" ".mode_override = true | .mode = \"fake-ip\" | .rules_fil
 assert_eq 0 "$rc" "damaged cache: $errtxt"
 assert_eq '[["proxy",["domain:-odd-.example","full:1234","keyword:ok","domain:fine.example"]]]' "$(domains)" 'only rows of host name characters apply'
 core_test 'damaged cache'
+# An address row is read up to a NUL, as the old regexp did.
+printf '1.2.3.4/24\000x\n5.6.7.8\000x/24\n' >"$tmpdir/damaged.txt"
+gen "$tmpdir/src.json" ".mode_override = true | .mode = \"fake-ip\" | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {\"https://list.test/damaged\": \"$tmpdir/damaged.txt\"}"
+assert_eq '["1.2.3.4/24","5.6.7.8"]' "$(own_rules | jq -c '.[0].ip')" 'damaged cache: address rows with NUL'
 pass 'My rules: list caches as lists.sh writes them'
 
 # Core without sniffing ignores direct sites: a later line of the same site applies.
-src_json "{\"dns\":{\"servers\":[{\"address\":\"192.0.2.53\",\"tag\":\"xwrt-dns-to-proxy\"}]},\"outbounds\":[$direct_ob,$proxy_ob]}"
+src_json "{\"dns\":{\"servers\":[{\"address\":\"192.0.2.53\",\"tag\":\"xwrt-dns-to-proxy\"},$dns_d]},\"outbounds\":[$direct_ob,$proxy_ob]}"
 gen_rules core $'example.com direct\nexample.com proxy'
 prof_has 'warn direct domains ignored: the provider config has no sniffing'
 assert_eq '[["proxy",["domain:example.com"]]]' "$(domains)" 'a later line of an ignored direct site keeps its rule'
-assert_eq '[{"address":"192.0.2.53","tag":"xwrt-dns-to-proxy","domains":["domain:example.com"],"skipFallback":true,"finalQuery":true},{"address":"192.0.2.53","tag":"xwrt-dns-to-proxy"}]' "$(dns_servers)" 'and its proxy-DNS copy'
+assert_eq '[{"address":"192.0.2.53","tag":"xwrt-dns-to-proxy","domains":["domain:example.com"],"skipFallback":true,"finalQuery":true},{"address":"192.0.2.53","tag":"xwrt-dns-to-proxy"},'"$dns_d]" "$(dns_servers)" 'and its proxy-DNS copy'
 # They still end an address run, in the config and the packet policy alike.
 awk 'BEGIN { for (i = 0; i < 6000; i++) printf "10.0.%d.%d\n", int(i / 256), i % 256 }' >"$tmpdir/half.txt"
 printf '%s\n' 'https://list.test/half proxy' 'x.example direct' 'https://list.test/half;443 proxy' >"$tmpdir/rules.txt"
@@ -580,3 +615,28 @@ gen "$tmpdir/src.json" ".mode_override = true | .mode = \"core\" | .rules_file =
 assert_eq 2 "$(own_rules | jq '[.[] | select(.ip)] | length')" 'two runs of 6000 addresses apply'
 assert_eq 12000 "$(printf 'proxy\n' | xraywrt-json rules packet-addresses "$tmpdir/rules.txt" "$tmpdir/remote.json" "$tmpdir/out.json" | wc -l)" 'the packet policy has the same two runs'
 pass 'My rules: direct sites ignored without sniffing take no later line'
+
+# A loopback outbound routes its flows again under its inboundTag: My rules without an
+# inboundTag of their own get the tagged inbounds and DNS tags, never the loopback's.
+loop_ob='{"tag":"loop","protocol":"Loopback","settings":{"inboundTag":"re-loop"}}'
+loop_src() { src_json "{\"dns\":{$1\"servers\":[$tagged_dns]},\"outbounds\":[$direct_ob,$proxy_ob,$loop_ob],\"routing\":{\"balancers\":[{\"tag\":\"pool\",\"selector\":[\"loop\"]}],\"rules\":[{\"inboundTag\":[\"re-loop\"],\"outboundTag\":\"proxy\"}]},$sniffing}"; }
+mine() { jq -c '[.routing.rules[] | select((.ruleTag // "") | startswith("xraywrt-rule-")) | {inboundTag, to: (.outboundTag // .balancerTag), port}]' <<<"$out"; }
+rules_text=$'a.test loop\nb.test pool\n198.51.100.1 loop\n198.51.100.2;443;tcp loop\nc.test;443 pool'
+loop_src ''
+gen_rules fake-ip "$rules_text"
+sources='["in","xraywrt-tproxy4","xraywrt-tproxy6","xraywrt-fakeip-direct","xraywrt-fakeip-direct6","xraywrt-dns-in","xwrt-dns-to-proxy","xwrt-dns-to-direct"]'
+tproxy='["xraywrt-tproxy4","xraywrt-tproxy6"]'
+assert_eq "[{\"inboundTag\":$sources,\"to\":\"loop\",\"port\":null},{\"inboundTag\":$sources,\"to\":\"pool\",\"port\":null},{\"inboundTag\":$sources,\"to\":\"loop\",\"port\":null},{\"inboundTag\":$tproxy,\"to\":\"loop\",\"port\":\"443\"},{\"inboundTag\":$tproxy,\"to\":\"pool\",\"port\":\"443\"}]" "$(mine)" 'loopback: sites, a group and addresses skip the loopback inbound'
+assert_eq '{"inboundTag":["re-loop"],"outboundTag":"proxy"}' "$(jq -c '.routing.rules[-1]' <<<"$out")" 'loopback: the provider rule is kept'
+core_test 'loopback: sources'
+# The DNS client's tag is a source too; without the loopback nothing changes.
+loop_src '"tag":"dns-client",'
+gen_rules fake-ip "$rules_text"
+assert_eq "[\"dns-client\",${sources#[}" "$(mine | jq -c '.[0].inboundTag')" 'loopback: the DNS tag is a source'
+cp "$tmpdir/out.json" "$tmpdir/with-loop.json"
+socks_loop='{"tag":"loop","protocol":"socks","settings":{"servers":[{"address":"192.0.2.3","port":1080}]}}'
+src_json "$(jq -c --argjson ob "$socks_loop" '.outbounds[2] = $ob' "$tmpdir/src.json")"
+gen_rules fake-ip "$rules_text"
+assert_eq "[{\"inboundTag\":null,\"to\":\"loop\",\"port\":null},{\"inboundTag\":null,\"to\":\"pool\",\"port\":null},{\"inboundTag\":null,\"to\":\"loop\",\"port\":null},{\"inboundTag\":$tproxy,\"to\":\"loop\",\"port\":\"443\"},{\"inboundTag\":$tproxy,\"to\":\"pool\",\"port\":\"443\"}]" "$(mine)" 'no loopback: My rules keep no inboundTag'
+assert_eq "$(jq -c '.routing.rules[] |= del(select((.ruleTag // "") | startswith("xraywrt-rule-")) | select(.port == null) | .inboundTag) | .routing' "$tmpdir/with-loop.json")" "$(jq -c .routing <<<"$out")" 'no loopback: the other rules are the same'
+pass 'My rules: flows a loopback routes again skip them'

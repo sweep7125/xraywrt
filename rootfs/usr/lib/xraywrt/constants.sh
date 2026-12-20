@@ -40,7 +40,7 @@ NET_FP_FILE="$PKG_STATE_DIR/net.fp"
 
 # Spec 4.5: "core" = the xraywrt-core package from the separate core releases.
 CORE_PACKAGE="xraywrt-core"
-MIN_CORE="0.29.0-r1"
+MIN_CORE="0.30.0-r1"
 XRAYWRT_RELEASE_REPO="${XRAYWRT_RELEASE_REPO:-sweep7125/xraywrt}"
 UPDATE_BRANCH="${XRAYWRT_UPDATE_BRANCH:-updates}"
 UPDATE_KEYS=/usr/share/xraywrt/keys
@@ -61,6 +61,9 @@ CORE_ASSET_MAX_BYTES="67108864"
 
 XRAY_DIR="/opt/xraywrt"
 XRAY_BIN="$XRAY_DIR/bin/xray"
+# Core update staging on flash when RAM is short (core_pkg_update): the unpacked
+# candidate and the rollback copy old.apk, as in $CORE_TMP_DIR.
+CORE_FLASH_STAGE_DIR="$XRAY_DIR/.stage"
 XRAY_CONFIG="$XRAY_DIR/config.json"
 XRAY_CONFIG_BACKUP="$XRAY_DIR/config.json.bak"
 # The packaged config.json as a fresh install has it; the user's copy above is a conffile.

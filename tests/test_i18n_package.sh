@@ -53,6 +53,8 @@ for name in "${defaults[@]}"; do
  GEODATA_TRANSIENT | CONFIG_REJECTED) ;;
  # Set only around the install of a first link; an inherited value only makes the generator stricter.
  SUBSCRIPTION_INSTALLING) ;;
+ # Set only around the install of a switch; an inherited value only skips the geodata link check.
+ SUBSCRIPTION_SWITCHING) ;;
  # http_fetch resets FETCH_HDR before subscription metadata is read.
  FETCH_HDR) ;;
  # route_state_read clears both before reading the saved route state.

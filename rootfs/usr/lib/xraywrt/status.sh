@@ -146,12 +146,19 @@ status_profile_records() {
 	sed -En '/^(profile|profile-pinned|mode-source|fake-enabled|fake-domains|direct-domains|sniff|geodata-ref) /p; s/^(geodata [^ ]*) .*/\1/p' "$PROFILE_FILE"
 }
 
-# Check the local catalog without waiting for Xray's live API.
+# Check the local catalog without waiting for Xray's live API. The generator
+# records the answer; a profile written before that record parses the config.
 status_has_balancers() {
 	[ "${1:-}" = true ] || return 1
-	if grep -q '"balancers"' "$RUNTIME_CONFIG" 2>/dev/null && xraywrt-json balancers has-choice "$RUNTIME_CONFIG" 2>/dev/null; then
-		return 0
-	fi
+	case "$(profile_get balancer-choice)" in
+	1) return 0 ;;
+	0) ;;
+	*)
+		if grep -q '"balancers"' "$RUNTIME_CONFIG" 2>/dev/null && xraywrt-json balancers has-choice "$RUNTIME_CONFIG" 2>/dev/null; then
+			return 0
+		fi
+		;;
+	esac
 	[ -n "$(settings_balancer_overrides 2>/dev/null)" ]
 }
 
@@ -240,6 +247,8 @@ profile_json() {
 		set -- --arg sniff_skipped_targets "$(profile_entries rules-sniff-skipped-target)" \
 			--arg targets "$(lists_rule_targets)" --arg reserved "$(profile_entries rules-reserved)"
 	fi
+	# Fixed tag names only, so not hidden with the configuration.
+	set -- "$@" --arg site_tag_warnings "$(profile_entries warn | grep -E '\[E:(rules_(direct|proxy)_tags\||direct_missing\])')"
 	xraywrt-json build profile "$@" \
 		--arg mode "$POLICY_MODE" --arg locked "${PROVIDER_LOCKS:-}" --arg records "$(status_profile_records)" --arg dns "$DNS_MODE" \
 		--arg provider "$(settings_provider_entries)" \

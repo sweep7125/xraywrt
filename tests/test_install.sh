@@ -656,7 +656,7 @@ pass "no core asset: instruction, package kept, service disabled"
  chmod +x "$tmpdir/init-xraywrt"
  resolve_language() { echo en; }
  install_packages() { :; }
- pkg_version() { echo 0.29.0-r1; }
+ pkg_version() { echo 0.30.0-r1; }
  apk() { echo '='; }
  for case in missing core stray; do
   rm -f "$tmpdir/core.calls" "$tmpdir/core-core"
@@ -686,14 +686,14 @@ pass "core package installed and updated through core-update"
  : >"$tmpdir/fresh-old.calls"
  out="$(do_install 2>&1)" && fail "fresh install with old managed core must fail"
  assert_eq $'app\ncore-update' "$(cat "$tmpdir/fresh-old.calls")" "old core leaves fresh app installed and service disabled"
- [[ "$out" == *"XrayWRT is installed, but Xray core 0.29.0-r1 or newer is required; the service was not enabled"* ]] || fail "partial install message: $out"
+ [[ "$out" == *"XrayWRT is installed, but Xray core 0.30.0-r1 or newer is required; the service was not enabled"* ]] || fail "partial install message: $out"
 )
 pass "fresh install rejects old managed core before enabling service"
 
 (
  resolve_language() { echo en; }
  pkg_installed() { return 0; }
- pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo "${core_version_case:-0.29.0-r1}"; else echo "${app_version_case:-0.2.1-r1}"; fi; }
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo "${core_version_case:-0.30.0-r1}"; else echo "${app_version_case:-0.2.1-r1}"; fi; }
  apk() { [ "$3" = "$4" ] && echo '=' || echo '<'; }
  install_packages() { echo app >>"$tmpdir/upgrade-order"; }
  XRAYWRT_BIN="$tmpdir/upgrade-core"
@@ -734,7 +734,7 @@ pass "upgrade updates managed core before the app"
 (
  resolve_language() { echo en; }
  apk() { [ "$3" = "$4" ] && echo '=' || echo '<'; }
- pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.29.0-r1; else echo 0.2.1-r1; fi; }
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.30.0-r1; else echo 0.2.1-r1; fi; }
  # Like the real one, an app install (or a kept app) clears OLD_CHANNEL.
  install_packages() { OLD_CHANNEL=""; echo "app:$(uci -q get xraywrt.settings.update_channel)" >>"$tmpdir/channel-order"; }
  XRAYWRT_BIN="$tmpdir/channel-core"
@@ -763,7 +763,7 @@ pass "upgrade updates managed core before the app"
  assert_eq beta "$(uci -q get xraywrt.settings.update_channel)" "failed pre-step keeps beta"
  # A return to stable before a stable manifest exists: the pre-step fails on a compatible
  # core, then the manifest download dies; the channel stays beta.
- pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.29.0-r1; else echo 0.2.1-r1; fi; }
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.30.0-r1; else echo 0.2.1-r1; fi; }
  install_packages() { die "cannot download a verified release manifest; XrayWRT was not installed or updated"; }
  if (XRAYWRT_CHANNEL=stable do_install >/dev/null 2>&1); then fail "missing manifest must abort"; fi
  assert_eq beta "$(uci -q get xraywrt.settings.update_channel)" "failed update before the app keeps beta"
@@ -777,7 +777,7 @@ pass "upgrade updates managed core before the app"
  assert_eq beta "$(uci -q get xraywrt.settings.update_channel)" "busy pre-step keeps beta"
  fake_uci_reset
  printf '#!/bin/sh\necho "$1:$(uci -q get xraywrt.settings.update_channel)" >>"%s"\n' "$tmpdir/channel-order" >"$XRAYWRT_BIN"
- pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.29.0-r1; else echo 0.2.1-r1; fi; }
+ pkg_version() { if [ "$1" = "$CORE_PKG" ]; then echo 0.30.0-r1; else echo 0.2.1-r1; fi; }
  pkg_installed() { return 1; }
  rm -f "$CORE"
  : >"$tmpdir/channel-order"

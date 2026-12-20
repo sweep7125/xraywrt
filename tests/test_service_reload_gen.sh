@@ -94,7 +94,7 @@ degraded_source | degraded_rules | degraded_rejected | stopped)
  [ "$scenario" = stopped ] || touch "$DEGRADED_FILE"
  policy_apply() { echo 'premature policy' >&2; exit 1; }
  if [ "$scenario" = degraded_rules ]; then
-  printf 'domain:beta.example proxy\n' >"$RULES_FILE"
+  printf '203.0.113.9 proxy\n' >"$RULES_FILE"
  else
   sed -i 's/"port": 443/"port": 8443/' "$XRAY_CONFIG"
  fi
@@ -108,7 +108,7 @@ degraded_source | degraded_rules | degraded_rejected | stopped)
  stopped) require 1 ;;
  degraded_rejected) [ "$rc" -eq 1 ]; require 2; grep -q '443' "$RUNTIME_CONFIG" ;;
  *) [ "$rc" -eq 0 ]; require 2
-  if [ "$scenario" = degraded_rules ]; then grep -q beta.example "$RUNTIME_CONFIG"; else grep -q 8443 "$RUNTIME_CONFIG"; fi ;;
+  if [ "$scenario" = degraded_rules ]; then grep -q 203.0.113.9 "$RUNTIME_CONFIG"; else grep -q 8443 "$RUNTIME_CONFIG"; fi ;;
  esac
  exit 0
  ;;

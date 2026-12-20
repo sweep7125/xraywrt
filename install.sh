@@ -23,7 +23,7 @@ GITHUB_PROXIES="gh-proxy.com ghproxy.net"
 PKG="luci-app-xraywrt"
 I18N_PKG="luci-i18n-xraywrt-ru"
 CORE_PKG="xraywrt-core"
-MIN_CORE="0.29.0-r1"
+MIN_CORE="0.30.0-r1"
 # The first app whose core-update takes the core from the signed manifest; older
 # apps take the core repository's latest release.
 MANIFEST_APP="0.2.1-r1"

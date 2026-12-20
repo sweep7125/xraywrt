@@ -115,10 +115,10 @@ function jobLabel(op) {
 
 // Only Xray's own error lines: no version banner, temp paths shortened.
 function coreError(raw) {
-	return String(raw ?? '').split('\n')
-		// The version banner and info log lines (Reading config: …) say nothing about the failure.
-		.filter(l => l.trim() && !/^(?:Xray|ferrum) \S+ \(|^A unified platform|^Xray rejected the configuration$|^\S+ \S+ \[(?:Info|Debug)\] /.test(l))
-		.map(l => l.replace(/\/tmp\/[^\s"'<>]+/g, '…')).join('\n');
+	const lines = String(raw ?? '').split('\n').filter(l => l.trim() && !/^(?:Xray|ferrum) \S+ \(|^A unified platform|^Xray rejected the configuration$|^\S+ \S+ \[(?:Info|Debug)\] /.test(l));
+	// Warnings (deprecations) hide the reason, but a failure that printed only warnings keeps them.
+	const reason = lines.filter(l => !/^\S+ \S+ \[Warning\] /.test(l));
+	return (reason.length ? reason : lines).map(l => l.replace(/\/tmp\/[^\s"'<>]+/g, '…')).join('\n');
 }
 
 // The last config check failed before Xray or the generator judged the config
@@ -165,6 +165,8 @@ const ERRORS = {
 	app_no_rollback: _('No verified rollback package was available.'),
 	core_binary: _('The core file does not run on this router. The current core is kept.'),
 	core_busy: _('The core is already being updated.'),
+	core_check_space: _('Not enough free memory and flash to check the Xray core: %s MiB of memory or %s MiB of flash needed.'),
+	core_check_ram: _('Not enough free memory to check the Xray core: %s MiB needed.'),
 	core_outdated: _('Update the Xray core to %s or newer.'),
 	app_outdated: _('The provider\'s configuration is made for XrayWRT %s or newer. Installed: %s.'),
 	core_config: _('The new core does not accept your current configuration; the core was not updated. %s'),
@@ -181,7 +183,7 @@ const ERRORS = {
 	core_restore_failed: _('Core update failed: %s. The previous core could not be restored. Install a core again on the Home page.'),
 	core_restore_unready: _('Core update failed: %s. The previous core is restored, but did not start either.'),
 	core_restored: _('The previous core is restored. Details: %s'),
-	direct_missing: _('The subscription has no direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists.'),
+	direct_missing: _('The configuration has no xwrt-direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists.'),
 	direct_no_sniffing: _('Direct site rules are ignored: the configuration has no site recognition.'),
 	dns_forwarders: _('dnsmasq forwards DNS to %s; some queries would bypass the VPN. Remove them: Network → DHCP and DNS → Forwards.'),
 	dns_port_busy: _('Port 53 is used by %s; disable it, XrayWRT routes the router DNS itself.'),
@@ -222,9 +224,11 @@ const ERRORS = {
 	rule_ignored: _('Line %s in “Sites and IP addresses” ("%s") is not valid and was ignored.'),
 	rules_bad_entry: _('Line %s in “Sites and IP addresses” (%s) is not a site, an IP address, a subnet or a list link optionally followed by one target. Write a site as its bare name, for example example.com.'),
 	rules_https: _('Line %s in “Sites and IP addresses” (%s): the link must start with https://.'),
+	rules_direct_tags: _('Sites and IP addresses: direct lines for sites are skipped: the configuration has no %s.'),
+	rules_proxy_tags: _('Sites and IP addresses: lines that send sites to a server or group are skipped: the configuration has no %s.'),
 	rules_qualified_domain_core: _('Line %s in “Sites and IP addresses” (%s): for a site with ports or a protocol, add direct or a named target.'),
 	rules_list_sites_core: _('Line %s in “Sites and IP addresses”: the sites of this list are skipped. For sites with ports or a protocol, add direct or a named target.'),
-	rules_list_include: _('The list from %s refers to other lists (include:). They are not read, so the list is incomplete.'),
+	rules_list_include: _('The list on line %s (%s) refers to other lists (include:). They are not read, so the list is incomplete.'),
 	rules_limit: _('“Sites and IP addresses” contains more than %s sites; the rest is ignored.'),
 	rules_target_missing: _('These targets in “Sites and IP addresses” cannot be used, so their lines are skipped: %s. Use a server or group from the subscription, or direct.'),
 	rules_sniff_override: _('Address rules with a named target and ports or a protocol were skipped because they conflict with site recognition. Specify a safe protocol or use direct or core.'),

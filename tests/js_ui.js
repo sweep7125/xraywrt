@@ -513,6 +513,16 @@ seq(async () => {
  h.assert(texts(E('div', {}, tv.map.description)).includes('Some settings are set by your provider and cannot be changed here.'), 'Rules explains hidden locked settings');
  await renderLists({ mode: 'fake-ip', provider: {}, locked: ['disable_quic'] });
  h.assertEq(typeof tv.map.description, 'string', 'Rules without own locked settings has no lock line');
+ const siteTagLine = 'Sites [E:rules_direct_tags|xwrt-dns-to-direct]';
+ const lockedTagRules = await renderLists({ mode: 'fake-ip', provider: {}, locked: ['rules'], site_tag_warnings: [siteTagLine] });
+ h.assert(texts(lockedTagRules._rules.renderWidget()).includes(api.errorText(siteTagLine)), 'locked rules show the skipped site line warning');
+ const missingLine = 'The configuration has no xwrt-direct outbound [E:direct_missing]';
+ for (const locked of [[], ['rules']]) {
+  const missingRules = await renderLists({ mode: 'fake-ip', provider: {}, locked, site_tag_warnings: [missingLine] });
+  h.assert(texts(missingRules._rules.renderWidget()).includes(api.errorText(missingLine)), 'Rules show the direct_missing warning, locked: ' + locked);
+ }
+ const hiddenTagRules = await renderLists({ mode: 'fake-ip', provider: {}, subscription: { hide_config: true }, site_tag_warnings: [siteTagLine] });
+ h.assert(texts(hiddenTagRules._rules.renderWidget()).includes(api.errorText(siteTagLine)), 'hidden configuration shows the skipped site line warning');
  const listWidget = proxyFirstLists._rules.renderWidget();
  const entryButton = findButton(listWidget, 'Rule examples and syntax');
  h.assert(entryButton, 'Sites and IP addresses has an Rule examples and syntax toggle');
@@ -2689,6 +2699,11 @@ seq(async () => {
  await traffic.render([lists, { mode: 'fake-ip', sniff: 'tls', sniff_skipped_targets: ['proxy'] }, {}]);
  const sniffWarning = texts(traffic.map.options._rules.renderWidget()).join(' ');
  h.assert(sniffWarning.includes('proxy') && sniffWarning.includes('saved') && sniffWarning.includes('not applied') && sniffWarning.includes('replace'), 'Sites and IP addresses shows affected target and explains sniffing skip');
+ // The Home warnings about skipped site lines, in the same words.
+ const tagWarnings = ['Sites [E:rules_direct_tags|xwrt-dns-to-direct]', 'Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]'];
+ await traffic.render([lists, { mode: 'fake-ip', sniff: 'tls', site_tag_warnings: tagWarnings }, {}]);
+ const tagNotes = collect(traffic.map.options._rules.renderWidget()).filter(n => n.attrs.class === 'alert-message warning').map(n => texts(n).join(''));
+ h.assertEq(JSON.stringify(tagNotes), JSON.stringify(tagWarnings.map(api.errorText)), 'Sites and IP addresses shows the skipped site line warnings of Home');
  // Fake-IP needs no site recognition.
  for (const sniff of ['0', 'fakedns']) {
   await traffic.render([lists, { mode: 'fake-ip', sniff }, {}]);

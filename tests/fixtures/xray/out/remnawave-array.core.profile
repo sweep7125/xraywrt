@@ -17,3 +17,4 @@ fake-domains 0
 fake-enabled 0
 geodata-ref geoip.dat
 geodata-ref geosite.dat
+balancer-choice 1

@@ -30,12 +30,14 @@ mkdir -p "$XRAY_SUBS_DIR/s1/share"
 echo x >"$XRAY_SUBS_DIR/s1/share/geosite.dat"
 echo x >"$XRAY_SUBS_DIR/s1/config.json"
 echo 's1 s2 parked' >"$XRAY_SUBS_DIR/.switch"
+mkdir -p "$CORE_FLASH_STAGE_DIR"
+echo x >"$CORE_FLASH_STAGE_DIR/old.apk"
 uninstall_cleanup || fail 'uninstall_cleanup'
 assert_false 'parked rule databases removed' test -e "$XRAY_SUBS_DIR/s1/share"
 assert_true 'parked config kept with its UCI section' test -f "$XRAY_SUBS_DIR/s1/config.json"
 assert_false 'a switch journal is not replayed after a reinstall' test -e "$XRAY_SUBS_DIR/.switch"
 assert_eq $'recover\ncleanup\nfw4-include\ncron '"$CRON_MARKER"' 0 ' "$(cat "$tmpdir/calls")" 'service stopped, policy, fw4 include and cron removed'
-for f in "$XRAY_BIN.new" "$XRAY_BIN.old" "$XRAY_SHARE_DIR" "$CORE_JSON_FILE" "$PKG_PERSIST_DIR/subscription.json" \
+for f in "$XRAY_BIN.new" "$XRAY_BIN.old" "$CORE_FLASH_STAGE_DIR" "$XRAY_SHARE_DIR" "$CORE_JSON_FILE" "$PKG_PERSIST_DIR/subscription.json" \
 	"$POLICY_CACHE_DIR" "$PKG_TMP_DIR" "$PKG_STATE_DIR"; do
 	assert_false "removed: $f" test -e "$f"
 done

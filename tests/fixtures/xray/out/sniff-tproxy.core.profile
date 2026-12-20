@@ -7,3 +7,4 @@ direct-domains 0
 provider-fake-domains 0
 fake-domains 0
 fake-enabled 0
+balancer-choice 0

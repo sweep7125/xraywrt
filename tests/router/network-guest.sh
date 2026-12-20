@@ -430,13 +430,13 @@ profile() {
   },
   "outbounds": [
     {"tag": "proxy", "protocol": "socks", "settings": {"servers": [{"address": "${NODE_ADDRESS:-2001:db8:ffff::2}", "port": 1080}]}${NODE_SOCKOPT:-}},
-    {"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIP"}}}
+    {"tag": "xwrt-direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIP"}}}
   ],
   "routing": {
     "rules": [
       {"domain": ["full:fake22.example.net"], "outboundTag": "proxy"},
       {"port": "8081,9091", "outboundTag": "proxy"},
-      {"network": "tcp,udp", "outboundTag": "direct"}
+      {"network": "tcp,udp", "outboundTag": "xwrt-direct"}
     ]
   }
 }
@@ -1650,12 +1650,12 @@ check_balancer_overrides() {
 	profile fake-ip fake-ip false 0
 	set_lists core
 	/usr/bin/xraywrt read-config | jq -r .content | jq '
-		.routing.balancers = [{tag:"main",selector:["proxy","direct"],strategy:{type:"random"}},
+		.routing.balancers = [{tag:"main",selector:["proxy","xwrt-direct"],strategy:{type:"random"}},
 			{tag:"backup",selector:["proxy"],strategy:{type:"random"}}] |
 		.routing.rules[1] |= (del(.outboundTag) | .balancerTag = "main")' >/tmp/xraywrt-config.network-fixture
 	/usr/bin/xraywrt save-config /tmp/xraywrt-config.network-fixture
 	/usr/bin/xraywrt balancers >"$WORK/logs/balancers-before.json"
-	jq -e '[.balancers[].tag] == ["main","backup"] and .balancers[0].targets == ["proxy","direct"]' "$WORK/logs/balancers-before.json"
+	jq -e '[.balancers[].tag] == ["main","backup"] and .balancers[0].targets == ["proxy","xwrt-direct"]' "$WORK/logs/balancers-before.json"
 	old="$(cat /var/run/xraywrt/xray.pid)"
 	/usr/bin/xraywrt balancer-set main proxy
 	[ "$old" = "$(cat /var/run/xraywrt/xray.pid)" ]

@@ -308,6 +308,7 @@ const BACKEND_ERRORS = [
 	["Core update: unavailable [E:core_arch|mipsel_24kc]", "The core is not available for this router (mipsel_24kc); the current core is kept."],
 	["Core update: not enough flash: need 24 MiB, free 10 MiB [E:core_flash|24|10]", "Not enough free flash for the Xray core: 24 MiB needed, 10 MiB free."],
 	["Core update: not enough RAM: need 40 MiB, available 30 MiB [E:core_ram|40|30]", "Not enough free memory to download the Xray core: 40 MiB needed, 30 MiB available."],
+	["Core update: not enough RAM to check the core: need 16 MiB [E:core_check_ram|16]", "Not enough free memory to check the Xray core: 16 MiB needed."],
 	["Core update: new core failed to start; no rollback copy (--no-rollback) [E:core_no_rollback|new core failed to start]", "The new core did not start, and there was no backup copy of the previous one. Install a core again on the Home page. Details: new core failed to start"],
 	["Core update: new core failed to start, previous core restored [E:core_restored|new core failed to start]", "The previous core is restored. Details: new core failed to start"],
 	["Core update: new binary does not run on this router [E:core_binary]", "The core file does not run on this router. The current core is kept."],
@@ -327,6 +328,7 @@ const BACKEND_ERRORS = [
 	["Line 1 in “Sites and IP addresses” (a.test gone): there is no target. [E:rules_unknown_target|1|a.test gone|gone|direct, core, proxy]", "Line 1 in “Sites and IP addresses” (a.test gone): there is no target \"gone\". Use one of: direct, core, proxy."],
 	["Line 3 in “Sites and IP addresses” (1.2.3.4;443 direct) is not valid. [E:rules_bad_entry|3|1.2.3.4;443 direct]", "Line 3 in “Sites and IP addresses” (1.2.3.4;443 direct) is not a site, an IP address, a subnet or a list link optionally followed by one target. Write a site as its bare name, for example example.com."],
 	["“Sites and IP addresses” contains more than 10000 sites. [E:rules_too_many|10000]", "“Sites and IP addresses” contains more than 10000 sites."],
+	["the list [E:rules_list_include|2|list.test]", "The list on line 2 (list.test) refers to other lists (include:). They are not read, so the list is incomplete."],
 	["the rule [E:rules_too_large|proxy|10000]", "The rule for \"proxy\" in “Sites and IP addresses” contains more than 10000 addresses and was skipped. Use fewer or smaller lists."],
 	["Invalid src entries: aa:bb (21 total) [E:list_invalid|src|aa:bb (21 total)]", "\"Devices via VPN\" has invalid lines: aa:bb (21 in total)"],
 	["Invalid src entries: 1.1.1.1 [E:list_invalid|src|1.1.1.1]", "\"Devices via VPN\" has invalid lines: 1.1.1.1"],
@@ -356,6 +358,15 @@ test('public error path keeps Xray\'s own rejection lines', () => {
   assert.equal(api.errorText(value), 'Xray rejected the configuration.\nFailed to start: main: failed to load config files: [… > infra/conf: bad outbound');
  assert.equal(api.errorText("Xray rejected the configuration [E:config_rejected]"), 'Xray rejected the configuration.');
  assert.equal(api.coreError('Xray 26.1.1 (Xray, x)\nConfiguration OK.'), 'Configuration OK.');
+});
+test('coreError drops warnings only when the reason is left', () => {
+ const { api } = setup();
+ const warn = '2026/12/20 22:04:55.112493 [Warning] common/errors: This feature "vnext" in VLESS is deprecated';
+ const reason = 'Failed to start: config error: bad rule';
+ const coded = 'Xray rejected the configuration [E:config_rejected]';
+ assert.equal(api.coreError(['ferrum 0.30.0 (Xray 26.11.10-1249 compatible) (rust linux/aarch64)', 'A unified platform for anti-censorship.', '2026/12/20 22:04:55.106249 [Info] infra/conf/serial: Reading config: &{Name:/tmp/x.json Format:json}', warn, warn, reason, coded].join('\n')), reason + '\n' + coded);
+ assert.equal(api.coreError([...Array(20).fill(warn), reason].join('\n')), reason);
+ assert.equal(api.coreError([warn, warn].join('\n')), warn + '\n' + warn);
 });
 test('no-sniffing warnings do not assume a subscription', () => {
  const { api } = setup();

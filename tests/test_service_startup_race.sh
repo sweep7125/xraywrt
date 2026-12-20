@@ -46,7 +46,8 @@ SETUP
  fi
  sed '1,/^usage() {/d' "$RECOVERY_ROOT/rootfs/usr/bin/xraywrt" | sed '1i usage() {'
 } >"$root/cli"
-printf '#!/bin/ash\ncat "$3" >>"$RECOVERY_LIVE/spawns"\nexec sleep 30\n' >"$root/core"
+# One line per spawn: the early probe's generated config has no trailing newline.
+printf '#!/bin/ash\necho "$(cat "$3")" >>"$RECOVERY_LIVE/spawns"\nexec sleep 30\n' >"$root/core"
 chmod +x "$root/cli" "$root/core"
 . "$root/setup"
 echo alpha >"$XRAY_CONFIG"; cp "$XRAY_CONFIG" "$RUNTIME_CONFIG"

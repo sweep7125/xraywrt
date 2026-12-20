@@ -8,3 +8,4 @@ fake-domains 0
 fake-enabled 1
 fake-ip 198.18.0.0/15
 fake-ip6 2001:2::/48
+balancer-choice 0

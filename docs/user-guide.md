@@ -59,7 +59,7 @@ example.org core
 ```
 
 IP and subnet `direct` rules bypass the core for real-IP traffic, regardless of DNS mode.
-The direct exit is chosen as described in [Provider standard](#provider-standard).
+The direct exit is the outbound tagged `xwrt-direct` (see [Provider standard](#provider-standard)).
 That outbound may itself chain through a proxy. Without a direct exit,
 both modes still work, but XrayWRT skips `direct` lines in **Sites and IP addresses**.
 Direct devices then use normal VPN routing for Fake-IP sites. XrayWRT
@@ -145,22 +145,45 @@ network error they retry once directly, resolved through the WAN DNS, so an upda
 
 ## Provider standard
 
-A provider configuration can name its parts for XrayWRT with standard tags (any letter case):
+A provider configuration names its parts for XrayWRT with standard tags (any letter case).
+XrayWRT finds these parts only by their tags; it does not guess them from other tags or rules:
 
-- outbound `xwrt-direct`: the direct exit used for `direct` rules and direct devices;
+- outbound `xwrt-direct`: the direct exit used for `direct` lines and direct devices;
 - DNS server `xwrt-dns-to-direct`: the local DNS server, reached without the proxy;
 - DNS server `xwrt-dns-to-proxy`: the DNS server reached through the proxy.
 
-A standard tag decides its part; XrayWRT does not guess it then. Without one:
+In Sites and IP addresses, a `direct` site needs `xwrt-direct` and `xwrt-dns-to-direct`; a site
+with a server or balancer tag needs `xwrt-dns-to-proxy`. This holds with `;ports` or a protocol
+too. `direct` IP addresses and subnets need only `xwrt-direct`; `core` lines and named addresses
+need no tag. A line whose tag is missing is skipped as if it were not there, and Home and the
+Rules page name the missing tag; saving still accepts it. For a list link, only the sites of the
+list are skipped, its addresses still apply. Without `xwrt-direct` all `direct` lines are
+skipped and direct devices use the VPN for Fake-IP sites.
 
-- the direct exit is the outbound tagged `direct` (any case and protocol), otherwise the first
-  tagged `freedom` that does not block all traffic with its `firewall` (or `finalRules`);
-- a DNS server is local DNS or DNS through the proxy by the first provider routing rule whose
-  `inboundTag` names the server's tag (or `dns.tag` for a server without one): the direct exit
-  makes it local DNS; an outbound that can be a proxy (not `freedom`, `blackhole`, `dns` or
-  `loopback`) or a balancer makes it DNS through the proxy. The first such server in the list is used.
+Put `xwrt-dns-to-direct` and `xwrt-dns-to-proxy` on regular DNS servers: a tag on a `fakedns` entry is not counted.
 
-Without a direct exit, `direct` lines are skipped. The `xraywrt` block of the configuration
+The provider routes the DNS servers itself, with routing rules for their tags. XrayWRT does not
+check that `xwrt-dns-to-proxy` really goes through the proxy or `xwrt-dns-to-direct` really goes
+out directly. For example:
+
+```json
+{
+  "dns": {"servers": [
+    {"tag": "xwrt-dns-to-direct", "address": "77.88.8.8"},
+    {"tag": "xwrt-dns-to-proxy", "address": "1.1.1.1"}
+  ]},
+  "outbounds": [
+    {"tag": "proxy", "protocol": "vless", "settings": {}},
+    {"tag": "xwrt-direct", "protocol": "freedom"}
+  ],
+  "routing": {"rules": [
+    {"inboundTag": ["xwrt-dns-to-direct"], "outboundTag": "xwrt-direct"},
+    {"inboundTag": ["xwrt-dns-to-proxy"], "outboundTag": "proxy"}
+  ]}
+}
+```
+
+The `xraywrt` block of the configuration
 sets XrayWRT options: `mode`, `dns-hijack`, `disable-quic`, `block-client-ipv6`, `discord-voice`,
 `lists-interval`, `proxy-ips`, `direct-ips`, `update-mirrors`, `hide-config`, `min-version` and `locked`
 (see [Provider locks](#provider-locks)). `_` may be written instead of `-` in these keys.
@@ -172,15 +195,13 @@ For each group of adjacent sites in Sites and IP addresses with the same target 
 puts DNS servers in front of the provider's. They are copies of the provider's servers
 limited to these sites; the provider's own servers are not changed:
 
-- **Fake-IP**: `direct` sites use local DNS; a server or balancer tag uses FakeDNS, then DNS
-  through the proxy for the router's own lookups; `core` uses FakeDNS.
+- **Fake-IP**: `direct` sites use `xwrt-dns-to-direct`; a server or balancer tag uses FakeDNS,
+  then `xwrt-dns-to-proxy` for the router's own lookups; `core` uses FakeDNS.
 - **Core** with a provider FakeDNS server and FakeDNS sniffing: `direct` sites use FakeDNS,
-  then local DNS; a tag uses FakeDNS, then DNS through the proxy; `core` adds nothing.
-- **Core** otherwise: `direct` uses local DNS, a tag uses DNS through the proxy, `core` adds nothing.
+  then `xwrt-dns-to-direct`; a tag uses FakeDNS, then `xwrt-dns-to-proxy`; `core` adds nothing.
+- **Core** otherwise: `direct` uses `xwrt-dns-to-direct`, a tag uses `xwrt-dns-to-proxy`, `core` adds nothing.
 
-The FakeDNS copy takes the first FakeDNS server of the configuration. If a needed server is not
-found, no copy is added; only `direct` sites in Fake-IP fall back to the first regular server without
-`domains` (or the first regular server). The copied server is the last one asked for these sites:
+The FakeDNS copy takes the first FakeDNS server of the configuration. The copied server is the last one asked for these sites:
 if it is down, the name does not resolve instead of leaking to another server.
 IP addresses and qualified sites get routing rules only.
 
@@ -243,7 +264,7 @@ explicitly accepts that risk. When the rollback package cannot be downloaded, au
 updates wait; a manual update, or an update replacing a revoked version, continues without it.
 
 Before installing the app APK directly, update any existing core to
-`xraywrt-core` `0.29.0-r1` or newer. Only the packaged core is supported. The app uses the core
+`xraywrt-core` `0.30.0-r1` or newer. Only the packaged core is supported. The app uses the core
 API through a private Unix socket.
 
 Geodata is supplied by the configuration or by you, not bundled. Add a rule

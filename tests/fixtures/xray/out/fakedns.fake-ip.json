@@ -189,7 +189,7 @@
           "mark": 268435456
         }
       },
-      "tag": "direct"
+      "tag": "xwrt-direct"
     },
     {
       "protocol": "blackhole",
@@ -245,7 +245,7 @@
           "xraywrt-fakeip-direct",
           "xraywrt-fakeip-direct6"
         ],
-        "outboundTag": "direct"
+        "outboundTag": "xwrt-direct"
       },
       {
         "domain": [
@@ -258,11 +258,11 @@
           "geoip:private",
           "geoip:ru"
         ],
-        "outboundTag": "direct"
+        "outboundTag": "xwrt-direct"
       },
       {
         "network": "tcp,udp",
-        "outboundTag": "direct"
+        "outboundTag": "xwrt-direct"
       }
     ]
   }

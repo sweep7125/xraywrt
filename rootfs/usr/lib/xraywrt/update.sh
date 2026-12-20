@@ -142,6 +142,8 @@ package_update() (
 	local op="$1" dir="" result="" error="" unlogged="" rc=0 UPDATE_MANIFEST="" UPDATE_FAILED="" UPDATE_CORE=""
 	shift
 	core_lock || return 1
+	# A power loss can leave the flash stage; the core lock means no update is using it.
+	rm -rf "$CORE_FLASH_STAGE_DIR"
 	settings_load || return 1
 	ensure_dir "${UPDATE_STATE%/*}" || return 1
 	dir="$(mktemp -d /tmp/xraywrt-update.XXXXXX)" || return 1

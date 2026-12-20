@@ -83,7 +83,7 @@
           "mark": 268435456
         }
       },
-      "tag": "direct"
+      "tag": "xwrt-direct"
     },
     {
       "protocol": "blackhole",
@@ -102,7 +102,7 @@
         "ip": [
           "geoip:private"
         ],
-        "outboundTag": "direct"
+        "outboundTag": "xwrt-direct"
       }
     ]
   }

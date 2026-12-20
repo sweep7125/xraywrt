@@ -134,7 +134,7 @@ uninstall_cleanup() {
 	rm -f "$RUNNING_MARKER" "$SERVICE_PID_FILE" || rc=1
 	cron_sync "$CRON_MARKER" 0 "" || rc=1
 	# Spec 12: the xraywrt-core package removes its own binary.
-	rm -f "$XRAY_BIN.new" "$XRAY_BIN.old" || rc=1
+	rm -rf "$XRAY_BIN.new" "$XRAY_BIN.old" "$CORE_FLASH_STAGE_DIR" || rc=1
 	rm -rf "$XRAY_SHARE_DIR" "$XRAY_SUBS_DIR"/*/share || rc=1
 	# A journal left behind would be replayed after a reinstall.
 	rm -f "$XRAY_SUBS_DIR/.switch" || rc=1
@@ -281,14 +281,23 @@ dns_probe() {
 	nslookup -type=a -port="$XRAY_DNS_PORT" -timeout=5 -retry=1 "$WATCHDOG_PROBE_DOMAIN" 127.0.0.1 >/dev/null 2>&1
 }
 
+# pid is always our own child (core_spawn): SIGCHLD ends the wait for the
+# 5 s timer the moment the core exits; signals for our traps re-enter the wait.
+# The timer starts before TERM so no fork delays the wait after it.
 stop_child() {
-	local pid="$1" i=0
+	local pid="$1" timer=""
 
-	kill "$pid" 2>/dev/null || return 0
-	while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 5 ]; do
-		sleep 1
-		i=$((i + 1))
+	kill -0 "$pid" 2>/dev/null || return 0
+	sleep 5 9>&- &
+	timer=$!
+	trap : CHLD
+	kill "$pid" 2>/dev/null
+	while kill -0 "$timer" 2>/dev/null && kill -0 "$pid" 2>/dev/null; do
+		wait "$timer" 2>/dev/null
 	done
+	trap - CHLD
+	kill "$timer" 2>/dev/null
+	wait "$timer" 2>/dev/null
 	kill -9 "$pid" 2>/dev/null
 	wait "$pid" 2>/dev/null
 	return 0

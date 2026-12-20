@@ -75,7 +75,7 @@
           "mark": 268435456
         }
       },
-      "tag": "direct"
+      "tag": "xwrt-direct"
     }
   ],
   "routing": {
@@ -84,7 +84,7 @@
         "domain": [
           "domain:example.com"
         ],
-        "outboundTag": "direct"
+        "outboundTag": "xwrt-direct"
       }
     ]
   }

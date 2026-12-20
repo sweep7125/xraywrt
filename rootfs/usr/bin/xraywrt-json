@@ -38,7 +38,8 @@ function parse(s) {
 	let native = json(s);
 	// Native small-integer JSON intentionally accepts json-c extensions (comments,
 	// single quotes, trailing commas); emit() still produces strict JSON, never code.
-	let bare = replace(s, /"([^"\\]|\\.)*"/g, '');
+	// Strings as /"([^"\\]|\\.)*"/ finds them, in fewer regexp steps (without a backslash: quote to quote).
+	let bare = index(s, '\\') < 0 ? replace(s, /"[^"]*"/g, '') : replace(s, /"[^"\\]*(\\.[^"\\]*)*"/g, '');
 	if (!match(bare, /[0-9][.eE]|[0-9]{16}|-0|Infinity|NaN/)) return native;
 	let tokens = match(s, /"([^"\\]|\\.)*"|[^][{}:, \t\r\n"]+|[][{}:,"]/g) ?? [], pos = 0;
 	function take() {
@@ -112,8 +113,15 @@ function padding(depth) {
 }
 function encode(v, pretty, depth) {
 	depth ??= 0;
-	if (type(v) == 'object' && proto(v) == decimal) return v.text;
-	let t = type(v), out = [], indent = padding(depth + 1);
+	let t = type(v);
+	if (t == 'string') return sprintf('%J', utf8(v));
+	if (t == 'object' && proto(v) == decimal) return v.text;
+	if (t == 'array' && pretty && length(v) && length(filter(v, (x) => type(x) != 'string')) == 0) {
+		// Site lists: one call for the whole array; ASCII text needs no utf8() repair.
+		let s = sprintf('%.2J', v);
+		if (!match(s, non_ascii)) return depth ? replace(s, '\n', '\n' + padding(depth)) : s;
+	}
+	let out = [], indent = padding(depth + 1);
 	if (t == 'array' || t == 'object') {
 		for (let key, value in v) {
 			push(out, (t == 'object' ? sprintf('%J', utf8(key)) + (pretty ? ': ' : ':') : '') + encode(v[key], pretty, depth + 1));
@@ -192,6 +200,16 @@ function direct_rules(text, replacement) {
 	return join('\n', replacement == null ? rows : [...rows, ...slice(replacement, next)]);
 }
 
+function balancer_catalog(cfg) {
+	return map(cfg.routing?.balancers ?? [], (b) => ({
+		tag: b.tag, selector: b.selector ?? [], fallback: b.fallbackTag ?? null,
+		// tag=target in UCI cannot hold a tag with '=' (spec 16).
+		settable: type(b.tag) == 'string' && index(b.tag, '=') < 0,
+		targets: map(filter(cfg.outbounds ?? [], (o) => type(o.tag) == 'string' &&
+			length(filter(b.selector ?? [], (p) => substr(o.tag, 0, length(p)) == p))), (o) => o.tag)
+	}));
+}
+function balancer_choice(catalog) { return length(filter(catalog, (b) => b.settable && length(b.targets) > 1)) > 0; }
 function generator() { return loadfile((getenv('XRAYWRT_LIB_DIR') ?? '/usr/lib/xraywrt') + '/xray-config.uc')(); }
 function source_text(gen, src) {
 	let text = readfile(src);
@@ -298,7 +316,7 @@ function build(shape, a) {
 		}
 		return compact;
 	case 'profile':
-		return {locked: lines(a.locked, ' '), mode: a.mode, mode_source: a.mode_source, fake_enabled: a.fake_enabled == '1', direct_domains: num(a.direct_domains ?? ''), sniff: a.sniff ?? '0', dns: a.dns, provider: provider_map(a.provider), overrides: override_count(a), ...(a.hide_config == '1' ? {subscription: {hide_config: true}} : {targets: lines(a.targets), sniff_skipped_targets: lines(a.sniff_skipped_targets), reserved: lines(a.reserved)}), provider_lists: a.provider_lists == '1'};
+		return {locked: lines(a.locked, ' '), mode: a.mode, mode_source: a.mode_source, fake_enabled: a.fake_enabled == '1', direct_domains: num(a.direct_domains ?? ''), sniff: a.sniff ?? '0', dns: a.dns, provider: provider_map(a.provider), overrides: override_count(a), ...(a.hide_config == '1' ? {subscription: {hide_config: true}, site_tag_warnings: lines(a.site_tag_warnings)} : {targets: lines(a.targets), sniff_skipped_targets: lines(a.sniff_skipped_targets), site_tag_warnings: lines(a.site_tag_warnings), reserved: lines(a.reserved)}), provider_lists: a.provider_lists == '1'};
 	case 'diagnostics': return {
 		conflicts: lines(a.conflicts), flash_free_kb: num(a.flash), tmp_xraywrt_kb: num(a.tmp_xraywrt),
 		ram_available_kb: num(a.ram), xray_rss_kb: num(a.rss),
@@ -427,8 +445,13 @@ try {
 		let gen = generator();
 		let text = source_text(gen, src);
 		let result = gen.generate(text, params, {parse, readfile});
+		let out = encode(result.config, true) + '\n', choice = false;
+		// Status reads this instead of parsing the runtime config on every poll;
+		// read as balancers has-choice reads the file (a malformed catalog is no choice).
+		try { choice = balancer_choice(balancer_catalog(json(out))); } catch (e) {}
+		push(result.profile, 'balancer-choice ' + (choice ? 1 : 0));
 		if (writefile(dst + '.profile', join('', map(result.profile, (l) => l + '\n'))) == null ||
-			writefile(dst, encode(result.config, true) + '\n') == null) die('Cannot write ' + dst);
+			writefile(dst, out) == null) die('Cannot write ' + dst);
 		break;
 	}
 	case 'observatory-target': {
@@ -466,16 +489,10 @@ try {
 			print(info.override?.target ?? '', '\n');
 			break;
 		}
-		let cfg = parse(read(shift(ARGV)));
-		let catalog = map(cfg.routing?.balancers ?? [], (b) => ({
-			tag: b.tag, selector: b.selector ?? [], fallback: b.fallbackTag ?? null,
-			// tag=target in UCI cannot hold a tag with '=' (spec 16).
-			settable: type(b.tag) == 'string' && index(b.tag, '=') < 0,
-			targets: map(filter(cfg.outbounds ?? [], (o) => type(o.tag) == 'string' &&
-				length(filter(b.selector ?? [], (p) => substr(o.tag, 0, length(p)) == p))), (o) => o.tag)
-		}));
+		// Tags and selectors are strings: the plain parser is enough and much faster on big configs.
+		let catalog = balancer_catalog(json(read(shift(ARGV))));
 		if (op == 'has-choice')
-			exit(length(filter(catalog, (b) => b.settable && length(b.targets) > 1)) ? 0 : 1);
+			exit(balancer_choice(catalog) ? 0 : 1);
 		if (op == 'list') {
 			// NUL-separated tag/reply pairs then visibility on stdin, saved tag=target overrides on argv.
 			let saved = {}, stale = [];
@@ -575,9 +592,11 @@ try {
 			for (let v in gen.rule_addresses(text, tags, shift(ARGV) == 'direct')) print(v, '\n');
 		} else if (op == 'packet-addresses') {
 			let remote = json(readfile(shift(ARGV)) ?? '{}');
-			let runtime = json(readfile(shift(ARGV) ?? '') ?? '{}');
-			let inbound = filter(runtime.inbounds ?? [], (ib) => ib.tag == 'xraywrt-tproxy4')[0];
-			for (let row in gen.rule_packet_addresses(text, tags, remote, readfile, inbound?.sniffing, shift(ARGV) == '1')) print(join(';', row), '\n');
+			let runtime = shift(ARGV) ?? '';
+			// Read lazily: the runtime config is only parsed when the rules need sniffing.
+			let sniffing = () => filter(json(readfile(runtime) ?? '{}').inbounds ?? [], (ib) => ib.tag == 'xraywrt-tproxy4')[0]?.sniffing;
+			let skip_direct = shift(ARGV) == '1', skip_sites = lines(shift(ARGV));
+			for (let row in gen.rule_packet_addresses(text, tags, remote, readfile, sniffing, skip_direct, skip_sites)) print(join(';', row), '\n');
 		} else if (op == 'routed-urls') {
 			for (let v in gen.rule_routed_urls(text, tags)) print(v, '\n');
 		} else if (op == 'urls') {

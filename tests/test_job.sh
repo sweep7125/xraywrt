@@ -441,7 +441,7 @@ cat >>"$tmpdir/lib/pkg.sh" <<'APP'
 package_update() {
  printf '#!/bin/sh\nexit 1\n' >"$JOB_TEST_DIR/xraywrt-json"
  touch "$JOB_TEST_DIR/replaced"
- xraywrt-json build object --argjson updated true --arg version 0.2.2-r1
+ xraywrt-json build object --argjson updated true --arg version 0.2.3-r1
 }
 APP
 assert_false 'direct app-update rejected' cli app-update 2>"$tmpdir/usage"
@@ -451,7 +451,7 @@ sed -i "/XRAYWRT_PACKAGE_HARDEN/a [ \"\$1\" != job-run ] || PATH=$tmpdir:\$PATH"
 echo ok >"$tmpdir/mode"
 start_job update; wait_job
 assert_true 'helper replaced' test -f "$tmpdir/replaced"
-jq -e '.op == "update" and .state == "ok" and .result.updated and .result.version == "0.2.2-r1"' <<<"$status" >/dev/null || fail "$status"
+jq -e '.op == "update" and .state == "ok" and .result.updated and .result.version == "0.2.3-r1"' <<<"$status" >/dev/null || fail "$status"
 assert_false 'update releases slot' test -L "$tmpdir/run/jobs/active"
 helper_removed() { ! compgen -G "$tmpdir/run/jobs/bin.*" >/dev/null; }
 wait_until 100 helper_removed || fail 'update left staged helper behind'

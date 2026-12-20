@@ -17,3 +17,4 @@ geodata geosite.dat https://geo.example.com/geosite.dat
 geodata geoip.dat https://geo.example.com/geoip.dat
 geodata-ref geoip.dat
 geodata-ref geosite.dat
+balancer-choice 0

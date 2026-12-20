@@ -381,29 +381,6 @@ function tag_is(x, tag) {
 	return type(x?.tag) == 'string' && lc(x.tag) == tag;
 }
 
-// Block rules without a port condition that cover every destination, read as ferrum does:
-// `finalRules` only when `firewall` is absent or null, a string list split on commas
-// without trimming, and an empty `ip`, `network` or `port` ("", ",", 0) as no condition.
-function full_blocker(ob) {
-	let rules = ob.settings?.firewall ?? ob.settings?.finalRules, nets = {}, ips = {};
-	if (type(rules) != 'array' || !length(rules)) return false;
-	for (let r in rules)
-		if (type(r) != 'object' || lc('' + r.action) != 'block') return false;
-	for (let r in rules) {
-		if (r.port != null && r.port !== 0 && !match('' + r.port, /^[[:space:],]*$/)) continue;
-		let list = map(type(r.network) == 'string' ? split(r.network, ',') : arr(r.network), (n) => lc('' + n));
-		let ip = type(r.ip) == 'string' ? split(r.ip, ',') : arr(r.ip);
-		let all = !length(list) || ('tcp' in list && 'udp' in list);
-		if (!length(ip)) {
-			if (all) return true;
-			for (let n in list) nets[n] = true;
-		} else if (all) {
-			for (let x in ip) ips[x] = true;
-		}
-	}
-	return (nets.tcp && nets.udp) || (ips['0.0.0.0/0'] && ips['::/0']) || false;
-}
-
 // Spec 6.4: every provider outbound (chains too) dials with the router mark,
 // so nft lets core traffic out without a TPROXY loop. The first outbound
 // stays first (Xray's default); service outbounds go last.
@@ -416,11 +393,8 @@ function apply_outbounds(cfg, params, profile) {
 			warn_code(profile, 'outbound_mark', 'outbound "%s" mark %s replaced with %s', ob.tag ?? '#' + (i + 1), old, mark);
 		with_mark(ob, mark);
 	}
-	let obs = cfg.outbounds;
-	// The guess skips a freedom that redirects or dials through another outbound: no direct exit.
-	return filter(obs, (ob) => tag_is(ob, 'xwrt-direct'))[0] ?? filter(obs, (ob) => tag_is(ob, 'direct'))[0] ??
-		filter(obs, (ob) => protocol_of(ob) == 'freedom' && ob.tag && !full_blocker(ob) &&
-			!ob.settings?.redirect && !ob.streamSettings.sockopt.dialerProxy)[0];
+	// Provider standard: the direct exit is only the outbound tagged xwrt-direct.
+	return filter(cfg.outbounds, (ob) => tag_is(ob, 'xwrt-direct'))[0];
 }
 
 function is_fakedns(s) {
@@ -527,6 +501,11 @@ function dns_outbound(cfg, rules) {
 	return 'xraywrt-dns';
 }
 
+// The inbound tags of the config's inbounds and DNS ('' for untagged ones).
+function source_tags(cfg) {
+	return uniq([cfg.dns?.tag ?? '', ...map(cfg.inbounds, (ib) => ib?.tag ?? ''), ...map(cfg.dns?.servers ?? [], (s) => type(s) == 'object' ? s.tag ?? '' : '')]);
+}
+
 // Spec 6.5: router rules go first, the provider's follow unchanged.
 function router_rules(cfg, params, fake, own, direct) {
 	if (cfg.routing == null) cfg.routing = {};
@@ -550,7 +529,15 @@ function router_rules(cfg, params, fake, own, direct) {
 		push(rules, {ip: fake, outboundTag: 'xraywrt-direct'});
 		if (direct) push(rules, {inboundTag: ['xraywrt-fakeip-direct', 'xraywrt-fakeip-direct6'], outboundTag: direct.tag});
 	}
-	cfg.routing.rules = [...rules, ...own.rules, ...provider];
+	let mine = own.rules;
+	// A loopback outbound routes a flow again, which passed My rules already and is the provider's. Untagged
+	// sources (inbounds, DNS without a tag: ferrum names it xray.system.<uuid>) and reverse bridges cannot be listed.
+	let loops = map(filter(cfg.outbounds, (ob) => protocol_of(ob) == 'loopback'), (ob) => ob.settings?.inboundTag);
+	if (length(loops)) {
+		let sources = filter(source_tags(cfg), (tag) => tag != '' && !(tag in loops));
+		mine = map(mine, (rule) => rule.inboundTag ? rule : {inboundTag: sources, ...rule});
+	}
+	cfg.routing.rules = [...rules, ...mine, ...provider];
 }
 
 const SERVER_PROTOCOLS = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http', 'hysteria', 'masque', 'wireguard'];
@@ -679,27 +666,25 @@ function router_dns(cfg, params, profile) {
 	return {tags: uniq(tags), ip: uniq(addresses)};
 }
 
-// Provider standard: the direct-DNS and proxy-DNS servers. A standard tag
-// decides its category; otherwise the first provider rule naming the
-// server's tag (server tag, else dns.tag) does, first server first. Only an
-// outbound that can be a proxy makes proxy-DNS.
-function dns_routes(cfg, servers, direct) {
-	let regular = filter(servers, is_regular_dns), rules = arr(cfg.routing?.rules), found = {};
+// Provider standard: the direct-DNS and proxy-DNS servers, only by their
+// tags xwrt-dns-to-direct and xwrt-dns-to-proxy.
+function dns_routes(servers) {
+	let regular = filter(arr(servers), is_regular_dns), found = {};
 	for (let kind in ['direct', 'proxy'])
 		found[kind] = filter(regular, (s) => tag_is(s, 'xwrt-dns-to-' + kind))[0];
-	for (let s in regular) {
-		let tag = (type(s) == 'object' ? s.tag : null) || cfg.dns.tag;
-		// Like the core, a string inboundTag is a comma-separated list.
-		let rule = tag ? filter(rules, (r) => tag in (type(r?.inboundTag) == 'string' ? split(r.inboundTag, ',') : arr(r?.inboundTag)))[0] : null, kind = null;
-		if (rule?.outboundTag != null) {
-			let ob = filter(cfg.outbounds, (o) => o.tag == rule.outboundTag)[0];
-			if (ob && direct && ob.tag == direct.tag) kind = 'direct';
-			// A loopback re-enters routing: a valid My rules target (rule_targets), but no provable proxy.
-			else if (ob && !(protocol_of(ob) in ['freedom', 'blackhole', 'dns', 'ntp', 'loopback'])) kind = 'proxy';
-		} else if (rule && length(filter(arr(cfg.routing?.balancers), (b) => b?.tag == rule.balancerTag))) kind = 'proxy';
-		if (kind) found[kind] ??= s;
-	}
 	return found;
+}
+
+// Provider standard: a site line to direct needs xwrt-dns-to-direct, one to a
+// server or group xwrt-dns-to-proxy (kinds: those missing). Without it the
+// line is skipped as if not typed; of a list link only its sites are.
+function skip_untagged_sites(entries, kinds) {
+	for (let e in entries) {
+		let kind = e.target == 'direct' ? 'direct' : e.target == 'core' ? null : 'proxy';
+		if (e.error || !(kind in kinds)) continue;
+		if (e.kind == 'site') e.error = 'site_tags';
+		else if (e.kind == 'url') e.skip_sites = true;
+	}
 }
 
 // A provider DNS server entry for our domains, placed before the provider's.
@@ -775,8 +760,11 @@ function address_selector(word) {
 		ports = selector_ports(parts[1]);
 		if (ports == null) return null;
 	}
-	let m = index(value, '/') >= 0 ? match(value, /^(.*)\/([0-9]+)$/) : null, bits = m ? +m[2] : null;
-	let addr = iptoarr(m ? m[1] : value);
+	// Same as /^(.*)\/([0-9]+)$/ without a regexp per list row; the regexp stops at NUL, so a row with one takes it.
+	let nul = index(value, '\x00') >= 0, re = nul ? match(value, /^(.*)\/([0-9]+)$/) : null;
+	let slash = rindex(value, '/'), digits = nul ? re?.[2] ?? '' : slash >= 0 ? substr(value, slash + 1) : '';
+	let m = length(digits) && trim(digits, '0123456789') == '', bits = m ? +digits : null;
+	let addr = iptoarr(m ? (nul ? re[1] : substr(value, 0, slash)) : value);
 	if (addr) {
 		if (bits != null && bits > length(addr) * 8) return null;
 		return {kind: 'ip', value: arrtoip(addr) + (bits != null ? '/' + bits : ''), ports, proto, family: length(addr) == 4 ? 'ip' : 'ip6'};
@@ -846,7 +834,8 @@ function rule_routed_urls(text, tags) {
 
 // Site rows of fetched lists (lists.sh lists_site_rows) act as if typed on
 // the link's line, after its addresses. A link with ports or a protocol to
-// core cannot take sites: one error entry stands for all of them. include:
+// core cannot take sites, nor one marked skip_sites (skip_untagged_sites):
+// one error entry stands for all of them. include:
 // rows are not followed: one error entry per list says it is incomplete.
 // At most FAKE_LIMIT site rows are read from all lists together: the
 // rest is over the site limit, so a big list cannot exhaust the router.
@@ -856,18 +845,22 @@ function list_sites(entries, remote, readfile) {
 		push(out, e);
 		let path = e.kind == 'url' && !e.error ? remote?.[e.value] : null;
 		if (!path) continue;
-		let no_sites = (e.ports || e.proto) && e.target == 'core';
+		let no_sites = e.skip_sites || ((e.ports || e.proto) && e.target == 'core');
 		let list = cache[path], seen = list != null;
 		if (!list || (list.partial && !no_sites)) {
 			// Read one row past what is left, to know that the limit cut it;
 			// past the limit no site of a list applies, so it is not read.
 			// A link that cannot take sites needs only the first: a later link reads on.
 			let cap = no_sites ? 0 : left;
-			list = cache[path] = {include: false, sites: [], partial: no_sites};
+			// addresses: the list may hold address rows (an unread one may).
+			list = cache[path] = {include: false, sites: [], partial: no_sites, addresses: cap < 0};
 			for (let line in cap < 0 ? [] : split(readfile(path) ?? '', '\n')) {
+				// An address row has its first ':' at index 4 at most (each_address); of site rows only full: has.
+				let colon = index(line, ':');
+				if (!list.addresses && length(line) && (colon < 4 || (colon == 4 && substr(line, 0, 5) != 'full:'))) list.addresses = true;
 				if (substr(line, 0, 8) == 'include:') list.include = true;
 				else if (length(list.sites) <= cap) {
-					let i = index(line, ':'), kind = i > 0 ? substr(line, 0, i) : null, v = substr(line, i + 1), site;
+					let i = colon, kind = i > 0 ? substr(line, 0, i) : null, v = substr(line, i + 1), site;
 					// Names were checked when the cache was written: a damaged one
 					// still holds only host name characters, which the core accepts.
 					if (kind == 'domain' || kind == 'full') site = length(v) && trim(v, HOST_CHARS) == '' ? line : null;
@@ -877,8 +870,9 @@ function list_sites(entries, remote, readfile) {
 			}
 			if (list.include && !seen) push(out, {...e, kind: 'site', error: 'list_include'});
 		}
+		e.addresses = list.addresses;
 		let sites = list.sites;
-		if (length(sites) && no_sites) push(out, {...e, kind: 'site', error: 'list_sites_core'});
+		if (length(sites) && no_sites) push(out, {...e, kind: 'site', error: e.skip_sites ? 'site_tags' : 'list_sites_core'});
 		else for (let site in sites) {
 			if (left-- <= 0) { push(out, {...e, kind: 'site', error: 'limit'}); break; }
 			push(out, {...e, kind: 'site', value: site});
@@ -977,18 +971,32 @@ function direct_sites(r) {
 
 // An ordered packet policy is needed only when the expanded input contains a
 // selector. Plain legacy lists retain their direct-before-intercept policy.
-// skip_direct repeats the filter of own_rules, so the runs are the same.
-function rule_packet_addresses(text, tags, remote, readfile, sniffing, skip_direct) {
+// skip_direct and skip_sites repeat the filters of own_rules, so the runs are the same.
+function rule_packet_addresses(text, tags, remote, readfile, sniffing, skip_direct, skip_sites) {
 	let entries = parse_rules(text, tags);
 	if (skip_direct) entries = filter(entries, (e) => e.target != 'direct');
+	// Without ports or protocol only a named run over RULE_IPS_LIMIT rows (skipped) gives rows:
+	// if all named address rows together are at most RULE_IPS_LIMIT, there is nothing to read.
+	let addresses = filter(entries, (e) => !e.error && e.kind != 'site');
+	if (!length(filter(addresses, (e) => e.ports || e.proto))) {
+		let count = 0;
+		for (let e in addresses) if (!(e.target in RULE_WORDS) && count <= RULE_IPS_LIMIT) each_address(e, remote, readfile, () => ++count <= RULE_IPS_LIMIT);
+		if (count <= RULE_IPS_LIMIT) return [];
+	}
+	if (type(sniffing) == 'function') sniffing = sniffing();
+	skip_untagged_sites(entries, skip_sites ?? []);
 	entries = list_sites(entries, remote, readfile);
 	let runs = group_rule_runs(entries, null, null);
-	let rows = [], seen = {}, ordered = false, skipped = false;
+	let rows = [], seen = {}, ordered = false, skipped = false, plain = [];
 	for (let run in runs) {
 		if (run.kind != 'ip') continue;
+		// A core or direct run without ports or protocol can neither order nor skip: read it only when needed.
+		if (run.target in RULE_WORDS && !length(filter(run.items, (e) => e.ports || e.proto))) { push(plain, run); continue; }
 		if (prepare_address_run(run, remote, readfile, sniffing)) ordered = true;
 		if (run.rejected) skipped = true;
 	}
+	if (!ordered && !skipped) return [];
+	for (let run in plain) prepare_address_run(run, remote, readfile, sniffing);
 	let packet_runs = filter(runs, (run) => run.kind == 'ip');
 	if (!ordered) packet_runs = [...filter(packet_runs, (run) => run.target == 'direct'), ...filter(packet_runs, (run) => run.target != 'direct')];
 	for (let run in packet_runs) for (let row in run.rows) {
@@ -1058,6 +1066,31 @@ function add_address_shadow(shadows, row) {
 			push(node.ports, ...ports);
 		}
 	}
+}
+
+// Named rows read shadows only on their own prefix path (ancestors and
+// descendants): a shadow off every such path changes no rule.
+function address_paths(runs) {
+	let paths = {};
+	for (let run in runs) if (run.kind == 'ip' && !(run.target in RULE_WORDS)) for (let row in run.rows) {
+		let prefix = row.value ? address_prefix(row.value) : '';
+		for (let family in (row.family == 'any' ? ['ip', 'ip6'] : [row.family])) {
+			let node = paths[family] ??= {};
+			for (let i = 0; i < length(prefix); i++) node = node[substr(prefix, i, 1)] ??= {};
+			node.end = true;
+		}
+	}
+	return paths;
+}
+
+function on_address_path(paths, row) {
+	let prefix = row.value ? address_prefix(row.value) : '';
+	for (let family in (row.family == 'any' ? ['ip', 'ip6'] : [row.family])) {
+		let node = paths[family];
+		for (let i = 0; node && !node.end && i < length(prefix); i++) node = node[substr(prefix, i, 1)];
+		if (node) return true;
+	}
+	return false;
 }
 
 // Descend only prefixes containing shadows. Identical child port sets merge
@@ -1149,8 +1182,9 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 		profile_record(profile, 'skip-direct', 1);
 		entries = filter(entries, (e) => e.error || e.target != 'direct');
 	}
+	let servers = cfg.dns?.servers ?? [], skipped = [];
+	skip_untagged_sites(entries, filter(['direct', 'proxy'], (kind) => !dns_routes(servers)[kind]));
 	entries = list_sites(entries, params.rules_remote, api.readfile);
-	let servers = cfg.dns?.servers ?? [];
 	// Provider standard: in core, own FakeDNS copies need the provider's
 	// FakeDNS server and FakeDNS sniffing to map fake addresses back.
 	let fake_ip = params.mode == 'fake-ip', fake_src = filter(arr(servers), is_fakedns)[0];
@@ -1161,31 +1195,41 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 	let runs = group_rule_runs(entries, (e) => {
 		if (e.error == 'unknown_target') {
 			if (!(e.target in missing)) push(missing, e.target);
+		} else if (e.error == 'site_tags') {
+			let kind = e.target == 'direct' ? 'direct' : 'proxy';
+			if (!(kind in skipped)) push(skipped, kind);
 		} else if (e.error == 'list_sites_core') {
 			warn_code(profile, 'rules_list_sites_core', 'My rules: line %s: the sites of this list are skipped; for sites with ports or a protocol, add direct or a named target', e.line);
 		} else if (e.error == 'list_include') {
 			let host = match(e.value, /^https?:\/\/([^\/?#]*@)?(\[[^\]]*\]|[^\/?#:]*)/)?.[2];
-			warn_code(profile, 'rules_list_include', 'The list from %s refers to other lists (include:). They are not read, so the list is incomplete.', trim(host, '[]'));
+			warn_code(profile, 'rules_list_include', 'The list on line %s (%s) refers to other lists (include:). They are not read, so the list is incomplete.', e.line, trim(host, '[]'));
 		} else warn_code(profile, 'rule_ignored', 'My rules: line %s "%s" ignored', e.line, e.text);
 	}, () => warn_code(profile, 'rules_limit', 'My rules has more than %s sites, the rest is ignored', FAKE_LIMIT));
 	let no_sniffing = !fake_ip && !recognizes && length(filter(runs, direct_sites)) > 0;
 	if (no_sniffing) runs = filter(runs, (r) => !direct_sites(r));
 	if (length(missing)) warn_code(profile, 'rules_target_missing', 'My rules: the targets %s cannot be used, their lines are skipped; use a server or group from the subscription, or direct', join(', ', missing));
+	// rule_packet_addresses repeats the skip; without xwrt-direct no direct line is left here.
+	for (let kind in skipped) profile_record(profile, 'skip-sites', kind);
+	if ('direct' in skipped)
+		warn_code(profile, 'rules_direct_tags', 'Sites and IP addresses: direct lines for sites are skipped: the configuration has no %s.', 'xwrt-dns-to-direct');
+	if ('proxy' in skipped)
+		warn_code(profile, 'rules_proxy_tags', 'Sites and IP addresses: lines that send sites to a server or group are skipped: the configuration has no %s.', 'xwrt-dns-to-proxy');
 	let bootstrap = router_dns(cfg, params, profile);
 	if (!direct && (skip_direct || params.mode == 'fake-ip' || length(filter(servers, is_fakedns))))
-		warn_code(profile, 'direct_missing', 'The subscription has no direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists.');
+		warn_code(profile, 'direct_missing', 'The configuration has no xwrt-direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists.');
 	if (no_sniffing) warn_code(profile, 'direct_no_sniffing', 'direct domains ignored: the provider config has no sniffing');
-	let routes = dns_routes(cfg, servers, direct);
-	// Direct sites in fake-ip need a real address: without a direct-DNS server
-	// use a general one, since one limited to its own domains may not answer.
-	if (fake_ip && !routes.direct) {
-		let plain = filter(servers, is_regular_dns);
-		routes.direct = filter(plain, (s) => type(s) != 'object' || !length(s.domains))[0] ?? plain[0];
-	}
-	let shadows = {}, ordered = false, claimed = {};
+	// After router_dns: a copy takes its replacement of localhost.
+	let routes = dns_routes(servers);
+	let shadows = {}, ordered = false, claimed = {}, last_named = -1;
+	// Only a named run that can have address rows (typed, or a list that holds some) counts.
+	for (let i, run in runs)
+		if (run.kind == 'ip' && !(run.target in RULE_WORDS) && length(filter(run.items, (e) => e.kind != 'url' || e.addresses))) last_named = i;
 	// Claim each run immediately so repeated lists do not retain duplicate rows.
-	for (let run in runs) {
+	for (let i, run in runs) {
 		if (run.kind != 'ip') continue;
+		// Rows of a core or direct run only claim and shadow rows of later named runs,
+		// and only one with ports or protocol makes the policy ordered.
+		if (i > last_named && run.target in RULE_WORDS && !length(filter(run.items, (e) => e.ports || e.proto))) { run.rows = []; continue; }
 		if (prepare_address_run(run, params.rules_remote, api.readfile, sniffing)) ordered = true;
 		if (run.rejected && !run.oversized) {
 			profile_record(profile, 'rules-sniff-skipped-target', run.target);
@@ -1199,7 +1243,7 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 		});
 	}
 	let dns = [], rules = [], direct_count = 0, fake_count = 0;
-	let nonpacket;
+	let nonpacket, named_paths = ordered ? address_paths(runs) : null;
 	for (let i, run in runs) {
 		let values = map(run.items, (e) => e.value), tag = sprintf('xraywrt-rule-%d', i + 1), ref;
 		if (run.target == 'direct') ref = {outboundTag: direct.tag};
@@ -1227,12 +1271,13 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 			if (resolver != null) push(dns, {...dns_copy(resolver, values), finalQuery: true});
 			if (run.target != 'core') push(rules, {domain: values, ...ref, ruleTag: tag});
 		} else if (run.target in RULE_WORDS) {
-			if (ordered) for (let row in run.rows) add_address_shadow(shadows, row);
+			if (ordered) for (let row in run.rows) if (on_address_path(named_paths, row)) add_address_shadow(shadows, row);
 		} else if (run.oversized) {
 			// A list that grew must not stop the start: skip the rule, tell Home.
 			warn_code(profile, 'rules_too_large', 'My rules: the rule "%s" has more than %s addresses and is skipped', run.target, RULE_IPS_LIMIT);
 		} else {
-			if (!nonpacket) nonpacket = uniq([cfg.dns?.tag ?? '', ...map(cfg.inbounds, (ib) => ib?.tag ?? ''), ...map(servers, (s) => type(s) == 'object' ? s.tag ?? '' : '')]);
+			// Before router_inbounds: the router's packet inbounds are not in the list.
+			if (!nonpacket) nonpacket = source_tags(cfg);
 			push(rules, ...address_route_rules(run.rows, shadows, ref, tag, nonpacket));
 		}
 	}
@@ -1287,6 +1332,9 @@ function geo_walk(v, refs) {
 	} else if (type(v) == 'object') {
 		for (let k, x in v) geo_walk(x, refs);
 	} else if (type(v) == 'string') {
+		// Prefix test first: every site of My rules comes here up to three times.
+		let p = substr(v, 0, 4);
+		if (p != 'geos' && p != 'geoi' && p != 'ext:') return;
 		let m = match(v, /^(geosite|geoip):/), f = m ? m[1] + '.dat' : null;
 		if (!f && (m = match(v, /^ext:(.*):[^:]*$/))) f = geo_file(m[1]);
 		if (f && !(f in refs)) push(refs, f);

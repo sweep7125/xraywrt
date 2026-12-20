@@ -12,7 +12,19 @@
     "servers": [
       {
         "address": "192.0.2.54",
-        "port": 5353
+        "domains": [
+          "domain:example.com",
+          "full:direct.example.org"
+        ],
+        "finalQuery": true,
+        "port": 5353,
+        "skipFallback": true,
+        "tag": "xwrt-dns-to-direct"
+      },
+      {
+        "address": "192.0.2.54",
+        "port": 5353,
+        "tag": "xwrt-dns-to-direct"
       },
       "fakedns"
     ]
@@ -136,7 +148,7 @@
           "mark": 268435456
         }
       },
-      "tag": "direct"
+      "tag": "xwrt-direct"
     },
     {
       "protocol": "freedom",
@@ -182,14 +194,14 @@
           "xraywrt-fakeip-direct",
           "xraywrt-fakeip-direct6"
         ],
-        "outboundTag": "direct"
+        "outboundTag": "xwrt-direct"
       },
       {
         "domain": [
           "domain:example.com",
           "full:direct.example.org"
         ],
-        "outboundTag": "direct",
+        "outboundTag": "xwrt-direct",
         "ruleTag": "xraywrt-rule-1"
       }
     ]

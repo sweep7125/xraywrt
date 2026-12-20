@@ -12,3 +12,4 @@ provider-fake-domains 0
 fake-domains 0
 fake-enabled 0
 geodata-ref geoip.dat
+balancer-choice 0

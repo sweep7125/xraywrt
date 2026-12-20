@@ -1,7 +1,8 @@
 #!/bin/ash
 
 # XrayWRT core install/update from its release package.
-# The candidate is checked in a RAM stage before the flash copy is touched.
+# The candidate is checked in a RAM stage (on flash when RAM is short) before
+# the installed core is touched.
 
 # OpenWrt package architecture (DISTRIB_ARCH, e.g. aarch64_cortex-a53).
 openwrt_arch() {
@@ -132,7 +133,7 @@ core_free_kb() {
 core_fail() {
 	CORE_ERROR="$*"
 	err "Core update: $*"
-	rm -rf "$CORE_TMP_DIR" "$XRAY_BIN.new" "$XRAY_BIN.old"
+	rm -rf "$CORE_TMP_DIR" "$CORE_FLASH_STAGE_DIR" "$XRAY_BIN.new" "$XRAY_BIN.old"
 	return 1
 }
 
@@ -224,7 +225,7 @@ core_update() {
 	done
 	[ $# -eq 0 ] ||
 		core_fail "usage: core-update [--no-rollback]" || return 1
-	rm -rf "$CORE_TMP_DIR" "$XRAY_BIN.new" "$XRAY_BIN.old"
+	rm -rf "$CORE_TMP_DIR" "$CORE_FLASH_STAGE_DIR" "$XRAY_BIN.new" "$XRAY_BIN.old"
 	ensure_dir "$CORE_TMP_DIR" || core_fail "cannot create $CORE_TMP_DIR" || return 1
 	core_pkg_update "$rollback"
 }
@@ -240,13 +241,14 @@ core_pkg_resolve() {
 	CORE_TAG="v${UPDATE_CORE%-r*}"
 }
 
-# The installed package's .apk by tag/asset from core.json into
-# $CORE_TMP_DIR/old.apk, verified by its sha256 (spec 4.5 rollback).
-# Needs MemAvailable > size + 16 MiB. Sets CORE_OLD_ERROR on failure.
+# core_pkg_old_fetch [flash-spare] [estimate]: the installed package's .apk by
+# tag/asset from core.json into CORE_OLD_APK, verified by its sha256 (spec 4.5
+# rollback). RAM first (MemAvailable > size + 16 MiB), else $CORE_FLASH_STAGE_DIR
+# when <flash-spare> bytes exceed the size. Sets CORE_OLD_ERROR on failure.
 core_pkg_old_fetch() {
-	local fields="" urls="" source="" tag="" asset="" sha="" size="" repo="" recorded="" installed="" out="$CORE_TMP_DIR/old.apk" limit=""
+	local fields="" urls="" source="" tag="" asset="" sha="" size="" repo="" recorded="" installed="" limit="" spare="${1:-0}" need="${2:-0}" room=0
 
-	CORE_OLD_ERROR=""
+	CORE_OLD_ERROR="" CORE_OLD_APK="$CORE_TMP_DIR/old.apk"
 	fields="$(core_json_get source:tag:asset:sha256:size:version)"
 	source="${fields%%:*}" fields="${fields#*:}"
 	tag="${fields%%:*}" fields="${fields#*:}"
@@ -272,21 +274,25 @@ core_pkg_old_fetch() {
 	case "$repo" in "$XRAYWRT_RELEASE_REPO" | "$XRAYWRT_CORE_RELEASE_REPO") ;; *)
 		CORE_OLD_ERROR="core.json has an invalid rollback repository"
 		return 1 ;; esac
-	if [ -n "$size" ]; then
-		size="$(uint_norm "$size")" limit="$size"
-		mem_avail && [ "$MEM_AVAIL" -gt $((size + RAM_RESERVE_BYTES)) ] || {
-			CORE_OLD_ERROR="not enough RAM for the rollback copy $asset: need $(((size + RAM_RESERVE_BYTES + 1048575) / 1048576)) MiB"
+	# An adopted package has no recorded size: <estimate> (the new package's size) chooses RAM or flash.
+	[ -z "$size" ] || size="$(uint_norm "$size")" need="$size"
+	mem_avail && room=$((MEM_AVAIL - RAM_RESERVE_BYTES))
+	if [ "$room" -le "$need" ]; then
+		[ "$spare" -gt "$need" ] || {
+			CORE_OLD_ERROR="not enough RAM or flash for the rollback copy $asset ($(((need + 1048575) / 1048576)) MiB)"
 			return 1
 		}
-	else
-		# An adopted package has no recorded size: cap the copy like core_asset_fetch.
-		mem_avail && limit=$((MEM_AVAIL - RAM_RESERVE_BYTES)) && [ "$limit" -gt 0 ] || {
-			CORE_OLD_ERROR="not enough RAM for the rollback copy $asset"
+		room="$spare" CORE_OLD_APK="$CORE_FLASH_STAGE_DIR/old.apk"
+		ensure_dir "$CORE_FLASH_STAGE_DIR" || {
+			CORE_OLD_ERROR="cannot create $CORE_FLASH_STAGE_DIR"
 			return 1
 		}
-		[ "$limit" -le "$CORE_ASSET_MAX_BYTES" ] || limit="$CORE_ASSET_MAX_BYTES"
 	fi
-	core_fetch_verified "${urls:-https://github.com/$repo/releases/download/$tag/$asset}" "$out" "$limit" "$sha" "$size" || {
+	# Without a recorded size the copy is capped like core_asset_fetch.
+	[ "$room" -le "$CORE_ASSET_MAX_BYTES" ] || room="$CORE_ASSET_MAX_BYTES"
+	limit="$room"
+	[ -z "$size" ] || limit="$size"
+	core_fetch_verified "${urls:-https://github.com/$repo/releases/download/$tag/$asset}" "$CORE_OLD_APK" "$limit" "$sha" "$size" || {
 		case "$CORE_FETCH_ERROR" in
 		sha256 | size) CORE_OLD_ERROR="the downloaded rollback package $asset does not match core.json" ;;
 		*) CORE_OLD_ERROR="cannot download the installed package $asset for a rollback ($CORE_FETCH_ERROR)" ;;
@@ -302,7 +308,7 @@ core_pkg_restore() {
 	local start="$1"
 
 	! core_package_installed || pkg_remove "$CORE_PACKAGE" >/dev/null 2>&1
-	pkg_install_file "$CORE_TMP_DIR/old.apk" >/dev/null 2>&1 || {
+	pkg_install_file "$CORE_OLD_APK" >/dev/null 2>&1 || {
 		CORE_ERROR="$(code_message core_restore_failed "%s; the previous core could not be restored, run core-update again" "${CORE_ERROR% \[E:*}")"
 		return 1
 	}
@@ -332,8 +338,8 @@ core_json_record() {
 
 # core_pkg_update <rollback>: install or update the xraywrt-core package
 # (spec 4.5). Normal path: apk add over the old package. Tight flash (room
-# only without the old package): the old .apk is the rollback, apk del
-# first. The service restarts here and must become ready.
+# only without the old package, or with the rollback copy on flash): the old
+# .apk is the rollback, apk del first. The service restarts here and must become ready.
 core_pkg_update() {
 	local rollback="$1" candidate_version="" new="$CORE_TMP_DIR/new.apk" size="" free="" old_size=0 tight=0 had_pkg=0 installed="" same=0 was_running=0 out=""
 
@@ -354,16 +360,25 @@ core_pkg_update() {
 	is_uint "$size" || core_fail "cannot read installed-size of $CORE_ASSET" || return 1
 	size="$(uint_norm "$size")"
 	# apk extract is available on supported OpenWrt; never execute package scripts in staging.
-	local candidate="$CORE_TMP_DIR/candidate/opt/xraywrt/bin/xray"
-	mem_avail && [ "$MEM_AVAIL" -gt $((size + RAM_RESERVE_BYTES)) ] ||
-		core_fail "not enough RAM to validate the unpacked core package" || return 1
-	mkdir -p "$CORE_TMP_DIR/candidate" &&
-		pkg_file_extract "$new" "$CORE_TMP_DIR/candidate" >/dev/null 2>&1 ||
+	# Short of RAM, the candidate is unpacked on flash; the core's test run still needs the reserve.
+	local stage="$CORE_TMP_DIR/candidate"
+	if ! { mem_avail && [ "$MEM_AVAIL" -gt $((size + RAM_RESERVE_BYTES)) ]; }; then
+		# Flash cannot help when even the reserve is missing.
+		{ mem_avail && [ "$MEM_AVAIL" -gt "$RAM_RESERVE_BYTES" ]; } ||
+			core_fail "$(code_message core_check_ram "not enough RAM to check the core: need %s MiB" "$(((RAM_RESERVE_BYTES + 1048575) / 1048576))")" || return 1
+		free="$(core_free_kb "${CORE_FLASH_STAGE_DIR%/*}")"
+		is_uint "$free" && [ $(($(uint_norm "$free") * 1024)) -ge $((size + 4194304)) ] ||
+			core_fail "$(code_message core_check_space "not enough RAM or flash to check the core: need %s MiB of RAM or %s MiB of flash" "$(((size + RAM_RESERVE_BYTES + 1048575) / 1048576))" "$(((size + 4194304 + 1048575) / 1048576))")" || return 1
+		stage="$CORE_FLASH_STAGE_DIR/candidate"
+	fi
+	local candidate="$stage/opt/xraywrt/bin/xray"
+	mkdir -p "$stage" &&
+		pkg_file_extract "$new" "$stage" >/dev/null 2>&1 ||
 		core_fail "cannot extract the core candidate package" || return 1
 	candidate_version="$(core_pkg_version "$candidate")" || core_fail "$(code_message core_binary "new binary is not a runnable XrayWRT core")" || return 1
 	[ "$candidate_version" = "${CORE_PKG_VERSION%-r*}" ] || core_fail "core candidate version does not match the release package version" || return 1
 	core_candidate_test "$candidate" || core_fail "$CORE_ERROR" || return 1
-	rm -rf "$CORE_TMP_DIR/candidate"
+	rm -rf "$stage"
 	ensure_dir "${XRAY_BIN%/*}" || core_fail "cannot create ${XRAY_BIN%/*}" || return 1
 	free="$(core_free_kb "${XRAY_BIN%/*}")"
 	is_uint "$free" || core_fail "cannot check free space" || return 1
@@ -378,9 +393,14 @@ core_pkg_update() {
 	[ "$same" = 0 ] || tight=1
 	if [ "$rollback" = 1 ] && [ "$had_pkg" = 1 ]; then
 		if [ "$same" = 1 ]; then
-			ln "$new" "$CORE_TMP_DIR/old.apk" || core_fail "cannot stage the repair rollback package" || return 1
+			CORE_OLD_APK="$CORE_TMP_DIR/old.apk"
+			ln "$new" "$CORE_OLD_APK" || core_fail "cannot stage the repair rollback package" || return 1
 		else
-			if ! core_pkg_old_fetch; then
+			# Flash for a copy: what a tight install leaves; a copy that leaves less than a normal install needs makes it tight.
+			if core_pkg_old_fetch $((free * 1024 + old_size - size - 4194304)) "$(wc -c <"$new" | tr -d ' ')"; then
+				[ "$CORE_OLD_APK" = "$CORE_TMP_DIR/old.apk" ] ||
+					[ $((free * 1024 - $(wc -c <"$CORE_OLD_APK"))) -ge $((size + 4194304)) ] || tight=1
+			else
 				[ "${rollback_optional:-false}" = true ] ||
 					core_fail "$CORE_OLD_ERROR; --no-rollback installs without it" || return 1
 				warn "Core update: $CORE_OLD_ERROR; installing without a rollback copy"
@@ -444,7 +464,7 @@ core_pkg_update() {
 		fi
 	fi
 	core_json_record "$(wc -c <"$new" | tr -d ' ')" || warn "Core update: cannot write $CORE_JSON_FILE"
-	rm -rf "$CORE_TMP_DIR"
+	rm -rf "$CORE_TMP_DIR" "$CORE_FLASH_STAGE_DIR"
 	if [ -n "$CORE_ERROR" ]; then
 		err "Core update: $CORE_ERROR"
 		return 1

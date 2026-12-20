@@ -556,6 +556,12 @@ msgstr "Не хватает флеш-памяти для ядра Xray: нужн
 msgid "Not enough free memory to download the Xray core: %s MiB needed, %s MiB available."
 msgstr "Не хватает оперативной памяти для загрузки ядра Xray: нужно %s МБ, доступно %s МБ."
 
+msgid "Not enough free memory to check the Xray core: %s MiB needed."
+msgstr "Не хватает оперативной памяти для проверки ядра Xray: нужно %s МБ."
+
+msgid "Not enough free memory and flash to check the Xray core: %s MiB of memory or %s MiB of flash needed."
+msgstr "Не хватает памяти для проверки ядра Xray: нужно %s МБ оперативной памяти или %s МБ флеш-памяти."
+
 msgid "The core file does not run on this router. The current core is kept."
 msgstr "Файл ядра не запускается на этом роутере. Текущее ядро оставлено."
 
@@ -1135,8 +1141,14 @@ msgstr "XrayWRT не остановился. Повторите."
 msgid "Sites and IP addresses"
 msgstr "Сайты и IP-адреса"
 
-msgid "The subscription has no direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists."
-msgstr "У подписки нет прямого выхода: правила direct не применяются, прямые устройства идут через VPN для сайтов из списков."
+msgid "The configuration has no xwrt-direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists."
+msgstr "В конфигурации нет выхода xwrt-direct: правила direct не применяются, прямые устройства идут через VPN для сайтов из списков."
+
+msgid "Sites and IP addresses: direct lines for sites are skipped: the configuration has no %s."
+msgstr "Сайты и IP-адреса: строки direct для сайтов пропущены: в конфигурации нет %s."
+
+msgid "Sites and IP addresses: lines that send sites to a server or group are skipped: the configuration has no %s."
+msgstr "Сайты и IP-адреса: строки, отправляющие сайты на сервер или группу, пропущены: в конфигурации нет %s."
 
 msgid "Direct site rules are ignored: the configuration has no site recognition."
 msgstr "Сайты из раздела «Сайты и IP-адреса», которые идут напрямую, игнорируются: в конфигурации нет распознавания сайтов."
@@ -1237,8 +1249,8 @@ msgstr "Отключите другую службу DNS."
 msgid "Line %s in “Sites and IP addresses” (%s): for a site with ports or a protocol, add direct or a named target."
 msgstr "Строка %s раздела «Сайты и IP-адреса» (%s): для сайта с портами или протоколом добавьте direct или имя цели."
 
-msgid "The list from %s refers to other lists (include:). They are not read, so the list is incomplete."
-msgstr "Список с %s ссылается на другие списки (include:). Они не читаются, поэтому список неполный."
+msgid "The list on line %s (%s) refers to other lists (include:). They are not read, so the list is incomplete."
+msgstr "Список в строке %s (%s) ссылается на другие списки (include:). Они не читаются, поэтому список неполный."
 
 msgid "Line %s in “Sites and IP addresses”: the sites of this list are skipped. For sites with ports or a protocol, add direct or a named target."
 msgstr "Строка %s раздела «Сайты и IP-адреса»: сайты из этого списка пропущены. Для сайтов с портами или протоколом добавьте direct или имя цели."

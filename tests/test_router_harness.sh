@@ -278,8 +278,8 @@ echo 'ok - smoke refuses an incomplete current-revision package pair (no VM)'
 
 # Router smoke must exercise the production core; Go is synthetic-node-only.
 if grep -q 'Installing Go Xray' "${ROUTER_DIR}/run-smoke.sh"; then fail 'smoke must not install Go as the router core'; fi
-grep -Fq 'xraywrt-core_0.29.0-r2_x86_64.apk' "${ROUTER_DIR}/run-smoke.sh" || fail 'smoke default must install the exact XrayWRT core VM artifact'
-echo 'ok - smoke defaults to XrayWRT core 0.29.0-r2 (no VM)'
+grep -Fq 'xraywrt-core_0.30.0-r1_x86_64.apk' "${ROUTER_DIR}/run-smoke.sh" || fail 'smoke default must install the exact XrayWRT core VM artifact'
+echo 'ok - smoke defaults to XrayWRT core 0.30.0-r1 (no VM)'
 
 # XRAY_TEST_CORE=installed keeps the guest's core.
 smoke_core="$(sed -n '/^if \[ "\${XRAY_TEST_CORE:-}" = installed \]; then$/,/^fi$/p' "${ROUTER_DIR}/run-smoke.sh")"

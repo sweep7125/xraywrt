@@ -49,30 +49,25 @@ pass 'provider mode defaults'
 # UX 4.2: own direct sites require provider HTTP/TLS/QUIC sniffing in core.
 printf 'example.com direct\nexample.com direct # a repeat is written too\nvpn.test core\n' >"$tmpdir/rules.txt"
 rules_filter() { printf '.rules_file = "%s"' "$tmpdir/rules.txt"; }
-direct_rules() { jq -c '[.routing.rules[] | select(.ruleTag == "xraywrt-rule-1" and .outboundTag == "direct")]' <<<"$out"; }
+direct_rules() { jq -c '[.routing.rules[] | select(.ruleTag == "xraywrt-rule-1" and .outboundTag == "xwrt-direct")]' <<<"$out"; }
+direct_dns='{"tag":"xwrt-dns-to-direct","address":"192.0.2.53"}'
 for mode in core fake-ip; do
- jq '.dns.servers=["fakedns","192.0.2.53"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
+ jq --argjson d "$direct_dns" '.dns.servers=["fakedns",$d]' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
  gen "$tmpdir/src.json" '.mode_override = true | .mode = "'"$mode"'" | '"$(rules_filter)"
  assert_eq 0 "$rc" "direct sites generation: $errtxt"
  prof_has 'direct-domains 2'
- jq -e '.routing.rules[3] == {domain:["domain:example.com","domain:example.com"],outboundTag:"direct",ruleTag:"xraywrt-rule-1"}'  <<<"$out" >/dev/null || fail 'direct site rule before provider rules'
- if [ "$mode" = fake-ip ]; then
-  jq -e '.dns.servers[0] == {address:"192.0.2.53",domains:["domain:example.com","domain:example.com"],skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'real DNS precedes fakedns'
- else
-  jq -e '.dns.servers | all(.[]; type != "object" or .address == "fakedns")' <<<"$out" >/dev/null || fail 'core leaves DNS unchanged'
- fi
+ jq -e '.routing.rules[3] == {domain:["domain:example.com","domain:example.com"],outboundTag:"xwrt-direct",ruleTag:"xraywrt-rule-1"}'  <<<"$out" >/dev/null || fail 'direct site rule before provider rules'
+ jq -e '.dns.servers[0] == {tag:"xwrt-dns-to-direct",address:"192.0.2.53",domains:["domain:example.com","domain:example.com"],skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'real DNS precedes fakedns'
  cp "$tmpdir/out.json" "$tmpdir/go-config.json"; XRAY_LOCATION_ASSET=/usr/local/share/xray-test xray-test run -test -c "$tmpdir/go-config.json" >"$tmpdir/direct-core.log" 2>&1 || fail "direct sites core test: $(cat "$tmpdir/direct-core.log")"
 done
-jq '.dns.servers = ["fakedns",{address:"192.0.2.54",port:5353,domains:["domain:provider.test"],queryStrategy:"UseIPv4",skipFallback:false}]' "$FX/src/sniff-tproxy.json" >"$tmpdir/direct-dns.json"
+jq '.dns.servers = ["fakedns",{tag:"xwrt-dns-to-direct",address:"192.0.2.54",port:5353,domains:["domain:provider.test"],queryStrategy:"UseIPv4",skipFallback:false}]' "$FX/src/sniff-tproxy.json" >"$tmpdir/direct-dns.json"
 gen "$tmpdir/direct-dns.json" '.mode_override = true | .mode = "fake-ip" | '"$(rules_filter)"
 assert_eq 0 "$rc" "direct DNS object generation: $errtxt"
-jq -e '.dns.servers[0] == {address:"192.0.2.54",port:5353,domains:["domain:example.com","domain:example.com"],queryStrategy:"UseIPv4",skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'direct DNS keeps resolver policy and replaces its domains'
-jq '.dns.servers = ["fakedns",{address:"192.0.2.54",domains:["domain:provider.test"]},"192.0.2.55"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/direct-dns.json"
-gen "$tmpdir/direct-dns.json" '.mode_override = true | .mode = "fake-ip" | '"$(rules_filter)"
-jq -e '.dns.servers[0] == {address:"192.0.2.55",domains:["domain:example.com","domain:example.com"],skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'direct DNS prefers a server without its own domains'
+jq -e '.dns.servers[0] == {tag:"xwrt-dns-to-direct",address:"192.0.2.54",port:5353,domains:["domain:example.com","domain:example.com"],queryStrategy:"UseIPv4",skipFallback:true,finalQuery:true}' <<<"$out" >/dev/null || fail 'direct DNS keeps resolver policy and replaces its domains'
 cp "$tmpdir/rules.txt" "$tmpdir/rules-before.txt"
 for fixture in sniff-none sniff-disabled; do
- gen "$FX/src/$fixture.json" '.mode_override = true | .mode = "core" | '"$(rules_filter)"
+ jq --argjson d "$direct_dns" '.dns.servers=[$d]' "$FX/src/$fixture.json" >"$tmpdir/src.json"
+ gen "$tmpdir/src.json" '.mode_override = true | .mode = "core" | '"$(rules_filter)"
  prof_has 'warn direct domains ignored: the provider config has no sniffing'
  prof_has 'direct-domains 0'
  assert_eq '[]' "$(direct_rules)" 'no direct rule without sniffing'
@@ -80,12 +75,12 @@ for fixture in sniff-none sniff-disabled; do
 done
 # Fake-IP answers these names with real addresses: no recognition needed.
 for fixture in sniff-none sniff-disabled; do
- jq '.dns.servers=["fakedns","192.0.2.53"]' "$FX/src/$fixture.json" >"$tmpdir/src.json"
+ jq --argjson d "$direct_dns" '.dns.servers=["fakedns",$d]' "$FX/src/$fixture.json" >"$tmpdir/src.json"
  gen "$tmpdir/src.json" '.mode_override = true | .mode = "fake-ip" | '"$(rules_filter)"
  assert_eq 0 "$rc" "fake-ip without sniffing: $errtxt"
  prof_lacks 'warn direct domains ignored: the provider config has no sniffing'
  prof_has 'direct-domains 2'
- jq -e '[.routing.rules[] | select(.ruleTag == "xraywrt-rule-1" and .outboundTag == "direct")] | length == 1' <<<"$out" >/dev/null || fail 'fake-ip keeps the direct rule without sniffing'
+ jq -e '[.routing.rules[] | select(.ruleTag == "xraywrt-rule-1" and .outboundTag == "xwrt-direct")] | length == 1' <<<"$out" >/dev/null || fail 'fake-ip keeps the direct rule without sniffing'
  jq -e '.dns.servers[0].domains == ["domain:example.com","domain:example.com"]' <<<"$out" >/dev/null || fail 'fake-ip real DNS for direct sites without sniffing'
 done
 : >"$tmpdir/rules.txt"
@@ -94,7 +89,8 @@ prof_lacks 'warn direct domains ignored: the provider config has no sniffing'
 prof_has 'direct-domains 0'
 assert_eq '[]' "$(direct_rules)" 'empty list has no rule'
 awk 'BEGIN { for(i=0;i<10001;i++) print "host" i ".test direct" }' >"$tmpdir/rules.txt"
-gen "$FX/src/sniff-tproxy.json" "$(rules_filter)"
+jq --argjson d "$direct_dns" '.dns.servers=[$d]' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
+gen "$tmpdir/src.json" "$(rules_filter)"
 prof_has 'direct-domains 10000'
 prof_has 'warn My rules has more than 10000 sites, the rest is ignored'
 pass 'own direct sites'
@@ -374,7 +370,7 @@ xr() {
 	gen "$tmpdir/src.json" "${2:-.}"
 	assert_eq 0 "$rc" "xraywrt $1: $errtxt"
 	jq -e 'has("xraywrt") | not' <<<"$out" >/dev/null || fail 'xraywrt key reaches the core'
-	actual="$(grep -Ev '^(dns-passthrough|profile-schema |fake-ip6? |fake-enabled |profile |server-host |fake-domains |provider-fake-domains |set core_log_level |geodata|uses-wan-dns|sniff |mode |mode-source |direct-domains |rules-target |rules-reserved )' <<<"$prof" || :)"
+	actual="$(grep -Ev '^(dns-passthrough|profile-schema |fake-ip6? |fake-enabled |profile |server-host |fake-domains |provider-fake-domains |set core_log_level |geodata|uses-wan-dns|sniff |mode |mode-source |direct-domains |rules-target |rules-reserved |balancer-choice )' <<<"$prof" || :)"
 }
 xr '{"mode": "fake-ip", "disable-quic": true, "dns-hijack": false, "bypass-ntp": "yes", "bypass-subscription-dns": 0, "block-client-ipv6": "off", "lists-interval": 12}'
 assert_eq 'set mode fake-ip
@@ -467,7 +463,7 @@ jq '.outbounds += [
 ]' "$FX/src/single.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json"
 assert_eq 0 "$rc" "marks: $errtxt"
-assert_eq 'proxy direct block chain - nostream' \
+assert_eq 'proxy xwrt-direct block chain - nostream' \
 	"$(jq -r '[.outbounds[] | .tag // "-"] | join(" ")' <<<"$out")" 'outbound order'
 jq -e '[.outbounds[] | select(.protocol != "blackhole") | .streamSettings.sockopt.mark == 268435456] | all' <<<"$out" >/dev/null ||
 	fail "every outbound gets mark 268435456: $(jq -c '[.outbounds[].streamSettings]' <<<"$out")"
@@ -533,11 +529,11 @@ pass 'router inbounds'
 # A5.7 service routing rules before the provider's (spec 6.5).
 dnsrule='{"inboundTag":["xraywrt-dns-in"],"outboundTag":"xraywrt-dns"}'
 gen "$FX/src/single.json"
-assert_eq "[{\"ip\":[\"geoip:private\"],\"outboundTag\":\"direct\"}]" "$(jq -c .routing.rules <<<"$out")" 'rules without fakedns'
+assert_eq "[{\"ip\":[\"geoip:private\"],\"outboundTag\":\"xwrt-direct\"}]" "$(jq -c .routing.rules <<<"$out")" 'rules without fakedns'
 jq -e '.routing.domainStrategy == "AsIs"' <<<"$out" >/dev/null || fail 'routing keys kept'
 jq '.dns = {"servers": ["fakedns","1.1.1.1"]} | del(.routing)' "$FX/src/single.json" >"$tmpdir/src.json"
 gen "$tmpdir/src.json" '.fakeip_range = "198.18.0.0/16"'
-assert_eq "[$dnsrule,{\"ip\":[\"198.18.0.0/16\",\"2001:2::/48\"],\"outboundTag\":\"xraywrt-direct\"},{\"inboundTag\":[\"xraywrt-fakeip-direct\",\"xraywrt-fakeip-direct6\"],\"outboundTag\":\"direct\"}]" \
+assert_eq "[$dnsrule,{\"ip\":[\"198.18.0.0/16\",\"2001:2::/48\"],\"outboundTag\":\"xraywrt-direct\"},{\"inboundTag\":[\"xraywrt-fakeip-direct\",\"xraywrt-fakeip-direct6\"],\"outboundTag\":\"xwrt-direct\"}]" \
 	"$(jq -c .routing.rules <<<"$out")" 'rules with fakedns, no provider routing'
 jq '.routing = {"rules": "x"}' "$FX/src/single.json" >"$tmpdir/src.json"
 gen_fails "$tmpdir/src.json" 'config: routing.rules is not an array'
@@ -562,8 +558,8 @@ pass 'server hosts'
 
 # A5.12 geodata (spec 10).
 geo='{"cron":"0 4 * * *","outbound":"proxy-1","assets":[{"url":"https://geo.example.com/geosite.dat","file":"geosite.dat"},{"url":"https://geo.example.com/a/geoip.dat","file":"geoip.dat"}]}'
-jq --argjson g "$geo" '.geodata = $g | .routing.rules += [{"domain": ["geosite:cn", "ext:extra.dat:ads"], "outboundTag": "direct"}, {"source": ["geoip:ru"], "outboundTag": "direct"}]
-	| .dns = {"servers": [{"address": "192.0.2.20", "domains": ["geosite:google"], "expectedIPs": ["geoip:us"]}]}' "$FX/src/single.json" >"$tmpdir/src.json"
+jq --argjson g "$geo" '.geodata = $g | .routing.rules += [{"domain": ["geosite:cn", "ext:extra.dat:ads"], "outboundTag": "xwrt-direct"}, {"source": ["geoip:ru"], "outboundTag": "xwrt-direct"}]
+	| .dns = {"servers": [{"tag": "xwrt-dns-to-proxy", "address": "192.0.2.20", "domains": ["geosite:google"], "expectedIPs": ["geoip:us"]}]}' "$FX/src/single.json" >"$tmpdir/src.json"
 printf 'ext:own.dat:x proxy\n' >"$tmpdir/fd.txt"
 gen "$tmpdir/src.json" '.rules_file = "'"$tmpdir/fd.txt"'"'
 assert_eq 0 "$rc" "geodata: $errtxt"

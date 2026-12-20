@@ -16,7 +16,7 @@ command -v node >/dev/null || fail 'node missing from the test image'
 # gen_rules <mode> <rules text>: runtime config of the router with My rules,
 # without the TPROXY listeners (no NET_ADMIN in the test container). The WAN
 # DNS is the fake upstream of the probe on 127.0.0.1:53.
-jq '.dns.servers=[{address:"fakedns",domains:["domain:provider.test"],skipFallback:true},"localhost"]' "$FX/src/single.json" >"$tmpdir/src.json"
+jq '.dns.servers=[{address:"fakedns",domains:["domain:provider.test"],skipFallback:true},{address:"localhost",tag:"xwrt-dns-to-direct"},{address:"localhost",tag:"xwrt-dns-to-proxy"}]' "$FX/src/single.json" >"$tmpdir/src.json"
 gen_rules() {
 	printf '%s\n' "$2" >"$tmpdir/rules.txt"
 	gen "$tmpdir/src.json" ".mode_override = true | .mode = \"$1\" | .wan_dns = [\"127.0.0.1\"] | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {} | .api_listen = \"$tmpdir/api.sock,0600\""

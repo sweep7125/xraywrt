@@ -116,8 +116,8 @@ Each command installs the public key in `rootfs/usr/share/xraywrt/keys/<fingerpr
 in the script’s checkout. Commit **only** the public keys before building.
 The secret is written to `<name>.sec` (a bare name uses the current directory).
 Keygen refuses secret paths inside a Git work tree. Never commit secrets; store
-them separately and securely and keep the backup offline. The installer upgrades 0.1.10 to 0.2.2:
-the app first, then the new app installs core 0.29.0 or newer. Keep normal APKs and SHA256SUMS available.
+them separately and securely and keep the backup offline. The installer upgrades 0.1.10 to 0.2.3:
+the app first, then the new app installs core 0.30.0 or newer. Keep normal APKs and SHA256SUMS available.
 
 Publication verifies against keys committed in `HEAD`, not local edits.
 Run from a trusted checkout with `origin` pointing to the app repository. Fetch
@@ -130,10 +130,10 @@ together. For example:
 
 ```sh
 # First beta publication (add --no-push to preview first)
-bw get notes xraywrt-sign | tools/publish.sh --channel beta app v0.2.1-rc1 core 0.29.0-r2 /path/to/production-apks
+bw get notes xraywrt-sign | tools/publish.sh --channel beta app v0.2.1-rc1 core 0.30.0-r1 /path/to/production-apks
 # Next beta, then its promotion to stable under the next version number
-bw get notes xraywrt-sign | tools/publish.sh --channel beta app v0.2.3-rc1 --no-push
-bw get notes xraywrt-sign | tools/publish.sh --channel stable app v0.2.4 core 0.29.0-r2 /path/to/production-apks --no-push
+bw get notes xraywrt-sign | tools/publish.sh --channel beta app v0.2.4-rc1 --no-push
+bw get notes xraywrt-sign | tools/publish.sh --channel stable app v0.2.5 core 0.30.0-r1 /path/to/production-apks --no-push
 ```
 
 A stable publication writes `stable-v1.json` and `beta-v1.json` (the same pair,

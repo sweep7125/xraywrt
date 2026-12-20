@@ -10,7 +10,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh lists.sh dns.sh nft.sh route.sh core.sh service.sh pkg.sh status.sh
 pkg_installed_names() { :; }
-pkg_version() { echo 0.29.0-r1; }
+pkg_version() { echo 0.30.0-r1; }
 setup_runtime_paths "$tmpdir"
 
 PKG_TMP_DIR="$tmpdir/tmp"
@@ -264,8 +264,13 @@ status_json | jq -e '.sniff == "tls" and .direct_domains == 2' >/dev/null || fai
 # The targets of My rules are what the generator recorded; reserved tags are named apart.
 printf 'rules-target proxy\nrules-target pool\nrules-reserved direct\n' >>"$PROFILE_FILE"
 profile_json | jq -e '.targets == ["proxy","pool"] and .reserved == ["direct"] and (has("lists") | not)' >/dev/null || fail 'profile targets and reserved tags'
+# The Rules page repeats the Home warnings about skipped site lines, and only those.
+printf 'warn Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]\nwarn other [E:rules_limit|10000]\n' >>"$PROFILE_FILE"
+profile_json | jq -e '.site_tag_warnings == ["Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]"]' >/dev/null || fail 'profile site tag warnings'
+printf 'warn No direct [E:direct_missing]\n' >>"$PROFILE_FILE"
+profile_json | jq -e '.site_tag_warnings == ["Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]", "No direct [E:direct_missing]"]' >/dev/null || fail 'profile site tag warnings include direct_missing'
 printf 'set hide_config 1\nrules-sniff-skipped-target secret\nwarn outbound "secret" [E:outbound_mark|secret|1|2]\n' >>"$PROFILE_FILE"
-profile_json | jq -e '.subscription.hide_config and (has("targets") or has("reserved") or has("sniff_skipped_targets") | not)' >/dev/null || fail 'hidden profile omits rule tags'
+profile_json | jq -e '.subscription.hide_config and (has("targets") or has("reserved") or has("sniff_skipped_targets") | not) and .site_tag_warnings == ["Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]", "No direct [E:direct_missing]"]' >/dev/null || fail 'hidden profile omits rule tags but keeps site tag warnings'
 status_json | jq -e 'tostring | contains("secret") | not' >/dev/null || fail 'hidden status omits outbound tags'
 pass "status check state, core not called and profile-json"
 
@@ -314,6 +319,30 @@ pass 'status backup flag'
  cp "$tmpdir/runtime.keep" "$RUNTIME_CONFIG"
 )
 pass 'status balancers flag'
+
+# The generator records the answer, so a poll does not parse a big runtime config;
+# a profile written before the record still parses it.
+(
+ cp "$RUNTIME_CONFIG" "$tmpdir/runtime.keep"
+ cp "$PROFILE_FILE" "$tmpdir/profile.keep"
+ service_running() { true; }
+ for pair in sample-fake-ip:true sample-balancers:false remnawave-array:true single:false; do
+  src="$ROOT_DIR/tests/fixtures/xray/src/${pair%%:*}.json" expected="${pair#*:}"
+  xraywrt-json gen "$src" "$tmpdir/gen.json" "$ROOT_DIR/tests/fixtures/xray/params/default.json" 2>/dev/null ||
+   fail "${pair%%:*}: generator"
+  cp "$tmpdir/gen.json" "$RUNTIME_CONFIG"
+  cp "$tmpdir/gen.json.profile" "$PROFILE_FILE"
+  assert_eq "$expected" "$(status_json | jq .has_balancers)" "${pair%%:*}: recorded balancer choice"
+  echo '{}' >"$RUNTIME_CONFIG"
+  assert_eq "$expected" "$(status_json | jq .has_balancers)" "${pair%%:*}: the record answers without the runtime config"
+  cp "$tmpdir/gen.json" "$RUNTIME_CONFIG"
+  sed -i '/^balancer-choice /d' "$PROFILE_FILE"
+  assert_eq "$expected" "$(status_json | jq .has_balancers)" "${pair%%:*}: a profile without the record parses the runtime config"
+ done
+ cp "$tmpdir/runtime.keep" "$RUNTIME_CONFIG"
+ cp "$tmpdir/profile.keep" "$PROFILE_FILE"
+)
+pass 'status balancer choice from the profile record'
 
 # Diagnostics needs the stored flag next to the mode to say whether it has any effect.
 assert_eq true "$(status_json | jq .block_client_ipv6)" 'client IPv6 flag on by default'
@@ -516,15 +545,15 @@ jq -e 'has("core_channel") | not' <<<"$(status_json)" >/dev/null || fail 'legacy
 pkg_installed_names() { printf '%s\n' luci-app-xraywrt xraywrt-core; }
 (
  pkg_version() { echo "$installed"; }
- for installed in 0.9.0-r1 0.27.1-r9 0.27.10-r2 0.28.0-r1 0.28.1-r1 0.28.10-r9; do
-  status_json | jq -e '.warnings == ["Update the Xray core to 0.29.0 or newer. [E:core_outdated|0.29.0]"]' >/dev/null || fail "missing outdated package warning: $installed"
+ for installed in 0.9.0-r1 0.28.1-r1 0.28.10-r9 0.29.0-r1 0.29.0-r2 0.29.10-r9; do
+  status_json | jq -e '.warnings == ["Update the Xray core to 0.30.0 or newer. [E:core_outdated|0.30.0]"]' >/dev/null || fail "missing outdated package warning: $installed"
  done
  # Empty package database with stale package metadata means an unmanaged core.
- for installed in '' 0.29.0-r0 0.29.0-r1 0.29.1-r1 0.29.10-r1 1.0.0 1.0.0-r1; do
+ for installed in '' 0.30.0-r0 0.30.0-r1 0.30.1-r1 0.30.10-r1 1.0.0 1.0.0-r1; do
   status_json | jq -e '.warnings == []' >/dev/null || fail "unexpected outdated package warning: $installed"
  done
  # The provider's minimum app version is compared at every status: an app update clears it.
- installed=0.29.0-r1
+ installed=0.30.0-r1
  cp "$PROFILE_FILE" "$tmpdir/profile.min" 2>/dev/null || : >"$tmpdir/profile.min"
  echo 'min-version 0.3.0' >>"$PROFILE_FILE"
  for app in 0.2.1 0.2.10 0.3.0 0.10.0 dev; do
@@ -533,15 +562,19 @@ pkg_installed_names() { printf '%s\n' luci-app-xraywrt xraywrt-core; }
   PKG_VERSION="$app" status_json | jq -e --argjson w "$expected" '.warnings == $w' >/dev/null || fail "minimum app version with $app"
  done
  cp "$tmpdir/profile.min" "$PROFILE_FILE"
- # Both core output formats are identified; only the old one is outdated.
+ # Both core output formats are identified; cores before 0.30.0 are outdated.
  rm -f "$CORE_VERSION_CACHE"
  printf '#!/bin/sh\necho "Xray 26.11.10-1249 (Xray, Penetrates Everything.(Jolymmiles)) ferrum-0.28.1 (rust linux/aarch64)"\n' >"$XRAY_BIN"
  installed=0.28.1-r1
- status_json | jq -e '.core == "0.28.1" and .warnings == ["Update the Xray core to 0.29.0 or newer. [E:core_outdated|0.29.0]"]' >/dev/null || fail 'core 0.28.1 identified and outdated'
+ status_json | jq -e '.core == "0.28.1" and .warnings == ["Update the Xray core to 0.30.0 or newer. [E:core_outdated|0.30.0]"]' >/dev/null || fail 'core 0.28.1 identified and outdated'
  rm -f "$CORE_VERSION_CACHE"
  printf '#!/bin/sh\necho "ferrum 0.29.0 (Xray 26.11.10-1249 compatible) (rust linux/x86_64)"\n' >"$XRAY_BIN"
- installed=0.29.0-r1
- status_json | jq -e '.core == "0.29.0" and .warnings == []' >/dev/null || fail 'core 0.29.0 identified and current'
+ installed=0.29.0-r2
+ status_json | jq -e '.core == "0.29.0" and .warnings == ["Update the Xray core to 0.30.0 or newer. [E:core_outdated|0.30.0]"]' >/dev/null || fail 'core 0.29.0 identified and outdated'
+ rm -f "$CORE_VERSION_CACHE"
+ printf '#!/bin/sh\necho "ferrum 0.30.0 (Xray 26.11.10-1249 compatible) (rust linux/x86_64)"\n' >"$XRAY_BIN"
+ installed=0.30.0-r1
+ status_json | jq -e '.core == "0.30.0" and .warnings == []' >/dev/null || fail 'core 0.30.0 identified and current'
 )
 load_modules pkg.sh
 rm -f "$CORE_JSON_FILE"

@@ -17,7 +17,13 @@ $src[0] as $p | $fake[0] as $s |
    .outbounds += $s.outbounds[-2:] |
    .inbounds = $s.inbounds |
    .routing.rules = $s.routing.rules[:3] + [$mine] + .routing.rules
- end) as $expected |
+ end |
+ # With a loopback outbound My rules name their sources: tagged inbounds and DNS tags.
+ if any($p.outbounds[]; .protocol == "loopback") then
+   ([.dns.tag, .inbounds[].tag, (.dns.servers[] | objects | .tag)] | map(select(. != null))
+    | reduce .[] as $t ([]; if any(.[]; . == $t) then . else . + [$t] end)) as $sources |
+   (.routing.rules[] | select(.ruleTag == "xraywrt-rule-1")) |= {inboundTag: $sources} + .
+ else . end) as $expected |
 if . != $expected then error("unexpected runtime sections: \([keys[] as $k | select(.[$k] != $expected[$k]) | $k])") else . end |
 
 # Profile records in wire order; derive the long tag lists from the source.
@@ -42,5 +48,9 @@ $p | [
   else
     "provider-fake-domains 5", "fake-domains 5", "fake-enabled 1", "fake-ip 198.18.0.0/15", "fake-ip6 2001:2::/48",
     "geodata-cron \(.geodata.cron)", "geodata geosite.dat \(.geodata.assets[0].url)", "geodata-ref geosite.dat"
-  end)
+  end),
+  # A settable balancer whose selector picks more than one outbound.
+  ([.outbounds[].tag] as $tags | [.routing.balancers[]? | select(.tag | contains("=") | not) |
+    .selector as $sel | [$tags[] | select(. as $t | any($sel[]; . as $p | $t | startswith($p)))] | length > 1] |
+    "balancer-choice \(if any then 1 else 0 end)")
 ] | join("\n")

@@ -1,7 +1,7 @@
 {
   "outbounds": [
     {
-      "tag": "direct",
+      "tag": "xwrt-direct",
       "protocol": "freedom"
     }
   ],
@@ -11,7 +11,7 @@
         "domain": [
           "domain:example.com"
         ],
-        "outboundTag": "direct"
+        "outboundTag": "xwrt-direct"
       }
     ]
   }

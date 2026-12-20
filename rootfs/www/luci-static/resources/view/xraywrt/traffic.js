@@ -140,8 +140,11 @@ return view.extend(api.guardView({
 	// Sites and IP addresses: one ordered list of sites and addresses, each with an optional target.
 	rulesOption: function(s, ports, warning) {
 		const o = this.listOption(s, 'rules', this.titles.rules, '');
+		// Only fixed tag names, so shown also when the configuration is hidden.
+		const siteTagNotes = (this.profile.site_tag_warnings || []).map(line => E('p', { class: 'alert-message warning' }, text(api.errorText(line))));
 		if (this.profile.locked?.includes('rules')) {
 			o.description = _('This subscription allows only direct rules and direct devices.') + ' ' + _('Example: %s').format('example.org direct');
+			this.extendWidget(o, (node) => E('div', {}, [ ...siteTagNotes, node ]));
 			return;
 		}
 		const hidden = this.profile.subscription?.hide_config;
@@ -151,6 +154,7 @@ return view.extend(api.guardView({
 			const tags = E('p', text(targets.join(', ')));
 			const where = [
 				...(hidden ? [] : this.profile.sniff_skipped_targets || []).map(target => E('p', { class: 'alert-message warning' }, text(_('Rules for %s stay saved but some are not applied because Xray may replace their destination IP with a site name.').format(target)))),
+				...siteTagNotes,
 				...(targets.length && targets.length <= TARGETS_SHOWN ? [ E('strong', text(_('Servers and groups'))), tags ] : []),
 				...(reserved.length ? [ E('p', text(_('The tags %s of the configuration cannot be used here: "direct" means straight to the internet and "core" means that the rules of the subscription decide.').format(reserved.join(', ')))) ] : []),
 				warning

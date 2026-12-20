@@ -739,7 +739,7 @@ subscription_switch() {
 	settings_load && ensure_dir "$XRAY_SHARE_DIR" && subscription_journal "$from" "$id" || return 1
 	if ! { subscription_park "$from" && subscription_journal "$from" "$id" parked && subscription_share_from "$id" &&
 		subscription_copy_settings "$id" settings defaults && subscription_restore_lists "$id" &&
-		subscription_option_set "$id" used "$(date +%s)" && uci_set subscription "$id" && uci_commit && settings_load && result="$(config_install "$dir/config.json")"; }; then
+		subscription_option_set "$id" used "$(date +%s)" && uci_set subscription "$id" && uci_commit && settings_load && result="$(SUBSCRIPTION_SWITCHING=1 config_install "$dir/config.json")"; }; then
 		subscription_switch_abort || warn "Cannot restore the previous subscription; the next start repairs it"
 		settings_load
 		return 1

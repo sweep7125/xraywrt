@@ -44,7 +44,7 @@
   },
   "routing": {
     "rules": [
-      { "inboundTag": ["dns-direct-in"], "outboundTag": "direct" },
+      { "inboundTag": ["dns-direct-in"], "outboundTag": "xwrt-direct" },
       { "inboundTag": ["dns-proxy-in"], "balancerTag": "auto" },
       { "port": "443", "network": "udp", "outboundTag": "block" },
       { "inboundTag": ["reroute-a"], "balancerTag": "only-a" },
@@ -84,7 +84,7 @@
   },
   "outbounds": [
     { "tag": "block", "protocol": "blackhole" },
-    { "tag": "direct", "protocol": "freedom", "settings": { "domainStrategy": "ForceIPv4" } },
+    { "tag": "xwrt-direct", "protocol": "freedom", "settings": { "domainStrategy": "ForceIPv4" } },
     { "tag": "pick-a", "protocol": "loopback", "settings": { "inboundTag": "reroute-a" } },
     { "tag": "pick-b", "protocol": "loopback", "settings": { "inboundTag": "reroute-b" } },
     { "tag": "node-a", "protocol": "socks", "settings": { "servers": [{ "address": "192.0.2.1", "port": 1080 }] } },

@@ -1,7 +1,8 @@
 #!/bin/ash
 
 # Geodata (spec 10): the router only fetches files that the provider's
-# geodata.assets list and share/ lacks; the core refreshes them by its cron.
+# geodata.assets list and share/ lacks, or that a new config of the same
+# subscription names with another link; the core refreshes them by its cron.
 # State of the last geodata_ensure:
 #   GEODATA_FETCHED   candidate files staged in tmpfs; journal owns publication
 #   GEODATA_ERROR     reason of a failure
@@ -189,9 +190,19 @@ geodata_stage_file() {
 	case " $GEODATA_FETCHED " in *" $name "*) ;; *) GEODATA_FETCHED="$GEODATA_FETCHED $name" ;; esac
 }
 
+# geodata_relinked <previous-profile> <file> <url>: the installed config took the
+# provider's <file> from another link, so it may lack what the candidate refers to.
+# A file listed twice is relinked only if no record of it has the candidate's link.
+# ENVIRON, not -v: awk would read backslashes in the link as escapes.
+geodata_relinked() {
+	[ -n "$1" ] && [ -f "$1" ] && ! subscription_own_geodata "$2" &&
+		f="$2" u="$3" awk '$1 == "geodata" && $2 == ENVIRON["f"] { seen = 1; if ($3 == ENVIRON["u"]) same = 1 } END { exit !(seen && !same) }' "$1"
+}
+
 # Fetch the whole candidate set; no active file changes before run -test.
+# <previous>: the profile of the installed config that the candidate replaces.
 geodata_ensure() {
-	local profile="$1" force="${2:-0}" file="" url=""
+	local profile="$1" force="${2:-0}" previous="${3:-}" file="" url=""
 
 	[ -z "$GEODATA_FETCHED" ] || return 0
 	GEODATA_ERROR=""
@@ -203,7 +214,7 @@ geodata_ensure() {
 			GEODATA_ERROR="$(code_message geodata_path 'The geodata file name or path is unsafe. No files were replaced.')"
 			return 1
 		}
-		[ "$force" = 1 ] || [ ! -f "$XRAY_SHARE_DIR/$file" ] || continue
+		[ "$force" = 1 ] || [ ! -f "$XRAY_SHARE_DIR/$file" ] || geodata_relinked "$previous" "$file" "$url" || continue
 		[ -n "$GEODATA_FETCHED" ] || geodata_stage_begin || return 1
 		geodata_fetch "$file" "$url" || return 1
 	done <<EOF
@@ -315,12 +326,18 @@ EOF
 	rm -f "$journal" && sync
 }
 
+# geodata_settle ok|err|hold. hold: a reboot keeps the new files, but the
+# backups stay until geodata_settle ok or geodata_install_rollback.
 geodata_settle() {
 	local result="$1" name=""
-	if [ "$result" = ok ] && [ -f "$XRAY_SHARE_DIR/.geodata-transaction" ]; then
+	if [ "$result" != err ] && [ -f "$XRAY_SHARE_DIR/.geodata-transaction" ]; then
 		geodata_journal_stage committed || return 1
 	fi
-	geodata_recover || return 1
+	if [ "$result" = hold ]; then
+		GEODATA_PREPARING=0
+	else
+		geodata_recover || return 1
+	fi
 	if [ "$GEODATA_PREPARING" = 1 ]; then
 		for name in $GEODATA_FETCHED; do
 			rm -f "$XRAY_SHARE_DIR/$name.old" "$XRAY_SHARE_DIR/$name.new" || return 1
@@ -331,6 +348,14 @@ geodata_settle() {
 	GEODATA_FETCHED=""
 	rm -rf "$GEODATA_TMP_DIR/assets"
 	return 0
+}
+
+# config_install failed after geodata_settle hold: the previous config gets its
+# files back. A core that restarted on the new files reads the old ones again.
+geodata_install_rollback() {
+	[ -f "$XRAY_SHARE_DIR/.geodata-transaction" ] || return 0
+	geodata_journal_stage published && geodata_recover || return 1
+	! service_running || geodata_unchanged || core_restart || :
 }
 
 # A missing or unreadable profile cannot prove a file is unused.

@@ -46,6 +46,33 @@ pass 'full recovery keeps the inert fw4 input include'
 )
 pass 'wait_for_ready honours stop'
 
+# stop_child in BusyBox ash: SIGCHLD ends the wait at once; a core that ignores
+# TERM is killed when the 5 s timer (shortened here) ends, also across a Stop.
+XRAYWRT_LIB_DIR="$XRAYWRT_LIB_DIR" ash -s -- "$tmpdir" <<'ASH' || fail 'stop_child in ash'
+# Runtime ash has no errexit: an interrupted wait returns >128.
+set -u
+for m in constants helpers service; do . "$XRAYWRT_LIB_DIR/$m.sh"; done
+dir="$1"
+ms() { echo $(($(date +%s%N) / 1000000)); }
+command sleep 30 & core=$!
+t0=$(ms); stop_child "$core"; t=$(($(ms) - t0))
+! kill -0 "$core" 2>/dev/null || { echo 'core left running' >&2; exit 1; }
+[ "$t" -lt 500 ] || { echo "stop_child took $t ms after the core exited" >&2; exit 1; }
+[ -z "$(pgrep -P $$ -x sleep)" ] || { echo 'timer left behind' >&2; exit 1; }
+stop=0
+trap 'stop=1' TERM
+sleep() { echo "$1" >"$dir/timer"; command sleep 0.5; }
+sh -c "trap '' TERM; exec sleep 30" & core=$!
+while [ "$(cat /proc/$core/comm 2>/dev/null)" != sleep ]; do command sleep 0.01; done
+( command sleep 0.1; kill -TERM $$ ) &
+t0=$(ms); stop_child "$core"; t=$(($(ms) - t0))
+! kill -0 "$core" 2>/dev/null || { echo 'core ignoring TERM left running' >&2; exit 1; }
+[ "$(cat "$dir/timer")" = 5 ] || { echo "timer is not 5 s: $(cat "$dir/timer")" >&2; exit 1; }
+[ "$t" -ge 500 ] && [ "$t" -lt 3000 ] || { echo "SIGKILL after $t ms, not at the timer" >&2; exit 1; }
+[ "$stop" = 1 ] || { echo 'Stop lost during stop_child' >&2; exit 1; }
+ASH
+pass 'stop_child waits for its child, SIGKILL only at the 5 s timer'
+
 # Watchdog DNS probe: an A query straight to the core DNS inbound, past dnsmasq (spec 7.6).
 (
  nslookup() { printf '%s\n' "$*" >>"$tmpdir/nslookup.calls"; return "${NSLOOKUP_RC:-0}"; }

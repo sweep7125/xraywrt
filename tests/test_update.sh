@@ -39,7 +39,10 @@ https://mirror.test/files/file.apk' "$(github_routes $'https://github.com/r/file
 package_update update >/dev/null
 assert_eq $'app\ncore' "$(cat "$tmpdir/order")" upgrade
 app_version=1.0.0-r2 core_version=2.0.0-r1
+mkdir -p "$CORE_FLASH_STAGE_DIR"
+echo x >"$CORE_FLASH_STAGE_DIR/old.apk"
 package_update update-check | jq -e '.changes==""' >/dev/null
+assert_false 'leftover flash stage removed by a check with nothing to update' test -e "$CORE_FLASH_STAGE_DIR"
 app_version=1.0.0-r1
 manifest 11 1 '["2.0.0-r1"]'
 : >"$tmpdir/order"

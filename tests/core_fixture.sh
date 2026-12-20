@@ -10,6 +10,7 @@ setup_runtime_paths "$tmpdir"
 CORE_TMP_DIR="$PKG_TMP_DIR/core-update"
 CORE_JSON_FILE="$tmpdir/etc/core.json"
 XRAY_BIN="$tmpdir/opt/bin/xray"
+CORE_FLASH_STAGE_DIR="$tmpdir/opt/.stage"
 MEMINFO_FILE="$tmpdir/meminfo"
 printf 'MemAvailable:   200000 kB\n' >"$MEMINFO_FILE"
 free_kb=1000000

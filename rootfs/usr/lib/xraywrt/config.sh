@@ -119,11 +119,11 @@ config_profile_apply() {
 
 # Validate a candidate (generation + `run -test`), install it and publish
 # the runtime by hot apply or restart (spec 9.3/17). A core that does not start
-# gets the previous runtime back, and the previous config.json too.
+# gets the previous runtime back, and the previous config.json and geodata too.
 config_install() {
 	local candidate="$1" runtime_candidate="$PKG_TMP_DIR/runtime.candidate.json"
 	local old_profile="$PKG_TMP_DIR/profile.old" old_config="$XRAY_CONFIG.previous.$$"
-	local action=saved guard="" inputs="" warning="" params="" XRAY_RULE_REMOTE=""
+	local action=saved guard="" inputs="" warning="" params="" XRAY_RULE_REMOTE="" previous="$PROFILE_FILE"
 
 	# Same bytes: spare the flash and the restart.
 	if [ -f "$XRAY_CONFIG" ] && cmp -s "$candidate" "$XRAY_CONFIG"; then
@@ -137,7 +137,10 @@ config_install() {
 	ensure_dir "$PKG_TMP_DIR" || return 1
 	xray_config_prepare "$candidate"
 	service_running && [ -f "$SUPERVISOR_PID_FILE" ] && guard=live
-	if ! { xray_config_generate "$candidate" "$runtime_candidate" "$params" "$guard" && xray_config_test "$runtime_candidate"; }; then
+	# settings_load made $PROFILE_FILE the installed config's. A switch brings the
+	# files parked with <candidate>; that profile is the other subscription's.
+	[ -z "${SUBSCRIPTION_SWITCHING:-}" ] || previous=""
+	if ! { xray_config_generate "$candidate" "$runtime_candidate" "$params" "$guard" && xray_config_test "$runtime_candidate" "" "" "$previous" hold; }; then
 		rm -f "$runtime_candidate" "$runtime_candidate.profile"
 		return 1
 	fi
@@ -148,11 +151,13 @@ config_install() {
 			{ [ ! -f "$XRAY_CONFIG" ] || ln -f "$XRAY_CONFIG" "$old_config" 2>/dev/null || cp -p "$XRAY_CONFIG" "$old_config"; }
 	}; then
 		rm -f "$old_profile" "$old_config" "$runtime_candidate" "$runtime_candidate.profile"
+		geodata_install_rollback
 		err "Cannot back up $XRAY_CONFIG"
 		return 1
 	fi
 	if ! { cp "$candidate" "$XRAY_CONFIG.tmp" && chmod 600 "$XRAY_CONFIG.tmp" && mv -f "$XRAY_CONFIG.tmp" "$XRAY_CONFIG"; }; then
 		rm -f "$XRAY_CONFIG.tmp" "$runtime_candidate" "$runtime_candidate.profile" "$old_profile" "$old_config"
+		geodata_install_rollback
 		err "Cannot write $XRAY_CONFIG"
 		return 1
 	fi
@@ -173,10 +178,14 @@ config_install() {
 		else
 			rm -f "$XRAY_CONFIG"
 		fi
+		# After config.json: a power cut must not leave the new config on the old files.
+		geodata_install_rollback
 		config_profile_apply "$old_profile" >/dev/null 2>&1 || :
 		rm -f "$old_profile"
 		return 1
 	fi
+	# The core runs on the new files; a failed cleanup is finished by the next geodata_recover.
+	geodata_settle ok || :
 	if [ -n "$warning" ]; then
 		runtime_config_key_store ""
 	elif ! config_profile_apply "$old_profile"; then

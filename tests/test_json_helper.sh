@@ -110,7 +110,7 @@ status_args=(--argjson running false --argjson enabled false --arg state stopped
 "$helper" build status "${status_args[@]}" >"$tmpdir/lenient-status.json"
 assert_true 'status numeric snapshot leniency' jq -e '.lists == {dst:null,src:null,direct:0,direct_src:0}' "$tmpdir/lenient-status.json" >/dev/null
 pass 'JSON helper: empty and malformed status counts are null'
-parity 'empty profile has no targets' '{"locked":[],"mode":"core","mode_source":null,"fake_enabled":false,"direct_domains":null,"sniff":"0","dns":"redir-host","provider":{},"overrides":0,"targets":[],"sniff_skipped_targets":[],"reserved":[],"provider_lists":false}' build profile --arg mode core --arg dns redir-host --arg provider '' --arg overrides '' --arg targets '' --arg reserved ''
+parity 'empty profile has no targets' '{"locked":[],"mode":"core","mode_source":null,"fake_enabled":false,"direct_domains":null,"sniff":"0","dns":"redir-host","provider":{},"overrides":0,"targets":[],"sniff_skipped_targets":[],"site_tag_warnings":[],"reserved":[],"provider_lists":false}' build profile --arg mode core --arg dns redir-host --arg provider '' --arg overrides '' --arg targets '' --arg reserved ''
 parity 'diagnostics omit unused ports' '{"conflicts":[],"flash_free_kb":null,"tmp_xraywrt_kb":null,"ram_available_kb":null,"xray_rss_kb":null,"router_model":null,"dns_guard_error":null,"openwrt":null,"uptime_s":null,"xray_uptime_s":null,"local_time":null,"conntrack":{"count":null,"max":null},"flow_offloading":"off","wan_dns":[],"config_test":{"valid":null,"output":[]}}' build diagnostics --arg ports ''
 printf '%s\n' '{"id":"10-3","started":10,"state":"ok"}' >"$tmpdir/history-valid.json"
 printf '%s\n' '{"id":"10-x","started":10,"state":"ok"}' >"$tmpdir/history-invalid.json"
@@ -147,4 +147,4 @@ for i in "${!lax_inputs[@]}"; do
  pass "JSON helper: native leniency emits strict JSON [${lax_inputs[$i]}]"
 done
 
-parity 'profile targets of My rules and reserved tags' '{"locked":[],"mode":"fake-ip","mode_source":null,"fake_enabled":false,"direct_domains":null,"sniff":"0","dns":"","provider":{},"overrides":0,"targets":["proxy","pool"],"sniff_skipped_targets":[],"reserved":["direct"],"provider_lists":false}' build profile --arg mode fake-ip --arg dns '' --arg provider '' --arg overrides '' --arg targets $'proxy\npool' --arg reserved direct
+parity 'profile targets of My rules and reserved tags' '{"locked":[],"mode":"fake-ip","mode_source":null,"fake_enabled":false,"direct_domains":null,"sniff":"0","dns":"","provider":{},"overrides":0,"targets":["proxy","pool"],"sniff_skipped_targets":[],"site_tag_warnings":[],"reserved":["direct"],"provider_lists":false}' build profile --arg mode fake-ip --arg dns '' --arg provider '' --arg overrides '' --arg targets $'proxy\npool' --arg reserved direct

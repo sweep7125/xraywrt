@@ -502,7 +502,7 @@ free_kb="$tight_kb"
 (
 	printf 'MemAvailable:   %s kB\n' $(((new_size + 16777216) / 1024 + 2)) >"$MEMINFO_FILE"
 	if core_update 2>/dev/null; then fail 'tight without RAM for the old .apk accepted'; fi
-	[[ "$CORE_ERROR" == 'not enough RAM for the rollback copy '*'; --no-rollback installs without it' ]] || fail "old .apk RAM: $CORE_ERROR"
+	[[ "$CORE_ERROR" == 'not enough RAM or flash for the rollback copy '*'; --no-rollback installs without it' ]] || fail "old .apk RAM: $CORE_ERROR"
 	assert_old_pkg_kept 'old .apk RAM'
 )
 install_old_pkg
@@ -529,6 +529,205 @@ install_old_pkg
 	[[ "$CORE_ERROR" == 'not enough flash: need 68 MiB, '* ]] || fail "installed-size: $CORE_ERROR"
 )
 pass 'pkgcore tight flash refusals and --no-rollback'
+
+# Short RAM: the unpacked candidate is checked on flash next to the core and removed
+# before the install step looks at free flash. The 1 MiB installed-size does not fit
+# into RAM 512 KiB above the reserve; the small .apk and the rollback copy do.
+eval "real_$(declare -f core_candidate_test)"
+eval "real_$(declare -f core_asset_fetch)"
+flash_candidate="$CORE_FLASH_STAGE_DIR/candidate/opt/xraywrt/bin/xray"
+low_ram() { printf 'MemAvailable:   %s kB\n' $((16384 + 512)) >"$MEMINFO_FILE"; }
+check_space_error='not enough RAM or flash to check the core: need 17 MiB of RAM or 5 MiB of flash [E:core_check_space|17|5]'
+check_ram_error='not enough RAM to check the core: need 16 MiB [E:core_check_ram|16]'
+assert_no_candidate() {
+	assert_false "$1: nothing unpacked" grep -q '^apk extract' "$tmpdir/apk.log"
+	assert_false "$1: no flash candidate" test -e "$CORE_FLASH_STAGE_DIR"
+}
+install_old_pkg
+(
+	core_candidate_test() {
+		echo "$1" >"$tmpdir/candidate"
+		[ ! -e "$CORE_FLASH_STAGE_DIR" ] || fail 'enough RAM: flash candidate created'
+		real_core_candidate_test "$@"
+	}
+	core_update || fail "enough RAM: $CORE_ERROR"
+)
+assert_eq "$CORE_TMP_DIR/candidate/opt/xraywrt/bin/xray" "$(cat "$tmpdir/candidate")" 'enough RAM: candidate checked in RAM'
+assert_false 'enough RAM: nothing under the core directory' test -e "$CORE_FLASH_STAGE_DIR"
+install_old_pkg
+low_ram
+rm -f "$tmpdir/candidate"
+(
+	export APK_TEST_ISIZE=1048576
+	core_candidate_test() { echo "$1" >"$tmpdir/candidate"; real_core_candidate_test "$@"; }
+	core_free_kb() {
+		[ "$1" != "${XRAY_BIN%/*}" ] || [ ! -e "$CORE_FLASH_STAGE_DIR/candidate" ] || fail 'flash candidate left for the install step'
+		echo "$free_kb"
+	}
+	core_update || fail "short RAM: $CORE_ERROR"
+)
+assert_file_contains "$tmpdir/apk.log" "apk extract --allow-untrusted --destination $CORE_FLASH_STAGE_DIR/candidate $CORE_TMP_DIR/new.apk" 'short RAM: unpacked on flash'
+assert_eq "$flash_candidate" "$(cat "$tmpdir/candidate")" 'short RAM: candidate checked on flash'
+assert_eq "$new_version" "$(cat "$tmpdir/apk.installed")" 'short RAM: new package installed'
+assert_true 'short RAM: new core on flash' cmp -s "$tmpdir/pkgcore-core" "$XRAY_BIN"
+assert_false 'short RAM: flash candidate removed' test -e "$CORE_FLASH_STAGE_DIR"
+assert_false 'short RAM: RAM stage removed' test -e "$CORE_TMP_DIR"
+# Tight flash holds the new core only without the old one: no room for a candidate.
+for flash in short tight; do
+	install_old_pkg
+	low_ram
+	(
+		export APK_TEST_ISIZE=1048576
+		free_kb=4096
+		[[ $flash == short ]] || free_kb=$(((1048576 + 4194304 - old_bin + 1023) / 1024))
+		if core_update 2>/dev/null; then fail "$flash flash and short RAM accepted"; fi
+		assert_eq "$check_space_error" "$CORE_ERROR" "$flash flash and short RAM: coded error"
+	)
+	assert_old_pkg_kept "$flash flash and short RAM"
+	assert_no_candidate "$flash flash and short RAM"
+done
+# RAM at the reserve after the download: the core's test run has no memory even on flash.
+install_old_pkg
+(
+	core_asset_fetch() { real_core_asset_fetch "$@" && printf 'MemAvailable:   16384 kB\n' >"$MEMINFO_FILE"; }
+	if core_update 2>/dev/null; then fail 'RAM at the reserve accepted'; fi
+	assert_eq "$check_ram_error" "$CORE_ERROR" 'RAM at the reserve: coded error'
+)
+assert_old_pkg_kept 'RAM at the reserve'
+assert_no_candidate 'RAM at the reserve'
+for fault in version config; do
+	install_old_pkg
+	low_ram
+	(
+		export APK_TEST_ISIZE=1048576
+		if [[ $fault == version ]]; then
+			export VERSION_LINE='xcore 0.23.0 (Xray 26.11.1 compatible) (rust linux/aarch64)'
+			error='core candidate version does not match the release package version'
+		else
+			export REJECT=1
+			error='new core rejects the current config: Failed to start: main: failed to load config files: [x/ > bad [E:core_config|Failed to start: main: failed to load config files: [x/ > bad]'
+		fi
+		if core_update 2>/dev/null; then fail "flash candidate $fault accepted"; fi
+		assert_eq "$error" "$CORE_ERROR" "flash candidate $fault: error"
+	)
+	assert_file_contains "$tmpdir/apk.log" "apk extract --allow-untrusted --destination $CORE_FLASH_STAGE_DIR/candidate " "flash candidate $fault: unpacked on flash"
+	assert_false "flash candidate $fault: removed" test -e "$CORE_FLASH_STAGE_DIR"
+	assert_old_pkg_kept "flash candidate $fault"
+done
+# A power loss during the flash check leaves the candidate: the next run removes it.
+install_old_pkg
+mkdir -p "${flash_candidate%/*}"
+echo stale >"$flash_candidate"
+core_update || fail "update after an interrupted flash check: $CORE_ERROR"
+assert_false 'leftover flash candidate removed' test -e "$CORE_FLASH_STAGE_DIR"
+pass 'core candidate checked on flash when RAM is short'
+
+# Short RAM for the rollback copy: RAM holds the new package and its candidate but not
+# the 8 KiB larger old package, so the copy goes to flash when the install still fits.
+copy_low_ram() { printf 'MemAvailable:   %s kB\n' $(((new_size + 16777216) / 1024 + 2)) >"$MEMINFO_FILE"; }
+flash_copy="$CORE_FLASH_STAGE_DIR/old.apk"
+install_old_pkg
+copy_low_ram
+(
+	eval "real_$(declare -f pkg_install_file)"
+	pkg_install_file() {
+		[ -f "$flash_copy" ] && [ ! -e "$CORE_TMP_DIR/old.apk" ] || fail 'short RAM: rollback copy not on flash during the install'
+		real_pkg_install_file "$@"
+	}
+	core_update || fail "rollback copy on flash: $CORE_ERROR"
+)
+assert_eq "$new_version" "$(cat "$tmpdir/apk.installed")" 'rollback copy on flash: new package installed'
+assert_eq "apk add --allow-untrusted $CORE_TMP_DIR/new.apk" "$(grep -E '^apk (add|del)' "$tmpdir/apk.log")" 'rollback copy on flash: normal path stays normal'
+assert_false 'rollback copy on flash: flash emptied' test -e "$CORE_FLASH_STAGE_DIR"
+assert_false 'rollback copy on flash: RAM stage removed' test -e "$CORE_TMP_DIR"
+# Tight flash counts the removed old core: an old binary 64 KiB larger leaves room for the copy.
+for ready in pkgcoreold nothing; do
+	install_old_pkg
+	copy_low_ram
+	head -c 65536 /dev/zero >>"$XRAY_BIN"
+	free_kb=$(((bin_size + 4194304 - old_bin - 65536 + old_size + 1023) / 1024 + 1))
+	[ $((free_kb * 1024)) -lt $((bin_size + 4194304)) ] || fail 'fixture: flash copy test must be tight'
+	ready_with="$ready"
+	if core_update 2>/dev/null; then fail "tight flash copy, $ready starts: accepted"; fi
+	assert_eq "apk del xraywrt-core
+apk add --allow-untrusted $CORE_TMP_DIR/new.apk
+apk del xraywrt-core
+apk add --allow-untrusted $flash_copy" "$(grep -E '^apk (add|del)' "$tmpdir/apk.log")" "tight flash copy, $ready starts: restored from flash"
+	assert_old_pkg_kept "tight flash copy, $ready starts"
+	assert_false "tight flash copy, $ready starts: flash emptied" test -e "$CORE_FLASH_STAGE_DIR"
+done
+assert_eq 'new core failed to start; previous core restored, but it did not start either [E:core_restore_unready|new core failed to start]' "$CORE_ERROR" 'failed restore from flash'
+# A copy that leaves a normal install too little flash makes it tight.
+for ready in pkgcore pkgcoreold; do
+	install_old_pkg
+	copy_low_ram
+	free_kb=$(((bin_size + 4194304 + 1023) / 1024))
+	[ $((free_kb * 1024 - old_size)) -lt $((bin_size + 4194304)) ] || fail 'fixture: the copy must make the install tight'
+	ready_with="$ready"
+	if [[ $ready == pkgcore ]]; then
+		core_update || fail "copy makes the install tight: $CORE_ERROR"
+		assert_eq "apk del xraywrt-core
+apk add --allow-untrusted $CORE_TMP_DIR/new.apk" "$(grep -E '^apk (add|del)' "$tmpdir/apk.log")" 'copy makes the install tight: del old, then add new'
+		assert_eq $'stop\nstart pkgcore' "$(cat "$tmpdir/svc.log")" 'copy makes the install tight: stopped while replaced'
+		assert_eq "$new_version" "$(cat "$tmpdir/apk.installed")" 'copy makes the install tight: new package installed'
+	else
+		if core_update 2>/dev/null; then fail 'copy makes the install tight, new core fails: accepted'; fi
+		assert_eq "apk del xraywrt-core
+apk add --allow-untrusted $CORE_TMP_DIR/new.apk
+apk del xraywrt-core
+apk add --allow-untrusted $flash_copy" "$(grep -E '^apk (add|del)' "$tmpdir/apk.log")" 'copy makes the install tight, new core fails: restored from flash'
+		assert_old_pkg_kept 'copy makes the install tight, new core fails'
+	fi
+	assert_false "copy makes the install tight, $ready starts: flash emptied" test -e "$CORE_FLASH_STAGE_DIR"
+done
+# No copy on flash that would make a tight install not fit.
+for optional in false true; do
+	install_old_pkg
+	copy_low_ram
+	free_kb="$tight_kb"
+	(
+		rollback_optional="$optional" core_warning=""
+		if [[ $optional == false ]]; then
+			if core_update 2>/dev/null; then fail "tight flash, no room for the copy: accepted"; fi
+			assert_eq "not enough RAM or flash for the rollback copy $old_asset (1 MiB); --no-rollback installs without it" "$CORE_ERROR" "tight flash, no room for the copy: error"
+		else
+			core_update 2>/dev/null || fail "tight flash, optional copy: $CORE_ERROR"
+			assert_eq 'The core was updated without a backup copy of the previous one. [E:core_no_backup]' "$core_warning" "tight flash, optional copy: warning"
+		fi
+	)
+	if [[ $optional == false ]]; then
+		assert_old_pkg_kept "tight flash, no room for the copy"
+		assert_false "tight flash, no room for the copy: service untouched" test -e "$tmpdir/svc.log"
+		assert_false "tight flash, no room for the copy: apk untouched" grep -qE '^apk (add|del)' "$tmpdir/apk.log"
+	else
+		assert_eq "$new_version" "$(cat "$tmpdir/apk.installed")" "tight flash, optional copy: installed"
+	fi
+	assert_false "tight flash, rollback_optional=$optional: nothing on flash" test -e "$CORE_FLASH_STAGE_DIR"
+done
+# No recorded size: the new package's size decides RAM or flash; the copy is capped by the room chosen.
+install_old_pkg
+jq '.size=null' "$tmpdir/old.json" >"$CORE_JSON_FILE"
+mkdir -p "$CORE_TMP_DIR"
+(
+	core_fetch_verified() { echo "$2:$3:$5" >"$tmpdir/limit"; }
+	printf 'MemAvailable:   %s kB\n' $((16384 + 8)) >"$MEMINFO_FILE"
+	core_pkg_old_fetch 100000 4096
+	assert_eq "$CORE_TMP_DIR/old.apk:8192:" "$(cat "$tmpdir/limit")" 'no size, RAM enough by the estimate: RAM, capped by RAM'
+	core_pkg_old_fetch 100000 8192
+	assert_eq "$flash_copy:100000:" "$(cat "$tmpdir/limit")" 'no size, RAM short by the estimate: flash, capped by flash'
+	core_pkg_old_fetch $((CORE_ASSET_MAX_BYTES + 1)) 8192
+	assert_eq "$flash_copy:$CORE_ASSET_MAX_BYTES:" "$(cat "$tmpdir/limit")" 'no size on flash: capped at the asset maximum'
+	assert_false 'no size, neither RAM nor flash' core_pkg_old_fetch 8192 8192
+)
+printf 'MemAvailable:   200000 kB\n' >"$MEMINFO_FILE"
+rm -rf "$CORE_TMP_DIR" "$CORE_FLASH_STAGE_DIR"
+# A power loss leaves the copy on flash: the next run removes it.
+install_old_pkg
+mkdir -p "$CORE_FLASH_STAGE_DIR"
+echo stale >"$flash_copy"
+core_update || fail "update after an interrupted flash copy: $CORE_ERROR"
+assert_false 'leftover flash copy removed' test -e "$CORE_FLASH_STAGE_DIR"
+pass 'rollback copy kept on flash when RAM is short'
 
 # Old UCI cannot redirect the package update.
 install_old_pkg

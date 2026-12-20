@@ -22,11 +22,13 @@ nft_fill_set() {
 	local set="$1" file="$2"
 
 	[ -s "$file" ] || return 0
-	{ grep -v ';' "$file" || true; } | awk -v t="$NFT_TABLE_NAME" -v s="$set" '
-		{ chunk = chunk (n ? "," : "") $0; n++ }
-		n == 512 { print "add element inet " t " " s " { " chunk " }"; chunk = ""; n = 0 }
-		END { if (n) print "add element inet " t " " s " { " chunk " }" }
-	' >>"$NFT_FILE"
+	# Written piece by piece: joining a chunk into one string is quadratic in BusyBox awk.
+	awk -v t="$NFT_TABLE_NAME" -v s="$set" '
+		index($0, ";") { next }
+		{ printf "%s%s", (n++ ? "," : "add element inet " t " " s " { "), $0 }
+		n == 512 { print " }"; n = 0 }
+		END { if (n) print " }" }
+	' "$file" >>"$NFT_FILE"
 }
 
 nft_has_plain_entries() {
@@ -330,7 +332,7 @@ nft_render() {
 	fi
 	if [ -s "$RULES_FILE" ]; then
 		lists_rules_remote_json >"$dir/personal-caches.json" || return 1
-		lists_rule_targets | lists_rules packet-addresses "$RULES_FILE" "$dir/personal-caches.json" "$RUNTIME_CONFIG" "$(profile_get skip-direct)" >"$personal" || return 1
+		lists_rule_targets | lists_rules packet-addresses "$RULES_FILE" "$dir/personal-caches.json" "$RUNTIME_CONFIG" "$(profile_get skip-direct)" "$(profile_entries skip-sites)" >"$personal" || return 1
 	else
 		: >"$personal" || return 1
 	fi
