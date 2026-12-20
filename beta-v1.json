@@ -1,52 +1,52 @@
 {
   "schema": 1,
-  "published": 1797722884,
+  "published": 1797809759,
   "channel": "beta",
   "app": {
-    "version": "0.2.2-r1",
+    "version": "0.2.3-r1",
     "revoked": [],
     "assets": {
       "luci-app-xraywrt": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt/releases/download/v0.2.2-rc1/luci-app-xraywrt-0.2.2-r1.apk"
+          "https://github.com/sweep7125/xraywrt/releases/download/v0.2.3-rc1/luci-app-xraywrt-0.2.3-r1.apk"
         ],
-        "sha256": "fa3c1151879dab41969e24bef251abe2fcef19266e0e3989578b4ec5c7d05f65"
+        "sha256": "1512afcf6ebe31648c243a61617dec3c6cd827ba1cf0ca712ff14daf65eb88fc"
       },
       "luci-i18n-xraywrt-ru": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt/releases/download/v0.2.2-rc1/luci-i18n-xraywrt-ru-0.2.2-r1.apk"
+          "https://github.com/sweep7125/xraywrt/releases/download/v0.2.3-rc1/luci-i18n-xraywrt-ru-0.2.3-r1.apk"
         ],
-        "sha256": "01e3f2e6d23a80ca32405ebae5db153370b23e60064e8f574f35da7e383449f8"
+        "sha256": "3569742fc3e1a4a95c855216c1c62b6407c54d7575d1a6435fc4e29dfc9f78ee"
       }
     }
   },
   "core": {
-    "version": "0.29.0-r2",
+    "version": "0.30.0-r1",
     "revoked": [],
     "assets": {
       "aarch64_cortex-a53": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.29.0/xraywrt-core_0.29.0-r2_aarch64_cortex-a53.apk"
+          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r1_aarch64_cortex-a53.apk"
         ],
-        "sha256": "1e067304738ae30e0b246322e53c62571139b860a1a60901e080939df25fc685"
+        "sha256": "ac54530e97bcd925099ee64495a8670c8086cac13d383f47fc10f28fa1560e82"
       },
       "aarch64_cortex-a72": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.29.0/xraywrt-core_0.29.0-r2_aarch64_cortex-a72.apk"
+          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r1_aarch64_cortex-a72.apk"
         ],
-        "sha256": "3d1d9283223041a6441e1e383a26ea4dbdec89ebfb1d76386b42f50aba1e7546"
+        "sha256": "eee6093aeb926ba460540dd52fc61e67b7e8879d1ba66cfb1fbedb26ae36cb71"
       },
       "aarch64_cortex-a76": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.29.0/xraywrt-core_0.29.0-r2_aarch64_cortex-a76.apk"
+          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r1_aarch64_cortex-a76.apk"
         ],
-        "sha256": "c6cced996f2abf8d029ab4a4d39e0fa7c7e4acd7c1837938be93c4595e351af4"
+        "sha256": "6917bc135db841950d46a6a339902dcd4de0de6a4e7277e4410df450db0d0847"
       },
       "aarch64_generic": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.29.0/xraywrt-core_0.29.0-r2_aarch64_generic.apk"
+          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r1_aarch64_generic.apk"
         ],
-        "sha256": "1b467709db855f1fb0d60ef86e7e166ca7e4ef752f031cf77a428213d3b1df4c"
+        "sha256": "d76ccf5e99da7d3f214e22f0b8dba0e3ade2fa3b406b068a30be404ee50ba4f9"
       }
     }
   }
