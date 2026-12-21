@@ -57,24 +57,24 @@ function schedule(key, current, provider, locked) {
 	return [ E('div', { class: 'mw-row' }, [ E('label', { for: id }, text(_('Schedule'))), select ]) ];
 }
 
-// Only the next check reads the other channel's manifest: nothing is installed or downgraded here.
-function channelSelect(current) {
+// Shown only on beta, as the way back: beta is entered only with the install command.
+// Only the next check reads the stable manifest: nothing is installed or downgraded here.
+function channelSelect() {
 	const id = 'mw-update_channel';
 	const select = E('select', { id, class: 'cbi-input-select', disabled: api.readOnly() || null },
 		[ [ 'stable', _('Stable') ], [ 'beta', _('Beta') ] ].map(([ value, label ]) =>
-			E('option', { value, selected: value === current ? '' : null }, text(label))));
-	select.value = current;
+			E('option', { value, selected: value === 'beta' ? '' : null }, text(label))));
+	select.value = 'beta';
 	select.addEventListener('change', () => api.busy(select, async () => {
-		const value = select.value;
-		select.value = current;
-		// Stable is the default: no option stored.
-		if (value === 'beta') uci.set('xraywrt', 'settings', 'update_channel', 'beta');
-		else uci.unset('xraywrt', 'settings', 'update_channel');
+		select.value = 'beta';
+		// Stable is the default: no option stored; beta_since is the updater's record of the beta term.
+		uci.unset('xraywrt', 'settings', 'update_channel');
+		uci.unset('xraywrt', 'settings', 'beta_since');
 		// The shown check belongs to the old channel.
 		await applyChanges(() => api.job('update-check').catch(() => {}));
 	}));
 	return [ E('div', { class: 'mw-row' }, [ E('label', { for: id }, text(_('Update channel'))), select ]),
-		...(current === 'beta' ? [ E('p', { class: 'cbi-value-description' }, text(_('Beta versions come out before stable ones and may contain errors.'))) ] : []) ];
+		E('p', { class: 'cbi-value-description' }, text(_('After a stable release the router returns to stable updates by itself.'))) ];
 }
 
 // The subscription has one interval, its own: on or off. Without a valid one
@@ -137,7 +137,7 @@ function packageSection(status) {
 		...schedule('package_update_interval', state.interval || 'never'),
 		// The select shows the saved value until the applied change re-renders the page.
 		...((state.interval || 'never') === 'never' ? [] : [ E('p', { class: 'cbi-value-description' }, text(_('Installs in the 04:00 hour, router time.'))) ]),
-		...channelSelect(state.channel === 'beta' ? 'beta' : 'stable')
+		...(state.channel === 'beta' ? channelSelect() : [])
 	]);
 }
 

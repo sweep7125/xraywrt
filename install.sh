@@ -6,6 +6,7 @@
 # update manifest, as for the app's own updater (update.sh).
 # Non-interactive: XRAYWRT_ACTION=install|remove XRAYWRT_LANGUAGE=en|ru
 # XRAYWRT_CHANNEL=stable|beta (default: the router's channel, stable on a fresh router).
+# Beta lasts until the next stable publication; XRAYWRT_CHANNEL=beta starts it again.
 # Tests: XRAYWRT_RELEASE_URL serves <channel>-v1.json(.sig) and the APKs by file name;
 # XRAYWRT_UPDATE_KEYS replaces the embedded public keys.
 # -f: signed URL lists are split unquoted and must not undergo pathname expansion.
@@ -165,11 +166,15 @@ resolve_channel() {
 }
 
 # save_channel: the updater (settings.sh) reads only "beta"; stable is the absent option.
+# beta_since is the updater's record of the consent (update.sh): an explicit choice starts
+# a new term, a plain command on a beta router keeps it.
 save_channel() {
 	if [ "$CHANNEL" = beta ]; then
 		uci set xraywrt.settings.update_channel=beta
 	else
 		uci -q delete xraywrt.settings.update_channel || true
+	fi && if [ "$CHANNEL" = stable ] || [ -n "${XRAYWRT_CHANNEL:-}" ]; then
+		uci -q delete xraywrt.settings.beta_since || true
 	fi && uci commit xraywrt
 }
 
@@ -399,6 +404,11 @@ service_warn() {
 do_install() {
 	local lang="" fresh=1 result="" reason="" before="" after="" core_updated=0
 
+	# A beta router's own check first: a stable release since the consent returns it to stable (update.sh).
+	if [ -z "${XRAYWRT_CHANNEL:-}" ] && [ "$(resolve_channel)" = beta ] && pkg_installed "$PKG" && [ -x "$XRAYWRT_BIN" ]; then
+		log "Checking for updates..."
+		"$XRAYWRT_BIN" update-check >/dev/null 2>&1 || :
+	fi
 	CHANNEL="$(resolve_channel)" || exit 1
 	lang="$(resolve_language)"
 	if pkg_installed "$PKG"; then

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.4
+
+- Beta updates last until the next stable release: then the router returns to stable updates by itself. Beta is turned on only with the install command (`XRAYWRT_CHANNEL=beta`); the Updates page only offers the way back to Stable.
+
 ## 0.2.3
 
 - When the core rejects a configuration, the error shows its reason instead of a list of deprecation warnings, even for a subscription with many servers.

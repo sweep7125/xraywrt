@@ -220,6 +220,7 @@ EOF_PROVIDER
 
 	settings_uci_read package_update_interval never; PACKAGE_UPDATE_INTERVAL="$setting"
 	# Set only by install.sh (XRAYWRT_CHANNEL), never by the provider; anything but beta is stable.
+	# The updater (update.sh, at the next stable release) and the Updates page only remove it.
 	settings_uci_read update_channel; UPDATE_CHANNEL=stable
 	[ "$setting" != beta ] || UPDATE_CHANNEL=beta
 	UPDATE_MIRRORS=""

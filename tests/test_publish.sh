@@ -122,12 +122,15 @@ assert_false 'beta preview never uploads' test -e uploads
 NOW=99 "$publish" "${beta[@]}"
 assert_eq 'beta-v1.json
 beta-v1.json.sig' "$(git --git-dir=origin.git ls-tree --name-only updates)" 'first beta publication writes only beta'
-git --git-dir=origin.git show updates:beta-v1.json | jq -e '.channel=="beta" and .published==99 and .app.version=="1.0.0-r1" and (.app.assets["luci-app-xraywrt"].urls[0]|endswith("/v1.0.0-rc1/luci-app-xraywrt-1.0.0-r1.apk"))' >/dev/null ||
+git --git-dir=origin.git show updates:beta-v1.json | jq -e '.channel=="beta" and .published==99 and .stable==0 and .app.version=="1.0.0-r1" and (.app.assets["luci-app-xraywrt"].urls[0]|endswith("/v1.0.0-rc1/luci-app-xraywrt-1.0.0-r1.apk"))' >/dev/null ||
  fail 'beta manifest names the rc release and the PKG_VERSION package'
 assert_eq releases/v2.0.0 "$(cat prereleases)" 'a new beta core release is a pre-release'
 assert_false 'second channel needs both components' "$publish" --channel stable app v1.0.0 --key ../main.sec --no-push
 "$publish" "${pair[@]}" --key ../main.sec
 assert_eq releases/v2.0.0 "$(cat prereleases)" 'the existing core release is reused'
+# beta_stable: the "stable" field of the published beta manifest (update.sh ends beta when it grows).
+beta_stable() { git --git-dir=origin.git show updates:beta-v1.json | jq .stable; }
+assert_eq 100 "$(beta_stable)" 'stable publication: beta names it'
 before=$(git rev-parse updates)
 assert_false 'equal timestamp' "$publish" --channel stable app v1.0.1 --key ../main.sec
 export NOW=101
@@ -136,7 +139,8 @@ assert_false 'revoked target' "$publish" --channel stable app v1.0.1 --revoke 1.
 assert_eq "$before" "$(git rev-parse updates)" 'preview leaves existing branch unchanged'
 assert_eq "$before" "$(git --git-dir=origin.git rev-parse updates)" 'preview leaves remote unchanged'
 "$publish" --channel stable app v1.0.2 --revoke 1.0.0-r1 <../backup.sec
-git --git-dir=origin.git show updates:stable-v1.json | jq -e '.published==101 and .app.revoked==["1.0.0-r1"] and .core.version=="2.0.0-r1"'
+git --git-dir=origin.git show updates:stable-v1.json | jq -e '.published==101 and .app.revoked==["1.0.0-r1"] and .core.version=="2.0.0-r1" and (has("stable")|not)'
+assert_eq 101 "$(beta_stable)" 'stable publication with a revocation: beta names it'
 assert_eq 1 "$(git worktree list | grep -c .)" 'worktrees cleaned'
 [[ -z $(find tmp -name key.sec) ]] || fail 'temporary secret leaked'
 pass 'publisher validates pair, key and timestamp, isolates previews and cleans up'
@@ -147,6 +151,7 @@ for arch in aarch64_generic aarch64_cortex-a53 aarch64_cortex-a72 aarch64_cortex
 "$publish" --channel stable core 2.0.0-r2 apks --key ../main.sec
 assert_eq 9 "$(find releases/v2.0.0 -type f | wc -l)" 'r2 packages added to the existing release'
 assert_eq 8 "$(grep -c xraywrt-core_2.0.0-r releases/v2.0.0/SHA256SUMS-core)" 'checksums of both revisions'
+assert_eq 102 "$(beta_stable)" 'core-only stable publication: beta names it'
 (cd apks && sha256sum -c ../releases/v2.0.0/SHA256SUMS-core >/dev/null) || fail 'merged checksums verify'
 # A re-run after a partly failed publish: one r2 line is missing, another is stale.
 sed -i -e '/r2_aarch64_cortex-a53/d' -e '/r2_aarch64_generic/s/^./0/' releases/v2.0.0/SHA256SUMS-core
@@ -160,6 +165,7 @@ export NOW=104
 rm uploads
 "$publish" --channel stable core 2.0.0-r2 apks --revoke 2.0.0-r1 --key ../main.sec
 assert_false 'republish uploads nothing' test -e uploads
+assert_eq 104 "$(beta_stable)" 'core revocation: beta names it'
 export NOW=105
 echo changed >apks/xraywrt-core_2.0.0-r2_aarch64_generic.apk
 assert_false 'changed package' "$publish" --channel stable core 2.0.0-r2 apks --key ../main.sec
@@ -169,6 +175,7 @@ pass 'core revision is added to the existing release and never overwrites a pack
 # Stable refreshes beta: same pair, beta's own revocations kept; never lower than beta.
 export NOW=106
 "$publish" --channel beta app v1.1.0-rc1 --revoke 1.0.9-r1 --key ../main.sec
+assert_eq 104 "$(beta_stable)" 'beta publication names the current stable one'
 export NOW=107
 rm -f uploads
 before=$(git --git-dir=origin.git rev-parse updates)
@@ -182,7 +189,8 @@ assert_eq '"stable"
 ["1.0.0-r1"]
 "beta"
 ["1.0.0-r1","1.0.9-r1"]' "$(jq -c '.channel, .app.revoked' stable.json beta.json)" 'beta keeps its revocations'
-assert_eq "$(jq -S 'del(.channel, .app.revoked)' stable.json)" "$(jq -S 'del(.channel, .app.revoked)' beta.json)" 'beta is the stable pair'
+assert_eq "$(jq -S 'del(.channel, .app.revoked)' stable.json)" "$(jq -S 'del(.channel, .app.revoked, .stable)' beta.json)" 'beta is the stable pair'
+assert_eq 108 "$(jq .stable beta.json)" 'beta names the new stable publication'
 assert_eq 1 "$(git --git-dir=origin.git rev-list --count updates^..updates -- beta-v1.json stable-v1.json)" 'one commit'
 assert_eq 2 "$(git --git-dir=origin.git show --name-only --format= updates | grep -c 'v1.json$')" 'both manifests in that commit'
 # A new stable core release is a full release.

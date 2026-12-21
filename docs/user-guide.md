@@ -237,10 +237,10 @@ subscription after the official sources). A signed manifest from GitHub itself i
 since no copy can be newer; otherwise every source is checked and the newest signed
 manifest is used, so a stale mirror cannot hold back updates.
 Old checkboxes migrate: subscription on is **From subscription**, off is **Never**; app and core
-on is **Daily**. **Update channel** beside the app and core schedule chooses **Stable** or **Beta**
-(beta versions come out earlier and may contain errors). Saving it installs nothing and never
-downgrades: the page checks the chosen channel at once, and later checks and installs use it.
-The install command with `XRAYWRT_CHANNEL` sets the same channel (see README).
+on is **Daily**. Beta is turned on only by the install command with `XRAYWRT_CHANNEL=beta` (see
+README) and lasts until the next stable release: then the router returns to stable updates by
+itself. On beta, **Update channel** beside the app and core schedule leads back: choosing
+**Stable** installs nothing and never downgrades; the page checks the stable channel at once.
 
 ### Provider locks
 

@@ -70,6 +70,15 @@ assert_eq beta "$(uci get xraywrt.settings.update_channel)" "beta saves the opti
 CHANNEL=stable save_channel
 CHANNEL=stable save_channel
 assert_eq "" "$(cat "$FAKE_UCI_DB")" "stable deletes the option, also when absent"
+# beta_since (update.sh) is the beta term: an explicit choice starts a new one, a plain command keeps it.
+uci set xraywrt.settings.beta_since=5
+CHANNEL=beta save_channel
+assert_eq 5 "$(uci get xraywrt.settings.beta_since)" "plain command keeps the beta term"
+XRAYWRT_CHANNEL=beta CHANNEL=beta save_channel
+assert_eq "xraywrt.settings.update_channel=beta" "$(cat "$FAKE_UCI_DB")" "explicit beta starts a new term"
+uci set xraywrt.settings.beta_since=5
+CHANNEL=stable save_channel
+assert_eq "" "$(cat "$FAKE_UCI_DB")" "stable deletes the channel and the term"
 pass "update channel resolved and saved"
 
 CORE="$tmpdir/xray"
@@ -749,7 +758,19 @@ pass "upgrade updates managed core before the app"
  assert_eq $'core-update:beta\napp:beta' "$(cat "$tmpdir/channel-order")" "update: beta saved before the core step"
  : >"$tmpdir/channel-order"
  do_install >/dev/null
- assert_eq $'core-update:beta\napp:beta' "$(cat "$tmpdir/channel-order")" "unset keeps beta"
+ assert_eq $'update-check:beta\ncore-update:beta\napp:beta' "$(cat "$tmpdir/channel-order")" "unset keeps beta after the router's own check"
+ # The plain command's check ends an expired beta term (update.sh) before the channel is chosen; its failure is ignored.
+ cp "$XRAYWRT_BIN" "$tmpdir/channel-core.saved"
+ printf '[ "$1" != update-check ] || { uci -q delete xraywrt.settings.update_channel; echo noise; echo Error: x >&2; exit 1; }\n' >>"$XRAYWRT_BIN"
+ : >"$tmpdir/channel-order"
+ out="$(do_install 2>&1)"
+ assert_eq $'update-check:beta\ncore-update:\napp:' "$(cat "$tmpdir/channel-order")" "a check that left beta: the update goes stable"
+ [[ "$out" != *noise* && "$out" != *"Error: x"* ]] || fail "the check's output stays out of the installer's: $out"
+ : >"$tmpdir/channel-order"
+ do_install >/dev/null
+ assert_eq $'core-update:\napp:' "$(cat "$tmpdir/channel-order")" "a stable router runs no check"
+ mv "$tmpdir/channel-core.saved" "$XRAYWRT_BIN"
+ uci set xraywrt.settings.update_channel=beta
  : >"$tmpdir/channel-order"
  XRAYWRT_CHANNEL=stable do_install >/dev/null
  assert_eq $'core-update:\napp:' "$(cat "$tmpdir/channel-order")" "stable deletes the option before the core step"

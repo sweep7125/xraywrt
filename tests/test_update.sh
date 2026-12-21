@@ -307,3 +307,116 @@ package_update update >/dev/null
 assert_eq 2 "$(wc -l <"$tmpdir/writes")" 'channel change saves the floor before install'
 assert_eq 30:stable "$(jq -r '"\(.published):\(.channel)"' "$UPDATE_STATE")" 'stable floor after return'
 pass 'update channels: file name, signed channel, per-channel floor'
+
+# Beta term: consent lasts until the next stable publication, named by the beta manifest's "stable".
+# term_manifest <channel> <published> <app version> [stable]: $tmpdir/<channel>.json
+term_manifest() {
+	jq -n --arg channel "$1" --argjson t "$2" --arg v "$3" --argjson stable "${4:-null}" '
+	{urls:["https://assets.example.org/releases/test.apk"],sha256:("a"*64)} as $a |
+	{schema:1,published:$t,channel:$channel,app:{version:$v,revoked:[],assets:{"luci-app-xraywrt":$a}},core:{version:"1.0.0-r2",revoked:[],assets:{test:$a}}} |
+	if $stable == null then . else .stable = $stable end' >"$tmpdir/$1.json"
+}
+http_fetch() {
+	echo "$1" >>"$tmpdir/routes"
+	case $1 in
+	*/beta-v1.json*) cp "$tmpdir/beta.json" "$2" ;;
+	*/stable-v1.json*) [ -s "$tmpdir/stable.json" ] && cp "$tmpdir/stable.json" "$2" ;;
+	esac
+}
+usign() { :; }
+logger() { printf '%s\n' "${*: -1}" >>"$tmpdir/syslog"; }
+# on_beta [beta_since]: a beta router with an empty update state.
+on_beta() {
+	fake_uci_reset
+	uci set xraywrt.settings.update_channel=beta
+	[ -z "${1:-}" ] || uci set "xraywrt.settings.beta_since=$1"
+	echo '{}' >"$UPDATE_STATE"
+	: >"$tmpdir/syslog"
+	: >"$tmpdir/routes"
+}
+uci_settings() { uci show xraywrt.settings | sort | tr '\n' ' '; }
+UPDATE_CHANNEL=beta app_version=1.0.0-r1 core_version=1.0.0-r2
+term_manifest beta 60 1.2.0-r1 50
+term_manifest stable 50 1.1.0-r1
+on_beta
+package_update update-check | jq -e '.app=="1.2.0-r1"' >/dev/null
+assert_eq 'xraywrt.settings.beta_since=50 xraywrt.settings.update_channel=beta ' "$(uci_settings)" 'first beta check records the stable publication'
+package_update update-check | jq -e '.app=="1.2.0-r1"' >/dev/null
+assert_eq 'xraywrt.settings.beta_since=50 xraywrt.settings.update_channel=beta ' "$(uci_settings)" 'equal stable keeps beta'
+assert_eq '' "$(cat "$tmpdir/syslog")" 'nothing logged while beta lasts'
+# Unset and 0 differ: a manifest without the field records 0, a later stable publication ends it.
+term_manifest beta 60 1.2.0-r1
+on_beta
+package_update update-check >/dev/null
+assert_eq 'xraywrt.settings.beta_since=0 xraywrt.settings.update_channel=beta ' "$(uci_settings)" 'missing stable field records 0'
+package_update update-check >/dev/null
+assert_eq 'xraywrt.settings.beta_since=0 xraywrt.settings.update_channel=beta ' "$(uci_settings)" 'missing field equals 0'
+term_manifest beta 60 1.2.0-r1 50
+package_update update-check | jq -e '.app=="1.1.0-r1"' >/dev/null
+assert_eq '' "$(uci_settings)" 'a stable publication after 0 ends beta'
+# Every operation that reads the manifest leaves beta and goes on with the stable manifest in the same run.
+term_manifest beta 80 1.2.0-r1 70
+term_manifest stable 70 1.1.0-r1
+app_version=1.1.0-r1
+mkdir -p "${XRAY_BIN%/*}" && make_core "$XRAY_BIN" present && chmod 755 "$XRAY_BIN"
+for op in update-check update nightly core-update; do
+	on_beta 50
+	package_update "$op" | jq -e '.app=="1.1.0-r1" and .error==null' >/dev/null || fail "$op: stable plan used"
+	assert_eq '' "$(uci_settings)" "$op: channel and term removed"
+	assert_eq 'Beta updates ended with a stable release; update channel is Stable' "$(cat "$tmpdir/syslog")" "$op: logged once"
+	assert_file_contains "$tmpdir/routes" 'https://raw.githubusercontent.com/sweep7125/xraywrt/updates/stable-v1.json' "$op: stable manifest fetched"
+	assert_eq 70:stable "$(jq -r '"\(.published):\(.channel)"' "$UPDATE_STATE")" "$op: stable floor"
+done
+# The installed beta is newer than stable: nothing is downgraded.
+app_version=1.2.0-r1
+on_beta 50
+: >"$tmpdir/order"
+app_upgrade() { echo app >>"$tmpdir/order"; }
+package_update update | jq -e '.changes=="" and .app=="1.1.0-r1"' >/dev/null
+assert_eq '' "$(cat "$tmpdir/order")" 'no downgrade on the way back to stable'
+# A greater stable without a reachable stable manifest: the channel change stays, the check fails as a stable one.
+rm "$tmpdir/stable.json"
+on_beta 50
+assert_false 'no stable manifest' package_update update-check >/dev/null 2>"$tmpdir/stderr"
+assert_eq '' "$(uci_settings)" 'channel change stays when the stable manifest is missing'
+assert_file_contains "$tmpdir/stderr" 'Cannot download a verified update manifest' 'stable check failure'
+assert_eq null "$(jq .channel "$UPDATE_STATE")" 'the beta manifest is not the stable floor'
+# A beta manifest that is not accepted changes nothing.
+on_beta 50
+echo '{"published":90,"channel":"beta"}' >"$UPDATE_STATE"
+assert_false 'replayed beta' package_update update-check >/dev/null 2>&1
+assert_eq 'xraywrt.settings.beta_since=50 xraywrt.settings.update_channel=beta ' "$(uci_settings)" 'replayed manifest changes nothing'
+on_beta
+echo '{"published":90,"channel":"beta"}' >"$UPDATE_STATE"
+assert_false 'replayed first beta' package_update update-check >/dev/null 2>&1
+assert_eq 'xraywrt.settings.update_channel=beta ' "$(uci_settings)" 'replayed manifest records nothing'
+usign() { return 1; }
+on_beta 50
+assert_false 'unsigned beta' package_update update-check >/dev/null 2>&1
+assert_eq 'xraywrt.settings.beta_since=50 xraywrt.settings.update_channel=beta ' "$(uci_settings)" 'bad signature changes nothing'
+on_beta
+assert_false 'unsigned first beta' package_update update-check >/dev/null 2>&1
+assert_eq 'xraywrt.settings.update_channel=beta ' "$(uci_settings)" 'bad signature records nothing'
+usign() { :; }
+term_manifest beta 80 1.2.0-r1 '"70"'
+on_beta
+assert_false 'invalid stable field' package_update update-check >/dev/null 2>"$tmpdir/stderr"
+assert_file_contains "$tmpdir/stderr" 'Invalid stable publication' 'invalid stable field rejected'
+# A UCI commit that fails names its reason, both when recording the term and when leaving beta.
+(
+	uci() { case " $* " in *' commit '*) return 1 ;; esac; command uci "$@"; }
+	term_manifest stable 70 1.1.0-r1
+	term_manifest beta 80 1.2.0-r1 70
+	for since in '' 50; do
+		on_beta "$since"
+		assert_false "commit fails (beta_since '$since')" package_update update-check >/dev/null 2>"$tmpdir/stderr"
+		assert_file_contains "$tmpdir/stderr" 'Cannot save the update channel' "commit failure reported (beta_since '$since')"
+	done
+)
+# A stable router never reads or writes the term.
+UPDATE_CHANNEL=stable
+term_manifest stable 70 1.1.0-r1
+fake_uci_reset
+package_update update-check >/dev/null
+assert_eq '' "$(uci_settings)" 'stable channel records nothing'
+pass 'beta lasts until the next stable publication'

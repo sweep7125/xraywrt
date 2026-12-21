@@ -17,6 +17,8 @@ update_fetch() {
 	local url="" file="$dir/candidate" ru="" arch="" core="$installed_core" published="" best=0 schema_rejected="" n=0
 
 	arch="$(openwrt_arch)"
+	# A second fetch in one check (update_beta_term) must not report the first one's rejections.
+	rm -f "$dir/rejected"
 	ru="$(pkg_version luci-i18n-xraywrt-ru)" || return 1
 	[ "$op" != core-update ] || core="${core:-missing}"
 	while IFS= read -r url; do
@@ -44,6 +46,31 @@ SOURCES
 	if [ -n "$schema_rejected" ]; then printf '%s\n' "$schema_rejected" >&2
 	elif [ -s "$dir/rejected" ]; then cat "$dir/rejected" >&2; else err_code update_manifest 'Cannot download a verified update manifest'; fi
 	return 1
+}
+
+# Beta consent lasts until the next stable publication: the first beta check records the manifest's "stable",
+# a greater one returns the router to stable and this check goes on with the stable manifest.
+update_beta_term() {
+	local stable="" since=""
+
+	[ "$UPDATE_CHANNEL" = beta ] || return 0
+	stable="$(xraywrt-json get stable "$dir/plan")" || return 1
+	since="$(uci_get beta_since)"
+	if ! is_uint "$since"; then
+		if ! { uci_set beta_since "$stable" && uci_commit; }; then
+			err 'Cannot save the update channel'
+			return 1
+		fi
+		return 0
+	fi
+	[ "$stable" -gt "$since" ] || return 0
+	uci -q delete "$PKG_CONFIG.settings.update_channel"
+	uci -q delete "$PKG_CONFIG.settings.beta_since"
+	uci_commit || { err 'Cannot save the update channel'; return 1; }
+	log 'Beta updates ended with a stable release; update channel is Stable'
+	# The beta manifest must not become the stable floor if no stable manifest is accepted.
+	UPDATE_CHANNEL=stable UPDATE_MANIFEST=""
+	update_fetch
 }
 
 update_save() {
@@ -82,6 +109,7 @@ update_run() {
 	is_valid_core_tag "$installed_app" || { err 'Cannot read installed app version'; return 1; }
 	installed_core="$(pkg_version "$CORE_PACKAGE")" || return 1
 	update_fetch || return 1
+	update_beta_term || return 1
 	app="$(xraywrt-json get app "$dir/plan")" || return 1
 	UPDATE_CORE="$(xraywrt-json get core "$dir/plan")" || return 1
 	if [ "$op" != core-update ]; then update_decide app "$installed_app" "$app" || return 1; fi

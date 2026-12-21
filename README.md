@@ -91,15 +91,13 @@ To test the next version before its release, switch the router to the beta chann
 wget -qO- https://raw.githubusercontent.com/sweep7125/xraywrt/beta/install.sh | XRAYWRT_CHANNEL=beta sh
 ```
 
-Updates then come from the beta channel. To return, run the same command with
-`XRAYWRT_CHANNEL=stable` once this version is released as stable: the installed
-version is kept until stable catches up; there is no downgrade. Before that
-release the stable channel has no update list: the command fails and the router
-stays on beta.
-
-An installed router can also switch in LuCI: **Services → XrayWRT → Updates**,
-**Update channel** (**Stable** or **Beta**). This installs nothing; the next check
-and update use the chosen channel, and there is no downgrade.
+Updates then come from the beta channel until the next stable release: after it the
+router returns to stable updates by itself, and the next beta comes only after this
+command again. The installed version is kept until stable catches up; there is no
+downgrade. To return earlier, run the same command with `XRAYWRT_CHANNEL=stable`
+(before the first stable release the stable channel has no update list: the command
+fails and the router stays on beta), or choose **Stable** in LuCI: **Services →
+XrayWRT → Updates**, **Update channel**, shown only on beta. This installs nothing.
 
 ## If internet is lost
 

@@ -126,6 +126,12 @@ if [[ $core ]]; then
  done
 fi
 if [[ $revoke ]]; then change --arg name "$component" --arg v "$revoke" '.[$name].revoked |= (. + [$v] | unique)'; fi
+# A beta router leaves beta when this number grows (update.sh): the stable publication current now.
+if [[ $channel == beta ]]; then
+ stable=0
+ if [[ $base ]] && git cat-file -e "$base:stable-v1.json" 2>/dev/null; then stable=$(git show "$base:stable-v1.json" | jq -e .published) || fail 'Invalid stable manifest'; fi
+ change --argjson stable "$stable" '.stable=$stable'
+fi
 if [[ $channel == stable ]]; then
  beta=$wt/beta-v1.json
  if [[ -s $beta ]]; then
@@ -138,7 +144,7 @@ if [[ $channel == stable ]]; then
   echo '{}' >"$beta"
  fi
  # Beta keeps its own revocations: stable never un-revokes a bad beta.
- jq --slurpfile b "$beta" '.channel="beta" |
+ jq --slurpfile b "$beta" '.channel="beta" | .stable=.published |
   reduce ("app","core") as $c (.; .[$c].revoked = ((.[$c].revoked + ($b[0][$c].revoked // [])) - [.[$c].version] | unique))' "$file" >"$tmp/json"
  mv "$tmp/json" "$beta"
 fi
@@ -148,7 +154,7 @@ git archive HEAD:rootfs/usr/share/xraywrt/keys | tar -x -C "$tmp/keys"
 for f in "${files[@]}"; do
  jq -e --arg channel "${f%-v1.json}" '
  def version: test("^[0-9]+\\.[0-9]+\\.[0-9]+-r[0-9]+$");
- .channel == $channel and (.core.assets | keys == ["aarch64_cortex-a53","aarch64_cortex-a72","aarch64_cortex-a76","aarch64_generic"]) and
+ .channel == $channel and ($channel == "stable" or (.stable|type=="number" and . >= 0)) and (.core.assets | keys == ["aarch64_cortex-a53","aarch64_cortex-a72","aarch64_cortex-a76","aarch64_generic"]) and
  .app.assets["luci-app-xraywrt"] and .app.assets["luci-i18n-xraywrt-ru"] and
  all(.app,.core; .version as $v | ($v|version) and (.revoked|type=="array") and all(.revoked[]; version and .!=$v) and
  (.assets|type=="object" and length>0) and all(.assets[]; (.sha256|test("^[a-f0-9]{64}$")) and

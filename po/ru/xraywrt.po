@@ -1664,8 +1664,8 @@ msgstr "Стабильный"
 msgid "Beta"
 msgstr "Бета"
 
-msgid "Beta versions come out before stable ones and may contain errors."
-msgstr "Бета-версии выходят раньше стабильных и могут содержать ошибки."
+msgid "After a stable release the router returns to stable updates by itself."
+msgstr "После выхода стабильной версии роутер сам вернётся на стабильные обновления."
 
 msgid "Last check for updates"
 msgstr "Последняя проверка обновлений"

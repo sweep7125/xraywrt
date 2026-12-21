@@ -81,6 +81,10 @@ install command of the README: `git push origin v<PKG_VERSION>-rc1^{commit}:refs
 Promotion to stable: merge to main (main gets the new installer with the merge), set the next version number, tag the final
 `v<PKG_VERSION>` and publish it with `--channel stable`. A stable publication also
 refreshes `beta-v1.json`, so beta routers never fall behind stable.
+Every `beta-v1.json` carries `"stable"`, the `published` of the stable manifest
+current when it was signed (0 before the first one). A beta router records it in
+UCI `xraywrt.settings.beta_since` at its first beta check; when a later manifest
+names a greater one, it removes both options and continues that check on stable.
 
 Release actions require explicit approval to tag, push and publish:
 
@@ -104,8 +108,8 @@ Release actions require explicit approval to tag, push and publish:
 
 Each channel has its manifest on the `updates` branch: `stable-v1.json` and
 `beta-v1.json`, each with its `.sig`. The router reads `beta-v1.json` only when
-UCI `xraywrt.settings.update_channel` is `beta` (set by the installer's
-`XRAYWRT_CHANNEL=beta` or the Updates page); the signed `"channel"` field must match the file it asked
+UCI `xraywrt.settings.update_channel` is `beta` (set only by the installer's
+`XRAYWRT_CHANNEL=beta`); the signed `"channel"` field must match the file it asked
 for. A future schema 2 gets new file names, so the v1 files can be frozen
 at a bridge release that schema-1 routers still install.
 

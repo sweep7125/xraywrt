@@ -645,7 +645,9 @@ try {
 		// The floor belongs to its channel: beta is never older than stable, so it must not block a return to stable.
 		let floor = state.channel == channel ? state.published ?? 0 : 0;
 		if (type(m.published) != 'int' || m.published <= 0 || m.published < floor) die('Invalid or replayed manifest');
-		let plan = { published: m.published, app_rollback: state.app?.version == app &&
+		// A beta manifest names the stable publication current when it was signed (update.sh ends beta with it); missing is 0.
+		if (m.stable != null && (type(m.stable) != 'int' || m.stable < 0)) die('Invalid stable publication');
+		let plan = { published: m.published, stable: m.stable ?? 0, app_rollback: state.app?.version == app &&
 			asset_valid(state.app.assets?.['luci-app-xraywrt']) && (!ru || (ru == app && asset_valid(state.app.assets?.['luci-i18n-xraywrt-ru']))) };
 		for (let name in ['app', 'core']) {
 			let c = m[name], installed = name == 'app' ? app : core;
