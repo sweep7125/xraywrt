@@ -6,6 +6,11 @@ trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 export RELOAD_TEST_DIR="$tmpdir" RELOAD_FIXTURES="$ROOT_DIR/tests/fixtures/xray"
 
+# The real functions behind the recording wrappers of the scenarios.
+for name in xray_config_generate lists_rules_remote_pairs xray_params_json xray_config_key; do
+	module_function "$name" "${name}_real"
+done >"$tmpdir/real.sh"
+
 # Unchanged inputs must not rebuild the runtime config; each generator input
 # must. Scenarios run in BusyBox ash, the shell of the router.
 failed=0
@@ -21,14 +26,14 @@ scenario="$1"
 test_root="$RELOAD_TEST_DIR/$scenario"
 mkdir -p "$test_root/lib"
 cp "$XRAYWRT_LIB_DIR/xray-config.uc" "$test_root/lib/"
-XRAYWRT_LIB_DIR_REAL="$XRAYWRT_LIB_DIR"
 # Generator files come from a private copy so a scenario can edit them.
 XRAYWRT_LIB_DIR="$test_root/lib"
 PKG_TMP_DIR="$test_root/tmp"
 PKG_STATE_DIR="$test_root/run"
 PKG_PERSIST_DIR="$test_root/persist"
+APPLY_WARNING_FILE="$PKG_STATE_DIR/apply_warning"
 XRAY_BIN="$test_root/core"
-XRAY_SHARE_DIR="$tmpdir/share"
+XRAY_SHARE_DIR="$RELOAD_TEST_DIR/share"
 mkdir -p "$XRAY_SHARE_DIR" && touch "$XRAY_SHARE_DIR/geoip.dat" "$XRAY_SHARE_DIR/geosite.dat"
 printf '#!/bin/sh\nexit 0\n' >"$XRAY_BIN"
 chmod +x "$XRAY_BIN"
@@ -57,19 +62,19 @@ uci set network.lan.ipaddr=192.168.8.1/24
 inputs="$RUNTIME_CONFIG.inputs"
 
 # The real generator with a counter; key computation is not a generation.
-eval "$(sed -n '/^xray_config_generate() {/,/^}/p' "$XRAYWRT_LIB_DIR_REAL/xray-config.sh" |
-	sed '1s/xray_config_generate/xray_config_generate_real/')"
+. "$RELOAD_TEST_DIR/real.sh"
 xray_config_generate() {
 	echo gen >>"$test_root/generations"
 	xray_config_generate_real "$@"
 }
-settings_load() { :; }
+settings_load() { SETTINGS_LOADED=1; echo load >>"$test_root/loads"; }
 cron_update() { :; }
 service_ready() { return 0; }
 service_running() { return 0; }
-policy_apply() { echo apply >>"$test_root/events"; }
+policy_apply() { settings_require; echo apply >>"$test_root/events"; }
 config_profile_apply() { echo profile_apply >>"$test_root/events"; }
-xray_config_test() { echo test >>"$test_root/events"; [ ! -e "$test_root/reject" ]; }
+xray_config_test() { echo test >>"$test_root/events"; [ ! -e "$test_root/reject" ] || { err_code config_rejected 'NOSUCH'; return 1; }; }
+rejected_stored() { grep -q '\[E:apply_rejected\]' "$APPLY_WARNING_FILE" && grep -q 'NOSUCH \[E:config_rejected\]' "$APPLY_WARNING_FILE" || { echo "$scenario: no reason on Home" >&2; exit 1; }; }
 # These existing rows exercise restart rollback; live API paths have their own suite.
 xray_api_apply() { return 1; }
 core_restart() { echo restart >>"$test_root/events"; [ ! -e "$test_root/restart_fail" ] || return 1; geodata_snapshot || :; }
@@ -81,6 +86,7 @@ build_failed_test | install_ok | install_restore) ;;
 *)
 	service_reload
 	require 1
+	[ "$(count loads)" -eq 2 ] || { echo 'a new profile needs new settings for the policy' >&2; exit 1; }
 	[ -s "$inputs" ] || { echo 'successful reload stored no key' >&2; exit 1; }
 	[ "$(wc -c <"$inputs" | tr -d ' ')" -eq 65 ] || { echo 'key is not one sha256 line' >&2; exit 1; }
 	;;
@@ -88,7 +94,11 @@ esac
 
 expect=2
 case "$scenario" in
-same) expect=1 ;;
+same)
+	expect=1
+	service_reload
+	[ "$(count loads)" -eq 3 ] || { echo 'an unchanged reload reads the settings once' >&2; exit 1; }
+	;;
 degraded_source | degraded_rules | degraded_rejected | stopped)
  service_ready() { return 1; }
  [ "$scenario" = stopped ] || touch "$DEGRADED_FILE"
@@ -103,11 +113,13 @@ degraded_source | degraded_rules | degraded_rejected | stopped)
  degraded_rejected) touch "$test_root/reject" ;;
  esac
  rc=0
+ echo 'Not in use [E:apply_rejected]' >"$APPLY_WARNING_FILE"
  service_reload || rc=$?
  case "$scenario" in
  stopped) require 1 ;;
- degraded_rejected) [ "$rc" -eq 1 ]; require 2; grep -q '443' "$RUNTIME_CONFIG" ;;
+ degraded_rejected) [ "$rc" -eq 1 ]; require 2; grep -q '443' "$RUNTIME_CONFIG"; rejected_stored ;;
  *) [ "$rc" -eq 0 ]; require 2
+  [ ! -e "$APPLY_WARNING_FILE" ] || { echo 'settings in use keep the warning' >&2; exit 1; }
   if [ "$scenario" = degraded_rules ]; then grep -q 203.0.113.9 "$RUNTIME_CONFIG"; else grep -q 8443 "$RUNTIME_CONFIG"; fi ;;
  esac
  exit 0
@@ -137,11 +149,8 @@ no_key)
  }
  ;;
 reuse)
- eval "$(sed -n '/^lists_rules_remote_pairs() {/,/^}/p' "$XRAYWRT_LIB_DIR_REAL/lists.sh" | sed '1s/lists_rules_remote_pairs/lists_rules_remote_pairs_real/')"
- eval "$(sed -n '/^xray_params_json() {/,/^}/p' "$XRAYWRT_LIB_DIR_REAL/xray-config.sh" | sed '1s/xray_params_json/xray_params_json_real/')"
  lists_rules_remote_pairs() { echo pairs >>"$test_root/captures"; lists_rules_remote_pairs_real; }
  xray_params_json() { echo params >>"$test_root/captures"; xray_params_json_real; }
- eval "$(sed -n '/^xray_config_key() {/,/^}/p' "$XRAYWRT_LIB_DIR_REAL/xray-config.sh" | sed '1s/xray_config_key/xray_config_key_real/')"
  xray_config_key() {
   printf '%s' "$2" >"$test_root/key.params"
   xray_config_key_real "$@"
@@ -158,17 +167,31 @@ restart_failure)
 	# A core that does not restart rolls back: the key must not claim the rolled-back config.
 	sed -i 's/"port": 443/"port": 8443/' "$XRAY_CONFIG"
 	touch "$test_root/restart_fail"
-	rc=0
-	service_reload 2>/dev/null || rc=$?
-	[ "$rc" -eq 1 ] || { echo 'failed reload was not reported' >&2; exit 1; }
-	[ ! -e "$inputs" ] || { echo 'rollback left a stale key' >&2; exit 1; }
-	rm -f "$test_root/restart_fail"
-	require 2
-	service_reload
+	# Like the real one, an applied policy drops the stored warning.
+	policy_apply() { echo apply >>"$test_root/events"; apply_warning_lists -E; }
+	core_restart() { [ ! -e "$test_root/restart_fail" ] || { [ "$previous" = ready ] || touch "$test_root/gone"; return 1; }; geodata_snapshot || :; }
+	service_ready() { [ ! -e "$test_root/gone" ]; }
+	for previous in ready gone; do
+		: >"$test_root/events"
+		echo 'Older reason [E:apply_rejected]' >"$APPLY_WARNING_FILE"
+		rc=0
+		service_reload 2>/dev/null || rc=$?
+		[ "$rc" -eq 1 ] || { echo 'failed reload was not reported' >&2; exit 1; }
+		[ ! -e "$inputs" ] || { echo 'rollback left a stale key' >&2; exit 1; }
+		for text in 'E:apply_rejected' 'previous restored \[E:config_start\]'; do
+			apply_failed_message | grep -q "$text" || { echo "$previous: no $text after a failed start" >&2; exit 1; }
+		done
+		! grep -q 'Older reason\|E:apply_partial' "$APPLY_WARNING_FILE" || { echo "$previous: wrong reason after a failed start" >&2; exit 1; }
+		case "$previous:$(grep -c '^apply$' "$test_root/events")" in ready:1 | gone:0) ;; *) false ;; esac || { echo "$previous: wrong policy after a failed start" >&2; exit 1; }
+	done
+	rm -f "$test_root/restart_fail" "$test_root/gone"
 	require 3
+	service_reload
+	require 4
 	[ -s "$inputs" ]
+	[ ! -e "$APPLY_WARNING_FILE" ] || { echo 'settings in use keep the warning' >&2; exit 1; }
 	service_reload
-	require 3
+	require 4
 	exit 0
 	;;
 test_rejected)
@@ -179,8 +202,24 @@ test_rejected)
 	service_reload 2>/dev/null || rc=$?
 	[ "$rc" -eq 1 ]
 	require 2
+	rejected_stored
+	# A respawn after a crash applies the old policy, which drops the warning; its reload brings it back.
+	rm "$APPLY_WARNING_FILE"
 	service_reload 2>/dev/null || :
 	require 3
+	rejected_stored
+	[ -e "$CONFIG_INVALID_FILE" ]
+	# The earlier settings are back: the record of the rejection must go, on both unchanged paths.
+	sed -i 's/"port": 8443/"port": 443/' "$XRAY_CONFIG"
+	service_reload
+	require 3
+	[ ! -e "$APPLY_WARNING_FILE" ] || { echo 'settings in use keep the warning' >&2; exit 1; }
+	[ ! -e "$CONFIG_INVALID_FILE" ] || { echo 'unchanged inputs keep the invalid record' >&2; exit 1; }
+	: >"$CONFIG_INVALID_FILE"
+	rm "$inputs"
+	service_reload
+	require 4
+	[ ! -e "$CONFIG_INVALID_FILE" ] || { echo 'unchanged config keeps the invalid record' >&2; exit 1; }
 	exit 0
 	;;
 build_failed_test)
@@ -250,7 +289,7 @@ done
 # Every router parameter the generator reads must come from xray_params_json,
 # whose output is part of the generation key. direct_only is derived from the config.
 uc_params="$(grep -oE 'params\.[a-z_]+' "$ROOT_DIR/rootfs/usr/lib/xraywrt/xray-config.uc" | sed 's/^params\.//; /^direct_only$/d' | sort -u)"
-sh_params="$(sed -n '/^xray_params_json() {/,/^}/p' "$ROOT_DIR/rootfs/usr/lib/xraywrt/xray-config.sh" | grep -oE -- '--arg(json)? [a-z_]+' | awk '{ print $2 }' | sort -u)"
+sh_params="$(module_function xray_params_json | grep -oE -- '--arg(json)? [a-z_]+' | awk '{ print $2 }' | sort -u)"
 if [ -n "$uc_params" ] && [ "$uc_params" = "$sh_params" ]; then pass 'generator key covers every generator parameter'; else
 	echo "FAIL: generator parameters differ: uc=[$uc_params] sh=[$sh_params]" >&2
 	failed=1

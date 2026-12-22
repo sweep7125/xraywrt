@@ -8,7 +8,7 @@ tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 
 setup_fake_uci "$tmpdir"
-load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh lists.sh dns.sh config.sh subscription.sh service.sh
+load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh lists.sh dns.sh config.sh subscription.sh xray-api.sh service.sh
 setup_runtime_paths "$tmpdir"
 
 FX="$ROOT_DIR/tests/fixtures/xray"

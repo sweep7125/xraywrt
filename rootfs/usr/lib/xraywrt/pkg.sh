@@ -16,9 +16,14 @@ pkg_version() {
 	awk -v p="P:$1" '$0 == p { f = 1 } f && /^V:/ { print substr($0, 3); exit } /^$/ { f = 0 }' /lib/apk/db/installed
 }
 
+# --wait: a short database lock of another apk (LuCI's package page, cron) must not fail a change.
 # pkg_install_file <path>...: a downloaded package file (apk needs --allow-untrusted).
+# With the network, apk first asks every repository for its index, minutes when none answers:
+# use it only when a dependency is missing.
 pkg_install_file() {
-	apk add --allow-untrusted "$@"
+	set -- --allow-untrusted "$@"
+	if apk add --simulate --no-network "$@" >/dev/null 2>&1; then set -- --no-network "$@"; fi
+	apk add --wait 60 "$@"
 }
 
 pkg_space_error() {
@@ -28,8 +33,17 @@ pkg_space_error() {
 	esac
 }
 
+# Another apk process held the package database for the whole wait: nothing was changed.
+pkg_busy_error() {
+	# Other reasons after the colon (read-only flash) do not pass by themselves.
+	case "$1" in
+	*'Unable to lock database: Interrupted'*|*'Unable to lock database: Resource temporarily unavailable'*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
 pkg_remove() {
-	apk del "$@"
+	apk del --wait 60 "$@"
 }
 
 # pkg_file_installed_size <path>: installed-size of a package file's metadata.

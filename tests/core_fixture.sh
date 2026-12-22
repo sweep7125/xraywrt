@@ -18,7 +18,7 @@ core_free_kb() { echo "$free_kb"; }
 export CORE_TEST_LOG="$tmpdir/core.log"
 
 # Xray stub: `version` prints $VERSION_LINE; `run -test -c F` logs F's
-# content and fails when REJECT=1. Padding makes it a few KiB.
+# content and fails when REJECT=1, or is killed when OOM=1. Padding makes it a few KiB.
 make_core() {
 	cat >"$1" <<'CORE'
 #!/bin/sh
@@ -27,6 +27,7 @@ version) printf '%s\nA unified platform for anti-censorship.\n' "${VERSION_LINE:
 run)
 	[ "$2" = -test ] && [ "$3" = -c ] || exit 2
 	cat "$4" >>"$CORE_TEST_LOG"
+	[ "${OOM:-0}" = 0 ] || kill -9 $$
 	[ "${REJECT:-0}" = 1 ] && { echo 'Failed to start: main: failed to load config files: [x] > bad'; exit 23; }
 	echo 'Configuration OK.'
 	;;

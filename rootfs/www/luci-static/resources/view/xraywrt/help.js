@@ -19,9 +19,11 @@ function checks(st, diagnostics) {
 		[ coreOk, coreOk ? _('Xray core installed') + (st.core ? ' (%s)'.format(st.core) : '') : _('Xray core is not installed'),
 			_('Open the Home page and install the core.') ],
 		(!coreOk || configValid == null)
-			? [ null, _('Config will be checked at startup'), '' ]
-			: [ configValid, configValid ? _('Xray accepted the configuration') : _('Config has errors'),
-				_('Update the subscription or fix the config in Advanced.') +
+			? [ null, _('The configuration will be checked at startup'), '' ]
+			: [ configValid, configValid ? _('Xray accepted the configuration') : _('The configuration has errors'),
+				// This error names its own remedy.
+				/\[E:geodata_missing\|/.test(st.config_error) ? api.errorText(st.config_error) :
+				_('If you use a subscription, update it. If you changed the rules, correct them on the Rules page. If you edited the configuration by hand, fix it on the Advanced page.') +
 				(st.config_error ? '\n' + _('Xray says: %s').format(api.coreError(st.config_error)) : '') ],
 		state === 'starting' ? [ null, _('Starting…'), '' ]
 			// A missing core or a rejected config already explains why it is not running.
@@ -118,12 +120,8 @@ return view.extend(api.guardView({
 				logBox.scrollTop = logBox.scrollHeight;
 			})
 			.catch((e) => { logBox.textContent = _('Cannot read the log: %s').format(api.errorText(e)); });
-		const refresh = E('button', { class: 'cbi-button' }, text(_('Check again')));
-
-		refresh.addEventListener('click', () => location.reload());
-
-		const copy = E('button', { class: 'cbi-button', type: 'button' }, text(_('Copy summary')));
-		copy.addEventListener('click', () => api.busy(copy, async () => {
+		const refresh = api.button(_('Check again'), '', () => location.reload());
+		const copy = api.button(_('Copy summary'), '', () => api.busy(copy, async () => {
 			const report = api.reportText(data);
 			if (navigator.clipboard)
 				await navigator.clipboard.writeText(report);
@@ -143,37 +141,33 @@ return view.extend(api.guardView({
 			}
 			api.notify(_('Summary copied.'));
 		}));
-		const download = !api.readOnly() && E('button', { class: 'cbi-button', type: 'button' }, text(_('Download detailed report')));
-		download && download.addEventListener('click', () => api.busy(download, async () => {
+		const download = !api.readOnly() && api.button(_('Download detailed report'), '', () => api.busy(download, async () => {
 			if (await api.confirm(_('Download detailed report'),
-				_('Server keys and passwords are masked, but the file still holds server addresses, your rules, device addresses and log lines. Share it only with someone you trust. It is not sent automatically.'), _('Download')))
+				_('Server keys and passwords in the configuration are masked. Server addresses, your rules, device addresses, log lines and Xray error messages are not masked. The file is saved on your device and is not sent anywhere. Give it to your VPN provider’s support if they ask for it. Do not post it publicly.'), _('Download')))
 				await downloadReport(data);
 		}));
 
-		return E('div', { class: 'mw-page' }, [
-			api.style(),
-			E('h2', text(_('Help'))),
+		return api.page(_('Help'),
 			api.jobNotice(),
 			diagnostics?.unavailable != null ? E('div', { class: 'alert-message warning' }, [
 				E('div', text(_('Cannot load diagnostics: %s').format(diagnostics.unavailable))),
 				E('div', text(_('Reload the page to try again.'))) ]) : '',
-			E('div', { class: 'cbi-section' }, [ checklist(st, diagnostics), E('div', { class: 'mw-row' }, [ refresh, copy, download || '' ]) ]),
+			E('div', { class: 'cbi-section' }, [ checklist(st, diagnostics), E('div', { class: 'mw-row' }, [ refresh, copy, download || '', api.linkButton(subscription?.support_url, _('Support')) || '' ]) ]),
 			(st.errors || []).length ? E('div', { class: 'alert-message warning' }, text(st.errors.map(api.errorText).join('; '))) : '',
 			E('div', { class: 'cbi-section mw-page' }, [
 				E('h3', text(_('Technical details'))),
 				configTestValid(diagnostics) === false ? configTest(diagnostics) : '',
 				api.toggle(_('System information'), _('Hide details'), E('div', [
 					api.infoGrid(api.reportFacts(data)),
+					...(st.warnings || []).filter(w => / \[E:dns_localhost\|/.test(w)).map(w => E('div', { class: 'cbi-value-description' }, text(api.errorText(w)))),
 					st.observatory_signal ? '' : E('div', { class: 'cbi-value-description' }, text(_('The configuration has no server check, so XrayWRT notices a failed server only when DNS stops answering.'))),
 					configTestValid(diagnostics) === false ? '' : configTest(diagnostics)
 				])),
 				configuration.render(profile?.subscription || {}, 'runtime'),
 				api.toggle(_('System log'), _('Hide the log'), logBox, loadLog)
 			])
-		]);
+		);
 	},
 
-	handleSave: null,
-	handleSaveApply: null,
-	handleReset: null
+	...api.NO_FOOTER
 }, _('Help')));

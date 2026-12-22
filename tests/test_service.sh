@@ -12,14 +12,20 @@ load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh list
 setup_runtime_paths "$tmpdir"
 core_package_installed() { :; }
 xray_api() { :; }
+# Nobody answers on the core DNS port here: a real nslookup only times out.
+cat >"$tmpdir/bin/nslookup" <<EOF
+#!/bin/sh
+[ "\$*" = "-type=a -port=$XRAY_DNS_PORT -timeout=5 -retry=1 $WATCHDOG_PROBE_DOMAIN 127.0.0.1" ] || exit 2
+echo call >>"$tmpdir/nslookup.fake"
+exit 1
+EOF
+chmod +x "$tmpdir/bin/nslookup"
 
 (
  SERVICE_PID_FILE="$tmpdir/test.pid"
  XRAY_BIN=bash
  printf '%s\n' "$$" >"$SERVICE_PID_FILE"
  assert_true 'single live PID accepted' service_pid >/dev/null
- printf '\nextra' >>"$SERVICE_PID_FILE"
- assert_false 'extra nonempty PID line rejected' service_pid >/dev/null
 )
 
 # The include is inert while stopped: recovery leaves it (no flash write, no reload).
@@ -46,7 +52,7 @@ pass 'full recovery keeps the inert fw4 input include'
 )
 pass 'wait_for_ready honours stop'
 
-# stop_child in BusyBox ash: SIGCHLD ends the wait at once; a core that ignores
+# stop_child in BusyBox ash: the core's exit ends the wait at once; a core that ignores
 # TERM is killed when the 5 s timer (shortened here) ends, also across a Stop.
 XRAYWRT_LIB_DIR="$XRAYWRT_LIB_DIR" ash -s -- "$tmpdir" <<'ASH' || fail 'stop_child in ash'
 # Runtime ash has no errexit: an interrupted wait returns >128.
@@ -59,6 +65,19 @@ t0=$(ms); stop_child "$core"; t=$(($(ms) - t0))
 ! kill -0 "$core" 2>/dev/null || { echo 'core left running' >&2; exit 1; }
 [ "$t" -lt 500 ] || { echo "stop_child took $t ms after the core exited" >&2; exit 1; }
 [ -z "$(pgrep -P $$ -x sleep)" ] || { echo 'timer left behind' >&2; exit 1; }
+# A just-forked timer still has the supervisor's TERM handler and loses the signal.
+sleep() { trap '' TERM; : >"$dir/armed"; exec sleep "$1"; }
+kill() { [ "$1" != "$core" ] || until [ -e "$dir/armed" ]; do command sleep 0.01; done; command kill "$@"; }
+command sleep 30 & core=$!
+t0=$(ms); stop_child "$core"; t=$(($(ms) - t0))
+[ "$t" -lt 3000 ] || { echo "stop_child waited $t ms for a timer that lost TERM" >&2; exit 1; }
+# The core dies between the liveness check and wait: its SIGCHLD is already spent.
+unset -f sleep
+kill() { command kill "$@"; krc=$?; [ "$*" != "-0 $core" ] || command sleep 0.2; return "$krc"; }
+command sleep 30 & core=$!
+t0=$(ms); stop_child "$core"; t=$(($(ms) - t0))
+[ "$t" -lt 3000 ] || { echo "stop_child waited $t ms for a core that exited before wait" >&2; exit 1; }
+unset -f kill
 stop=0
 trap 'stop=1' TERM
 sleep() { echo "$1" >"$dir/timer"; command sleep 0.5; }
@@ -124,6 +143,22 @@ XRAY_BIN="$tmpdir/xray-core"
 printf '#!/bin/sh\n[ ! -e /proc/$$/fd/9 ] || touch "%s"\nexec sleep 30\n' "$tmpdir/core-lock-leaked" >"$XRAY_BIN"
 chmod +x "$XRAY_BIN"
 cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$RUNTIME_CONFIG"
+
+# run_service_ash: run_service in ash with this shell's variables and functions; bash itself
+# crashes now and then in its signal traps. probe_count comes back; a failed assert inside ends the test.
+run_service_ash() {
+ local rc=0
+ rm -f "$tmpdir/ash.count"
+ {
+  (set -o posix; set) | grep -Ev '^[A-Za-z_]+=\(|^(BASH[A-Z_]*|SHELLOPTS|PPID|EUID|UID|_)='
+  (unset -f wait_until; declare -f) # wait_until: bash-only syntax
+  echo 'run_service; rc=$?; echo "$probe_count" >"$tmpdir/ash.count"; exit "$rc"'
+ } >"$tmpdir/ash.sh"
+ ash "$tmpdir/ash.sh" || rc=$?
+ [ -s "$tmpdir/ash.count" ] || fail 'run_service did not return'
+ probe_count="$(cat "$tmpdir/ash.count")"
+ return "$rc"
+}
 
 # Watchdog flaps and stop keep the inert include; only uninstall removes it.
 for stop_lock in available busy; do
@@ -195,7 +230,7 @@ for stop_lock in available busy; do
    fi
    return 0
   }
-  run_service || fail 'watchdog cycle must stop normally'
+  run_service_ash || fail 'watchdog cycle must stop normally'
   assert_eq 5 "$probe_count" 'test runs both degradation and recovery'
   assert_true 'final stop keeps the include' test -f "$FW4_INPUT_INCLUDE"
   assert_eq reload "$(cat "$cycle/fw4.calls")" 'only startup reloads fw4'
@@ -203,6 +238,8 @@ for stop_lock in available busy; do
 done
 pass 'watchdog and stop keep the include with either lock outcome'
 
+# update.sh is not loaded here.
+packages_due() { :; }
 # polish: auto_update stamp once
 (
  set -e
@@ -221,7 +258,8 @@ pass 'auto_update stamp once'
 # polish: auto_update owns no subscription stamp write
 (
  set -e
- assert_false 'auto_update has no own stamp touch' grep -F 'touch "$PKG_STATE_DIR/subscription.stamp"' <<<"$(declare -f auto_update)"
+ assert_true 'auto_update exists' declare -F auto_update
+ assert_true 'auto_update has no own stamp touch' absent -F 'touch "$PKG_STATE_DIR/subscription.stamp"' <<<"$(declare -f auto_update)"
 )
 pass 'auto_update owns no subscription stamp write'
 
@@ -230,8 +268,8 @@ pass 'auto_update owns no subscription stamp write'
  set -e
  service_prepare() { echo 'Error: Invalid lists_interval: x' >&2; return 1; }
  rc=0
- declare -F service_prepare_cmd >/dev/null || fail 'service_prepare_cmd helper missing'
- service_prepare_cmd 2>"$tmpdir/helper-prepare.err" || rc=$?
+ stop=0
+ service_prepare_run 2>"$tmpdir/helper-prepare.err" || rc=$?
  assert_eq 1 "$rc" 'prepare records error status'
  assert_eq 'Invalid lists_interval: x' "$(cat "$LAST_ERROR_FILE")" 'prepare records error'
  assert_file_contains "$tmpdir/helper-prepare.err" 'Error: Invalid lists_interval: x' 'prepare stderr passes through'
@@ -243,9 +281,10 @@ pass 'prepare records error'
 (
  set -e
  service_prepare() { return 1; }
+ rm -f "$LAST_ERROR_FILE"
  rc=0
- declare -F service_prepare_cmd >/dev/null || fail 'service_prepare_cmd helper missing'
- service_prepare_cmd 2>"$tmpdir/helper-empty.err" || rc=$?
+ stop=0
+ service_prepare_run 2>"$tmpdir/helper-empty.err" || rc=$?
  assert_eq 1 "$rc" 'empty error fallback status'
  assert_eq 'XrayWRT could not start. See the system log. [E:service_start]' "$(cat "$LAST_ERROR_FILE")" 'empty error fallback'
 )
@@ -254,7 +293,7 @@ pass 'empty error fallback'
 # polish: one last-error prefix stripping site
 (
  set -e
- count="$(grep -hcF 'error_text "$1"' "$ROOT_DIR/rootfs/etc/init.d/xraywrt" "$XRAYWRT_LIB_DIR/service.sh" | awk '{ n += $1 } END { print n + 0 }')"
+ count="$(grep -rhcF 'error_text "$1"' "$ROOT_DIR/rootfs/etc/init.d/xraywrt" "$XRAYWRT_LIB_DIR" | awk '{ n += $1 } END { print n + 0 }')"
  assert_eq 1 "$count" 'last error prefix stripped in one helper only'
 )
 pass 'one last-error prefix stripping site'
@@ -331,7 +370,7 @@ pass 'supervisor of a new start survives stop'
  pgrep() { [ "$(iterations)" -lt 3 ]; }
  sleep() { echo sleep >>"$tmpdir/supervisor.sleeps"; }
  kill() { printf '%s\n' "$*" >>"$tmpdir/supervisor.kills"; return 0; }
- service_running() { [ "$(iterations)" -lt 4 ]; }
+ service_running() { [ "$(iterations)" -lt 3 ]; }
  service_pid() { service_running && echo 4242; }
  policy_cleanup() { :; }
  with_lock() { "$@"; }
@@ -384,13 +423,6 @@ pass 'live run-service recovery returns early'
 )
 pass 'last error published atomically'
 
-(
- settings_load() { return 1; }
- if run_service 2>"$tmpdir/settings.err"; then fail 'empty settings failure must fail'; fi
- assert_eq 'XrayWRT could not start. See the system log. [E:service_start]' "$(cat "$LAST_ERROR_FILE")" 'empty settings error has fallback'
-)
-pass 'empty settings failure has message'
-
 # A supervisor entered with an inherited lock must drop both fd and depth.
 echo '{}' >"$tmpdir/supervisor-runtime.json"
 env PKG_STATE_DIR="$PKG_STATE_DIR" HEALTH_FILE="$HEALTH_FILE" DEGRADED_FILE="$DEGRADED_FILE" LAST_ERROR_FILE="$LAST_ERROR_FILE" \
@@ -400,7 +432,7 @@ RUNTIME_CONFIG="$tmpdir/supervisor-runtime.json" CHECK_FILE="$tmpdir/supervisor-
  . "$XRAYWRT_LIB_DIR/service.sh"
  geodata_recover() { return 0; }
  lock_acquire || exit 1
- settings_load() { [ ! -e /proc/$$/fd/9 ] && [ "$LOCK_DEPTH" = 0 ] && touch "$CHECK_FILE"; return 1; }
+ settings_load() { [ ! -e /proc/$$/fd/9 ] && [ "$LOCK_HELD" = 0 ] && touch "$CHECK_FILE"; return 1; }
  run_service
 ' 2>/dev/null || true
 assert_true "supervisor drops inherited lock fd and depth" test -f "$tmpdir/supervisor-closed"
@@ -410,6 +442,7 @@ events="$tmpdir/events"
 reset_events() {
 	: >"$events"
 }
+cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$RUNTIME_CONFIG"
 settings_load() { :; }
 wait_for_ready() { :; }
 policy_apply() { echo apply >>"$events"; }
@@ -440,7 +473,7 @@ dns_probe() {
   # The third probe fails and the core dies.
   [ "$probe_count" -le 2 ] || { kill -9 "$pid"; return 1; }
  }
- run_service 2>"$tmpdir/health.err" || :
+ run_service_ash 2>"$tmpdir/health.err" || :
  assert_eq $'ok\nfail' "$(cat "$tmpdir/health.writes")" 'health writes only on ok to fail transition'
 ) || { cat "$tmpdir/health.err" >&2; exit 1; }
 pass 'watchdog publishes health only when changed'
@@ -449,21 +482,20 @@ reset_events
 probe_count=0
 probe_script="000"
 rc=0
-run_service 2>/dev/null || rc=$?
+run_service_ash 2>/dev/null || rc=$?
 assert_eq 1 "$rc" "watchdog exits 1 so procd respawns a dead core"
 assert_eq apply "$(cat "$events")" "policy retained on degradation and exit"
-assert_eq "Xray exited unexpectedly" "$(cat "$LAST_ERROR_FILE")" "dead core error recorded"
+assert_file_contains "$LAST_ERROR_FILE" "[E:core_exited]" "dead core error recorded"
 
 # A core that dies between ticks ends the watchdog sleep at once.
 (
- set -o posix # bash ends wait on a trapped SIGCHLD only in POSIX mode; ash always does
  WATCHDOG_INTERVAL=30
  dns_probe() { return 0; }
  rm -f "$SERVICE_PID_FILE"
  ( while [ ! -s "$SERVICE_PID_FILE" ]; do sleep 0.1; done; sleep 1; kill -9 "$(cat "$SERVICE_PID_FILE")" ) &
  SECONDS=0
  rc=0
- run_service 2>/dev/null || rc=$?
+ run_service_ash 2>/dev/null || rc=$?
  assert_eq 1 "$rc" 'core death between ticks exits for respawn'
  assert_true "core death noticed without waiting for the tick (${SECONDS}s)" test "$SECONDS" -lt 15
 ) || exit 1
@@ -479,7 +511,7 @@ pass "watchdog fails closed"
  probe_count=0
  probe_script="001000"
  rc=0
- run_service 2>/dev/null || rc=$?
+ run_service_ash 2>/dev/null || rc=$?
  assert_eq 7 "$probe_count" "two failures reset by a success"
  assert_eq apply "$(cat "$events")" "failure retains policy"
  assert_eq 1 "$rc" "dead core exits 1"
@@ -508,7 +540,7 @@ pass "watchdog tolerates transient failures"
  probe_count=0
  probe_script="00001111111"
  rc=0
- run_service 2>/dev/null || rc=$?
+ run_service_ash 2>/dev/null || rc=$?
  assert_eq $'apply@0\nbusy:0@3\nbusy:0@7\napply@10' "$(cat "$events")" "busy lock skips degrade and recovery without waiting"
  assert_eq 1 "$rc" "dead core exits 1"
 )
@@ -518,10 +550,10 @@ pass "watchdog never waits for the runtime lock"
 (
  wait_for_ready() { return 1; }
  pgrep() { [ "$2" = "^$XRAY_BIN run -c $RUNTIME_CONFIG\$" ] && echo 4242; }
- kill() { case "$*" in -9\ 4242) echo "$*" >>"$tmpdir/orphan.kills" ;; *) builtin kill "$@" ;; esac; }
+ kill() { case "$*" in -9\ 4242) echo "$*" >>"$tmpdir/orphan.kills" ;; *) command kill "$@" ;; esac; }
  eval "$(declare -f core_spawn | sed '1s/core_spawn/real_core_spawn/')"
  core_spawn() { echo spawn >>"$tmpdir/orphan.kills"; real_core_spawn; }
- run_service 2>/dev/null || :
+ run_service_ash 2>/dev/null || :
  assert_eq $'-9 4242\nspawn' "$(cat "$tmpdir/orphan.kills")" 'orphan core killed before the new core starts'
 )
 assert_file_contains "$ROOT_DIR/rootfs/etc/init.d/xraywrt" 'procd_set_param respawn 300 5 0' 'procd retries indefinitely'
@@ -575,6 +607,30 @@ pass "apply failure retains policy"
 )
 pass 'DNS apply failure retains'
 
+# Old flows are cleared once the new rules are active, on a settings save too, before routes and DNS.
+(
+ load_modules nft.sh
+ settings_require() { return 0; }
+ content=first POLICY_MODE=core
+ nft_input_hash() { echo "$content"; }
+ nft_render() { : >"$1"; }
+ nft_active() { return 0; }
+ nft() { [ "$1" != -f ] || echo load >>"$events"; }
+ nft_fw4_input_apply() { echo fw4 >>"$events"; }
+ nft_flows_clear() { echo clear >>"$events"; }
+ route_setup() { echo route >>"$events"; }
+ dns_apply() { echo dns >>"$events"; }
+ rm -f "$NFT_APPLIED_FILE"
+ reset_events
+ policy_apply
+ policy_apply
+ content=second
+ policy_apply
+ assert_eq $'load\nfw4\nclear\nroute\ndns\nfw4\nroute\ndns\nload\nfw4\nclear\nroute\ndns' "$(cat "$events")" 'cleared at Start and on a changed save only'
+ rm -f "$NFT_APPLIED_FILE"
+)
+pass 'old flows are cleared with every loaded ruleset'
+
 # A rejected nft transaction leaves the old live policy alone: no cleanup,
 # route/DNS mutation, retry, or compensating delete.
 (
@@ -583,6 +639,7 @@ pass 'DNS apply failure retains'
  nft_render() { printf 'candidate transaction\n' >"$1"; }
  printf 'old live transaction\n' >"$tmpdir/live-policy"
  nft() {
+  [ "$1" != -t ] || return 0 # a read: the policy is live
   printf 'nft:%s\n' "$*" >>"$events"
   case "$1" in
    -f) return 1 ;;
@@ -604,6 +661,7 @@ pass 'failed nft transaction preserves live policy'
  load_modules settings.sh nft.sh
  fake_uci_reset
  fake_uci_set network.lan.ipaddr 192.168.8.1/24
+ cp "$ROOT_DIR/tests/fixtures/xray/out/single.core.json" "$RUNTIME_CONFIG"
  service_ready() { return 0; }
  cron_update() { :; }
  xray_config_generate() {
@@ -617,6 +675,7 @@ pass 'failed nft transaction preserves live policy'
  dns_apply() { echo dns >>"$events"; }
  ip() { return 0; }
  nft() {
+  [ "$1" != -t ] || return 0 # a read: the policy is live
   [ "$1" != list ] || return 1
   assert_eq -f "$1" 'policy-only apply uses nft transaction'
   cp "$2" "$tmpdir/policy-only.nft"
@@ -654,7 +713,7 @@ pass 'policy-only flag apply skips core test and reload'
 
 nested() {
 	with_lock true
-	[ "$LOCK_DEPTH" = 1 ] || fail "outer lock must survive nested release"
+	[ "$LOCK_HELD" = 1 ] || fail "outer lock must survive nested release"
 }
 with_lock nested
 assert_false "lock released after outer call" lock_busy
@@ -662,15 +721,14 @@ pass "lock is re-entrant"
 
 # Network fetches must not hold the runtime lock (LuCI saves would time out).
 load_modules fetch.sh subscription.sh config.sh
-lock_seen=""
 http_fetch() {
-	lock_seen="$lock_seen ${LOCK_DEPTH:-0}"
+	echo "${LOCK_HELD:-0}" >>"$tmpdir/lock_seen"
 	assert_false "network download leaves lock free" lock_busy
 	mkdir -p "$(dirname "$2")"
 	printf '{"outbounds":[{"protocol":"vless","settings":{"address":"vpn.example.net"}}]}\n' >"$2"
 }
 config_install() {
-	[ "${LOCK_DEPTH:-0}" -gt 0 ] || fail "config_install must run under the lock"
+	[ "${LOCK_HELD:-0}" -gt 0 ] || fail "config_install must run under the lock"
 	echo '{"action":"saved"}'
 }
 cron_update() { :; }
@@ -679,9 +737,9 @@ FETCH_HDR="$tmpdir/headers"
 lists_urls() { :; }
 SUBSCRIPTION_META_FILE="$tmpdir/etc/sub.json"
 set_active_subscription https://sub.example/x
-settings_load() { SUBSCRIPTION_URL=https://sub.example/x; SUBSCRIPTION_INTERVAL=1; LISTS_INTERVAL=1; }
+settings_load() { SUBSCRIPTION_URL=https://sub.example/x; LISTS_INTERVAL=1; }
 subscription_update >/dev/null
-assert_eq " 0" "$lock_seen" "subscription download runs without the lock"
+assert_eq 0 "$(cat "$tmpdir/lock_seen")" "subscription download runs without the lock"
 pass "network fetch outside the lock"
 
 # --- review fixes -----------------------------------------------------------
@@ -694,29 +752,15 @@ settings_load() { :; }
 # B: the running marker is gone before cleanup, so hotplug/reload cannot
 # re-point DNS at a dying Xray.
 reset_events
-probe_count=0
-probe_script="0"
 WATCHDOG_FAILS=1
-run_service 2>/dev/null || true
+# load_modules restored the real dns_probe: it fails on the fake nslookup, then the core dies.
+: >"$tmpdir/nslookup.fake"
+( wait_until 500 eval '[ "$(wc -l <"$tmpdir/nslookup.fake")" -ge 2 ]'; kill -9 "$(cat "$SERVICE_PID_FILE")" ) &
+run_service_ash 2>/dev/null || true
+assert_true 'the watchdog probe reached nslookup and failed' test "$(wc -l <"$tmpdir/nslookup.fake")" -ge 2
 assert_eq apply "$(cat "$events")" "failure does not clean policy"
 WATCHDOG_FAILS=3
 pass "marker removed before cleanup"
-
-# A: stop never waits on a busy lock longer than procd allows.
-start_runtime_lock_holder "$RUNTIME_LOCK_FILE" "$tmpdir/holder.ready"
-holder=$LOCK_HOLDER_PID
-reset_events
-start=$(date +%s)
-probe_script="$(printf '1%.0s' {1..200})"
-probe_count=0
-( sleep 1; touch "$USER_STOP_FILE"; kill -TERM $$ ) &
-run_service 2>/dev/null || true
-elapsed=$(( $(date +%s) - start ))
-kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || true
-[ "$elapsed" -lt 25 ] || fail "stop took ${elapsed}s with a busy lock (procd kills at 30s)"
-assert_file_contains "$events" "cleanup" "cleanup still happens without the lock"
-rm -f "$USER_STOP_FILE"
-pass "stop does not wait on a busy lock"
 
 # M: list upload paths cannot escape /tmp.
 nested="/tmp/xraywrt-policy-list.$$.dir"
@@ -829,12 +873,12 @@ dns_probe() {
 }
 reset_events
 rc=0
-run_service 2>"$tmpdir/watchdog.err" || rc=$?
+run_service_ash 2>"$tmpdir/watchdog.err" || rc=$?
 assert_eq 1 "$rc" "dead core exits for respawn"
 assert_eq 11 "$probe_count" "loop continues after three consecutive good probes"
 assert_false "exit removes health" test -e "$HEALTH_FILE"
 assert_false "exit removes degraded" test -e "$DEGRADED_FILE"
-assert_eq "Xray exited unexpectedly" "$(cat "$LAST_ERROR_FILE")" "watchdog error recorded"
+assert_file_contains "$LAST_ERROR_FILE" "[E:core_exited]" "watchdog error recorded"
 assert_eq $'apply\napply' "$(cat "$events")" "only recovery reapplies"
 pass "watchdog degrades in place and restores policy and marker"
 
@@ -866,28 +910,7 @@ done
 umask "$old_umask"
 PKG_STATE_DIR="$tmpdir/run"
 USER_STOP_FILE="$tmpdir/stopped"
-printf '#!/bin/sh\necho "Error: Invalid lists_interval: x" >&2\necho "Invalid lists_interval: x" >"%s"\nexit 1\n' "$LAST_ERROR_FILE" >"$XRAYWRT_CLI"
-logger() { printf '%s\n' "$*" >>"$tmpdir/prepare.log"; }
-if start_service 2>"$tmpdir/prepare.err"; then fail 'invalid prepare must fail'; fi
-assert_file_contains "$tmpdir/prepare.err" 'Invalid lists_interval: x' 'prepare reason visible on stderr'
-assert_file_contains "$tmpdir/prepare.log" 'Invalid lists_interval: x' 'prepare reason logged'
-assert_eq 'Invalid lists_interval: x' "$(cat "$LAST_ERROR_FILE")" 'prepare error strips prefix'
-assert_false 'failed prepare removes temporary file' test -e "$LAST_ERROR_FILE.tmp.$$"
-# A Start while the supervisor prepares after boot fails on the lock, not on the configuration.
-printf '#!/bin/sh\necho "The router is busy with another task (process 7). Try again in a minute. [E:runtime_busy]" >"%s"\nexit 1\n' "$LAST_ERROR_FILE" >"$XRAYWRT_CLI"
-: >"$tmpdir/prepare.log"
-if start_service 2>"$tmpdir/prepare.err"; then fail 'busy prepare must fail'; fi
-assert_eq '-p daemon.err -t xraywrt Start failed: The router is busy with another task (process 7). Try again in a minute. [E:runtime_busy]' "$(cat "$tmpdir/prepare.log")" 'busy Start logs only the real reason'
-printf '#!/bin/sh\necho "XrayWRT could not start. See the system log. [E:service_start]" >"%s"\nexit 1\n' "$LAST_ERROR_FILE" >"$XRAYWRT_CLI"
-if start_service 2>"$tmpdir/prepare.err"; then fail 'empty prepare failure must fail'; fi
-assert_eq 'XrayWRT could not start. See the system log. [E:service_start]' "$(cat "$LAST_ERROR_FILE")" 'empty prepare error has fallback'
-assert_file_contains "$tmpdir/prepare.err" 'XrayWRT could not start. See the system log.' 'fallback visible on stderr'
-printf '#!/bin/sh\nexit 0\n' >"$XRAYWRT_CLI"
-start_service
-assert_false 'successful prepare clears error' test -e "$LAST_ERROR_FILE"
-assert_false 'successful prepare clears temporary file' test -e "$LAST_ERROR_FILE.tmp.$$"
-pass 'prepare last error'
-assert_false 'old refresh command removed from runtime' grep -R -E 'dns[-_]refresh' "$ROOT_DIR/rootfs"
+assert_true 'old refresh command removed from runtime' absent -R -E 'dns[-_]refresh' "$ROOT_DIR/rootfs"
 pass 'old refresh command removed'
 
 # Execute the actual renamed CLI dispatch with the real DNS/nft apply functions.
@@ -916,7 +939,7 @@ pass 'old refresh command removed'
  # Observe settings reload under the runtime lock, without replacing apply.
  eval "$(declare -f settings_load | sed '1s/settings_load/refresh_settings_load/')"
  settings_load() {
-  [ "${LOCK_DEPTH:-0}" = 1 ] || fail 'net-refresh must load settings under lock'
+  [ "${LOCK_HELD:-0}" = 1 ] || fail 'net-refresh must load settings under lock'
   refresh_settings_load
  }
  sed '/^LIB=/,/xraywrt_load_modules.*exit 1/d' "$ROOT_DIR/rootfs/usr/bin/xraywrt" >"$tmpdir/refresh/cli.sh"
@@ -996,8 +1019,8 @@ for candidate_kind in same changed rejected; do
    assert_eq 'candidate profile' "$(cat "$PROFILE_FILE")" 'candidate profile installed'
    if [ "$candidate_kind" = same ]; then
     assert_eq apply "$(cat "$events")" 'same candidate no test or restart, policy applied once'
-    assert_eq 'previous check' "$(cat "$CONFIG_ERR_FILE")" 'same candidate preserves last check'
-    assert_false 'same candidate does not record a new check' test -e "$CONFIG_OK_FILE"
+    assert_false 'same candidate clears the error of rejected settings' test -e "$CONFIG_ERR_FILE"
+    assert_true 'same candidate is a valid config' test -f "$CONFIG_OK_FILE"
    else
     assert_eq $'test\nrestart\napply' "$(cat "$events")" 'changed candidate tested and the core restarted once'
     assert_eq 'changed runtime' "$(cat "$RUNTIME_CONFIG")" 'changed candidate installed'
@@ -1180,9 +1203,6 @@ start_test_supervisor() {
 # Spec 9.3: core_restart asks the real supervisor (SIGUSR1) to restart Xray
 # on the published runtime and reports whether it became ready.
 (
- # Earlier in-shell run_service calls leave USR1 ignored, which the
- # supervisor would inherit and could not trap.
- trap - USR1
  sup="$tmpdir/supervisor"
  start_test_supervisor "$sup" 'wait_for_ready() { [ ! -f "$SUP/fail-ready" ]; }'
  assert_eq "$supervisor" "$(cat "$SUPERVISOR_PID_FILE")" 'supervisor publishes its pid'
@@ -1206,7 +1226,6 @@ pass 'core_restart through the supervisor'
 # Spec 9.2: a late USR1 (core_restart) during stop must not kill the
 # supervisor before its cleanup.
 (
- trap - USR1
  sup="$tmpdir/late-usr1"
  start_test_supervisor "$sup" '
   policy_cleanup() { kill -USR1 $$; kill -TERM $$; }
@@ -1220,3 +1239,378 @@ pass 'core_restart through the supervisor'
  assert_false 'stop removes the supervisor pid' test -e "$SUPERVISOR_PID_FILE"
 )
 pass 'stop ignores a late restart request'
+
+# A: stop never waits on a busy lock longer than procd allows. The signalled
+# supervisor runs in ash, see run_service_ash.
+(
+ sup="$tmpdir/busy-stop"
+ mkdir -p "$sup/run"
+ start_runtime_lock_holder "$sup/run/lock" "$sup/holder.ready"
+ holder=$LOCK_HOLDER_PID
+ start=$(date +%s)
+ start_test_supervisor "$sup" '
+  USER_STOP_FILE="$SUP/stopped"
+  policy_cleanup() { echo cleanup >>"$SUP/events"; }
+ '
+ sleep 1
+ touch "$sup/stopped"
+ kill -TERM "$supervisor"
+ wait "$supervisor" || true
+ elapsed=$(( $(date +%s) - start ))
+ kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || true
+ [ "$elapsed" -lt 25 ] || fail "stop took ${elapsed}s with a busy lock (procd kills at 30s)"
+ assert_file_contains "$sup/events" "cleanup" "cleanup still happens without the lock"
+)
+pass "stop does not wait on a busy lock"
+
+# A task holds the runtime lock while the supervisor needs it. RUNTIME_LOCK_TIMEOUT=1: only a
+# wait with its own rules outlasts it.
+start_waiting_supervisor() { # <dir> [body]
+ sup="$1"
+ mkdir -p "$sup/run"
+ echo 1 >"$sup/run/running" # left by a killed supervisor
+ start_runtime_lock_holder "$sup/run/lock" "$sup/holder.ready"
+ start_test_supervisor "$sup" '
+  USER_STOP_FILE="$SUP/stopped" RUNTIME_LOCK_TIMEOUT=1
+  policy_reapply_ready() { echo apply >>"$SUP/events"; echo "$$" >"$RUNNING_MARKER"; }
+  policy_cleanup() { echo cleanup >>"$SUP/events"; }
+  balancer_overrides_apply() { :; }
+  '"${2:-}"
+ wait_until 250 test -s "$SERVICE_PID_FILE" || fail 'core did not publish its pid'
+}
+lock_holder_end() { kill "$LOCK_HOLDER_PID" 2>/dev/null; wait "$LOCK_HOLDER_PID" 2>/dev/null || true; }
+supervisor_exit() { # <seconds>: sets rc
+ rc=0
+ wait_until $(($1 * 50)) eval '! kill -0 "$supervisor" 2>/dev/null' || fail "supervisor still alive after $1 s"
+ wait "$supervisor" || rc=$?
+}
+
+(
+ start_waiting_supervisor "$tmpdir/wait-long"
+ core="$(cat "$SERVICE_PID_FILE")"
+ sleep 3
+ assert_true 'a long lock wait keeps the healthy core' kill -0 "$core"
+ assert_eq starting "$(source "$XRAYWRT_LIB_DIR/status.sh"; service_state true)" 'Home says Starting during the wait'
+ # The task that holds the lock asks for a restart: answered at once, not after the wait.
+ CORE_READY_WAIT=4
+ assert_true 'a restart request is served during the wait' core_restart
+ assert_eq 2 "$(wc -l <"$sup/spawns" | tr -d ' ')" 'the restart request starts a new core'
+ assert_false 'not ready before the policy is applied' test -e "$RUNNING_MARKER"
+ lock_holder_end
+ wait_until 150 test -e "$RUNNING_MARKER" || fail 'not ready after the lock was released'
+ assert_eq apply "$(cat "$sup/events")" 'policy applied once after the wait'
+ kill -TERM "$supervisor"
+ supervisor_exit 5
+)
+pass 'a long lock wait keeps the core and serves a restart request'
+
+(
+ start_waiting_supervisor "$tmpdir/wait-dead"
+ sleep 0.5
+ kill -9 "$(cat "$SERVICE_PID_FILE")"
+ supervisor_exit 4
+ assert_eq 1 "$rc" 'a core that died during the wait ends the supervisor for a respawn'
+ assert_file_contains "$LAST_ERROR_FILE" '[E:core_exited]' 'the real reason is recorded'
+ assert_false 'a dead core is never reported ready' test -e "$sup/events"
+ lock_holder_end
+)
+pass 'a core that dies during the lock wait is noticed at once'
+
+(
+ start_waiting_supervisor "$tmpdir/wait-stop"
+ sleep 0.5
+ # Restart: TERM without a stop file. The exit does not need the lock either.
+ kill -TERM "$supervisor"
+ supervisor_exit 4
+ assert_eq 0 "$rc" 'TERM during the wait is a clean stop'
+ assert_false 'TERM without the user Stop keeps the policy' test -e "$sup/events"
+ assert_false 'a stop during the wait is not an error' test -e "$LAST_ERROR_FILE"
+ lock_holder_end
+)
+pass 'TERM ends the lock wait'
+
+# A8: only the user's Stop needs the lock at exit. Stop arrives at each point of the exit.
+for order in never before between; do
+ (
+  sup="$tmpdir/exit-$order"
+  start_test_supervisor "$sup" '
+   USER_STOP_FILE="$SUP/stopped"
+   policy_reapply_ready() { echo "$$" >"$RUNNING_MARKER"; }
+   policy_cleanup() { echo cleanup >>"$SUP/events"; }
+   # The user Stop lands right after the marker removal.
+   rm() { command rm "$@"; case "$*" in "-f $RUNNING_MARKER") [ ! -f "$SUP/between" ] || : >"$USER_STOP_FILE" ;; esac; }
+  '
+  wait_until 250 test -e "$RUNNING_MARKER" || fail 'supervisor not ready'
+  if [ "$order" = never ]; then start_runtime_lock_holder "$sup/run/lock" "$sup/holder.ready"; fi
+  [ "$order" != before ] || : >"$sup/stopped"
+  [ "$order" != between ] || : >"$sup/between"
+  kill -9 "$(cat "$SERVICE_PID_FILE")"
+  supervisor_exit 4
+  assert_eq 1 "$rc" "$order: a dead core exits for a respawn"
+  assert_false "$order: marker removed" test -e "$RUNNING_MARKER"
+  if [ "$order" = never ]; then
+   lock_holder_end
+   assert_false 'a crash keeps the policy' test -e "$sup/events"
+  else
+   assert_eq cleanup "$(cat "$sup/events" 2>/dev/null)" "Stop $order: policy removed"
+  fi
+ )
+ pass "exit without waiting for the lock: Stop $order"
+done
+
+# A restarted core that is not ready yet is starting; the old DNS verdict is gone.
+(
+ source "$XRAYWRT_LIB_DIR/status.sh"
+ sup="$tmpdir/restart-state"
+ start_test_supervisor "$sup" '
+  policy_reapply_ready() { echo "$$" >"$RUNNING_MARKER"; }
+  balancer_overrides_apply() { :; }
+  WATCHDOG_FAILS=1000
+  dns_probe() { [ -f "$SUP/dns-ok" ]; }
+  wait_for_ready() {
+   [ -f "$SUP/slow" ] || return 0
+   : >"$SUP/waiting"
+   while [ -f "$SUP/slow" ]; do sleep 0.02; done
+   [ ! -f "$SUP/fail-ready" ]
+  }
+ '
+ wait_until 250 grep -qs fail "$HEALTH_FILE" || fail 'no failed DNS check'
+ assert_eq running "$(service_state true)" 'ready core'
+ : >"$sup/slow"
+ core_restart & restart_job=$!
+ wait_until 250 test -e "$sup/waiting" || fail 'restart not begun'
+ assert_eq starting "$(service_state true)" 'a restarted core that is not ready is starting'
+ assert_eq null "$(health_json)" 'no old DNS verdict during the restart'
+ : >"$sup/dns-ok"
+ rm "$sup/slow"
+ wait "$restart_job" || fail 'restart failed'
+ assert_eq running "$(service_state true)" 'ready again when core_restart returns'
+ # A core that stays alive but never became ready is not reported running before it answers.
+ rm -f "$sup/waiting" "$sup/dns-ok"
+ : >"$sup/slow"; : >"$sup/fail-ready"
+ start_runtime_lock_holder "$RUNTIME_LOCK_FILE" "$sup/holder.ready"
+ core_restart & restart_job=$!
+ wait_until 250 test -e "$sup/waiting" || fail 'second restart not begun'
+ rm "$sup/slow"
+ if wait "$restart_job"; then fail 'an unready core must fail the restart'; fi
+ assert_eq starting "$(service_state true)" 'an unready core is not running'
+ : >"$sup/dns-ok"
+ lock_holder_end
+ wait_until 250 test -e "$RUNNING_MARKER" || fail 'not ready after the core answered'
+ assert_eq running "$(service_state true)" 'running once the core answers'
+ kill -TERM "$supervisor"
+ supervisor_exit 5
+)
+pass 'a restarted core is starting until it is ready'
+
+# A restarted core misses its deadline during the first lock wait and DNS stays broken:
+# the policy is applied all the same, clients must not stay direct.
+(
+ source "$XRAYWRT_LIB_DIR/status.sh"
+ sup="$tmpdir/wait-unready"
+ start_waiting_supervisor "$sup" '
+  policy_reapply() { echo policy >>"$SUP/events"; }
+  log() { echo "$*" >>"$SUP/log"; }
+  policy_reapply_ready() { policy_reapply && echo "$$" >"$RUNNING_MARKER"; }
+  dns_probe() { [ -f "$SUP/dns-ok" ]; }
+  wait_for_ready() { [ ! -e "$SUP/started" ] && : >"$SUP/started"; }
+ '
+ wait_until 250 test -s "$sup/spawns" || fail 'no core'
+ if core_restart; then fail 'an unready core must fail the restart'; fi
+ assert_false 'no policy while the lock is held' test -e "$sup/events"
+ lock_holder_end
+ wait_until 250 test -s "$sup/events" || fail 'policy absent while DNS is broken'
+ wait_until 250 grep -qs fail "$HEALTH_FILE" || fail 'no DNS check after the policy'
+ assert_eq policy "$(cat "$sup/events")" 'policy applied once without DNS'
+ assert_eq starting "$(service_state true)" 'an unready core is not running'
+ assert_false 'no ready line for an unready core' grep -qs 'XrayWRT ready' "$sup/log"
+ : >"$sup/dns-ok"
+ wait_until 250 test -e "$RUNNING_MARKER" || fail 'not ready after DNS recovered'
+ wait_until 250 grep -qs 'XrayWRT ready' "$sup/log" || fail 'no ready line after DNS recovered'
+ kill -TERM "$supervisor"
+ supervisor_exit 5
+)
+pass 'the policy does not wait for DNS of a restarted core'
+
+# The same, but a later restart makes the core ready: the start is finished like any other.
+(
+ sup="$tmpdir/unready-restart"
+ start_waiting_supervisor "$sup" '
+  policy_reapply() { echo policy >>"$SUP/events"; }
+  log() { echo "$*" >>"$SUP/log"; }
+  dns_probe() { [ -f "$SUP/dns-ok" ]; }
+  WATCHDOG_FAILS=1000
+  wait_for_ready() { [ "$(wc -l <"$SUP/spawns")" -ne 2 ]; }
+  core_spawn() { sleep 30 9>&- & pid=$!; echo "$pid" >"$SERVICE_PID_FILE"; echo core >>"$SUP/spawns"; }
+ '
+ if core_restart; then fail 'an unready core must fail the restart'; fi
+ lock_holder_end
+ wait_until 250 test -s "$sup/events" || fail 'no policy'
+ echo old >"$LAST_ERROR_FILE"
+ # core_restart itself clears the error; ask like a task that does not.
+ rm -f "$RESTART_RESULT_FILE"
+ kill -USR1 "$supervisor"
+ wait_until 250 grep -qs ok "$RESTART_RESULT_FILE" || fail 'restart not answered'
+ wait_until 250 grep -qs 'XrayWRT ready' "$sup/log" || fail 'the start is not finished after the restart'
+ assert_false 'the old error is cleared' test -e "$LAST_ERROR_FILE"
+ kill -TERM "$supervisor"
+ supervisor_exit 5
+)
+pass 'a restart that makes the core ready finishes the start'
+
+# A core that looks hung (DNS and API silent) is checked again after 1 s and killed at once;
+# with a living API the interval stays. Each check records the wait before it.
+watch_failures() { # <name> <body: dns_probe result and xray_api by $n, the number of the check>
+ sup="$tmpdir/watch-$1"
+ start_test_supervisor "$sup" '
+  USER_STOP_FILE="$SUP/stopped" WATCHDOG_INTERVAL=0.3 WATCHDOG_FAILS=3 n=0
+  policy_reapply_ready() { echo "$$" >"$RUNNING_MARKER"; }
+  balancer_overrides_apply() { :; }
+  watchdog_observatory_ok() { :; }
+  dns_probe() { n=$((n + 1)); echo "$interval" >>"$SUP/checks"; dns_answer; }
+  '"$2"
+}
+checks() { tr '\n' ' ' <"$sup/checks"; }
+(
+ watch_failures hung 'dns_answer() { kill -STOP "$pid"; return 1; }; xray_api() { return 1; }'
+ t0="$(date +%s)"
+ supervisor_exit 10
+ assert_eq 1 "$rc" 'a hung core exits for a respawn'
+ assert_file_contains "$LAST_ERROR_FILE" '[E:core_hung]' 'the reason is recorded'
+ assert_eq '0.3 1 1 ' "$(checks)" 'three checks, the later ones after 1 s'
+ assert_true 'no 5 s wait for a frozen core to obey TERM' test "$(($(date +%s) - t0))" -le 4
+)
+pass 'a hung core is restarted soon'
+(
+ watch_failures outage 'dns_answer() { return 1; }; xray_api() { :; }'
+ wait_until 250 test -e "$DEGRADED_FILE" || fail 'not degraded'
+ assert_eq '0.3 0.3 0.3 ' "$(checks)" 'a DNS outage keeps the interval'
+ assert_true 'a living core is not restarted' kill -0 "$supervisor"
+ kill -TERM "$supervisor"
+ supervisor_exit 5
+ assert_eq 1 "$(wc -l <"$sup/spawns" | tr -d ' ')" 'one core'
+)
+pass 'a DNS outage with a living core keeps its timing'
+(
+ watch_failures slow 'dns_answer() { return 1; }; xray_api() { [ "$n" -gt 2 ]; }'
+ wait_until 350 test -e "$DEGRADED_FILE" || fail 'not degraded'
+ assert_eq '0.3 1 1 0.3 0.3 ' "$(checks)" 'quick checks of a living core do not bring degraded forward'
+ kill -TERM "$supervisor"
+ supervisor_exit 5
+)
+(
+ watch_failures blip 'dns_answer() { [ "$n" -gt 1 ]; }; xray_api() { return 1; }'
+ wait_until 250 eval '[ "$(wc -l <"$sup/checks")" -ge 4 ]' || fail 'no checks'
+ assert_true 'the normal interval returns after a good check' grep -q '^0.3 1 0.3 0.3 ' <<<"$(checks)"
+ kill -TERM "$supervisor"
+ supervisor_exit 5
+)
+pass 'an API that answers again ends the quick checks'
+(
+ watch_failures long 'dns_answer() { return 1; }; xray_api() { [ "$n" -ne 5 ] && [ "$n" -lt 8 ]; }'
+ supervisor_exit 15
+ assert_eq 1 "$rc" 'three silent answers restart the core'
+ assert_file_contains "$LAST_ERROR_FILE" '[E:core_hung]' 'the reason is recorded'
+ assert_eq '0.3 0.3 0.3 0.3 0.3 1 0.3 0.3 1 1 ' "$(checks)" 'one silent answer in a long DNS outage does not restart it'
+)
+pass 'only three silent answers in a row restart the core'
+(
+ watch_failures restarted 'old() { [ "$(wc -l <"$SUP/spawns")" -lt 2 ]; }; dns_answer() { ! old; }; xray_api() { ! old; }'
+ wait_until 250 test -s "$sup/checks" || fail 'no check'
+ assert_true 'restart' core_restart
+ wait_until 250 eval '[ "$(wc -l <"$sup/checks")" -ge 2 ]' || fail 'no check of the new core'
+ assert_true 'a new core starts with the normal interval' grep -q '^0.3 0.3 ' <<<"$(checks)"
+ kill -TERM "$supervisor"
+ supervisor_exit 5
+)
+pass 'a restarted core does not inherit the hung verdict'
+
+# A signal that arrives after the last check and before the wait still ends the 30 s tick.
+for signal in core TERM USR1; do
+ (
+  sup="$tmpdir/lost-$signal"
+  start_test_supervisor "$sup" '
+   USER_STOP_FILE="$SUP/stopped"
+   WATCHDOG_INTERVAL=30
+   balancer_overrides_apply() { :; }
+   wait() {
+    if [ "$1" = "$tick" ] && [ ! -e "$SUP/window" ]; then : >"$SUP/window"; sleep 1; fi
+    command wait "$@"
+   }
+  '
+  wait_until 250 test -e "$sup/window" || fail 'the tick has not begun'
+  CORE_READY_WAIT=5
+  case "$signal" in
+  core) kill -9 "$(cat "$SERVICE_PID_FILE")"; supervisor_exit 5; assert_eq 1 "$rc" 'dead core exits for a respawn' ;;
+  TERM) kill -TERM "$supervisor"; supervisor_exit 5; assert_eq 0 "$rc" 'clean stop' ;;
+  USR1)
+   assert_true 'restart served at once' core_restart
+   kill -TERM "$supervisor"
+   supervisor_exit 5
+   ;;
+  esac
+ )
+ pass "a signal just before the wait ends the tick: $signal"
+done
+
+# The owner gave up on a slow restart and asked again: it must not read the first answer.
+(
+ sup="$tmpdir/late-answer"
+ start_test_supervisor "$sup" '
+  balancer_overrides_apply() { :; }
+  wait_for_ready() {
+   case "$(wc -l <"$SUP/spawns" | tr -d " ")" in
+   2) : >"$SUP/first"; while [ ! -f "$SUP/go" ]; do sleep 0.02; done ;;
+   3) sleep 1; return 1 ;;
+   esac
+  }
+  core_spawn() { sleep 30 9>&- & pid=$!; echo "$pid" >"$SERVICE_PID_FILE"; echo core >>"$SUP/spawns"; }
+ '
+ CORE_READY_WAIT=1
+ wait_until 250 test -s "$SERVICE_PID_FILE" || fail 'no core'
+ if core_restart; then fail 'the first request must time out'; fi
+ wait_until 250 test -e "$sup/first" || fail 'first restart not begun'
+ CORE_READY_WAIT=8
+ core_restart & restart_job=$!
+ sleep 0.5
+ : >"$sup/go"
+ if wait "$restart_job"; then fail 'the answer to the first request was taken for the second'; fi
+ kill -TERM "$supervisor"
+ supervisor_exit 5
+)
+pass 'a late answer is not given to a newer restart request'
+
+# The lock is free but cannot be taken (owner file not writable): an error, not an endless wait.
+(
+ sup="$tmpdir/lock-broken"
+ mkdir -p "$sup/run/lock.owner"
+ start_test_supervisor "$sup" 'USER_STOP_FILE="$SUP/stopped"; wait_for_ready() { sleep 1; }'
+ supervisor_exit 5
+ assert_eq 1 "$rc" 'an unusable lock exits for a respawn'
+ assert_file_contains "$LAST_ERROR_FILE" '[E:routing_apply|' 'an unusable lock is recorded'
+)
+pass 'a lock that cannot be taken is an error'
+
+# The first core never became ready while a task holds the lock: its restart request fails at once.
+for moment in before after; do
+ (
+  RUNTIME_LOCK_TIMEOUT=15 CORE_READY_WAIT=12
+  sup="$tmpdir/unready-$moment"
+  start_waiting_supervisor "$sup" '
+   RUNTIME_LOCK_TIMEOUT=15
+   wait_for_ready() { : >"$SUP/waiting"; while [ ! -f "$SUP/go" ]; do sleep 0.02; done; return 1; }
+   with_lock() { : >"$SUP/locking"; lock_acquire && lock_release; }
+  '
+  wait_until 250 test -e "$sup/waiting" || fail 'readiness wait not begun'
+  [ "$moment" = before ] || { : >"$sup/go"; wait_until 250 test -e "$sup/locking" || fail 'no lock wait'; }
+  t0="$(date +%s)"
+  core_restart & restart_job=$!
+  sleep 0.5
+  : >"$sup/go"
+  if wait "$restart_job"; then fail 'an unready first core must fail the restart'; fi
+  assert_true "answered at once: $moment" test "$(($(date +%s) - t0))" -le 4
+  lock_holder_end
+  supervisor_exit 5
+ )
+ pass "a restart request to a core that never became ready fails at once: $moment"
+done

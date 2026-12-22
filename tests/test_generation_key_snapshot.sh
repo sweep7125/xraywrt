@@ -40,7 +40,7 @@ pass 'generation key distinguishes missing cache and fails on hash errors'
 )
 pass 'parameter capture rejects remote JSON failure'
 
-for name in NFT_PREFIXES_CAPTURED NFT_PREFIXES_4 NFT_PREFIXES_6 XRAY_RULE_REMOTE; do
+for name in NFT_NET_STATE XRAY_RULE_REMOTE; do
  case " $(sed -n 's/^unset \(.*\)\\$/\1/p' "$ROOT_DIR/tools/harden.sed") " in
   *" $name "*) ;;
   *) echo "snapshot variable missing from package hardening: $name" >&2; exit 1 ;;

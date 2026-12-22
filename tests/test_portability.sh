@@ -6,7 +6,16 @@ source "$(dirname "$0")/testlib.sh"
 
 # Stock OpenWrt 25.12 BusyBox (verified on the VM) lacks od and base64, and
 # its sort has no -o. Runtime code must not depend on them.
-runtime=("$ROOT_DIR"/rootfs/usr/lib/xraywrt/*.sh "$ROOT_DIR"/rootfs/usr/lib/xraywrt/*.awk "$ROOT_DIR/rootfs/usr/bin/xraywrt" "$ROOT_DIR/rootfs/usr/bin/xraywrt-read")
+shopt -s nullglob # no .awk file exists today
+modules=("$ROOT_DIR"/rootfs/usr/lib/xraywrt/*.sh)
+[ "${#modules[@]}" -gt 0 ] || fail 'no runtime module found'
+runtime=("${modules[@]}" "$ROOT_DIR"/rootfs/usr/lib/xraywrt/*.awk "$ROOT_DIR/rootfs/usr/bin/xraywrt" "$ROOT_DIR/rootfs/usr/bin/xraywrt-read")
+
+spawn_files=("${modules[@]}" "$ROOT_DIR/rootfs/usr/bin/xraywrt" "$ROOT_DIR/rootfs/etc/hotplug.d/iface/90-xraywrt")
+# The scans below ignore grep errors, so every scanned path must exist.
+for file in "${runtime[@]}" "${spawn_files[@]}"; do
+	[ -f "$file" ] || fail "scanned file missing: $file"
+done
 
 check_absent() {
 	local pattern="$1" message="$2" hits
@@ -25,7 +34,6 @@ check_absent '(test|match|capture|sub|gsub|scan|splits)\("' "jq regex functions 
 pass "runtime jq programs avoid regex filters"
 
 # fd 9 belongs only to the runtime lock, never to long-lived children.
-spawn_files=("$ROOT_DIR"/rootfs/usr/lib/xraywrt/*.sh "$ROOT_DIR/rootfs/usr/bin/xraywrt" "$ROOT_DIR/rootfs/etc/hotplug.d/iface/90-xraywrt")
 hits="$(grep -nE '(^|[^&]) &[[:space:]]*$' "${spawn_files[@]}" | grep -vF '9>&-' || true)"
 [[ -z "$hits" ]] || fail "runtime background spawns must close lock fd 9: $hits"
 pass "runtime background spawns close fd 9"

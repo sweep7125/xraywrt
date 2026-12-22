@@ -5,13 +5,15 @@ source "$(dirname "$0")/testlib.sh"
 tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh core.sh subscription.sh service.sh
+migrate() { :; }
 setup_runtime_paths "$tmpdir"
 XRAY_BIN="$tmpdir/core"
 RUNTIME_CONFIG="$PKG_TMP_DIR/config.json"
 cp "$ROOT_DIR/tests/fixtures/xray/src/single.json" "$XRAY_CONFIG"
 settings_load() { :; }
 settings_ensure_generated() { :; }
-service_recover() { :; }
+# As in run_service.
+stop=0
 runtime_dirs_init() { :; }
 cron_update() { :; }
 dns_guard() { :; }
@@ -39,7 +41,7 @@ for scenario in settings validation geodata missing_core nonexec_core lock layou
   config_rejected) xray_config_generate() { return 2; }; expected=yes ;;
   generate_io) xray_config_generate() { return 1; } ;;
   esac
-  if service_prepare_cmd 2>"$tmpdir/error"; then fail "$scenario must fail prepare"; fi
+  if service_prepare_run 2>"$tmpdir/error"; then fail "$scenario must fail prepare"; fi
   if [ "$expected" = yes ]; then
    assert_true "$scenario blocks automatic restart" test -f "$CONFIG_INVALID_FILE"
   else
@@ -97,7 +99,7 @@ pass 'generator separates config rejection from other failures'
  printf '{"dns":{"servers":["localhost"]},"outbounds":[{"tag":"direct","protocol":"freedom"}]}\n' >"$XRAY_CONFIG"
  unset -f xray_config_generate
  source "$XRAYWRT_LIB_DIR/xray-config.sh"
- service_prepare_cmd 2>/dev/null && fail 'empty WAN DNS fails the start'
+ service_prepare_run 2>/dev/null && fail 'empty WAN DNS fails the start'
  assert_false 'empty WAN DNS at boot does not block hotplug' test -e "$CONFIG_INVALID_FILE"
 )
 pass 'empty WAN DNS at boot is transient'

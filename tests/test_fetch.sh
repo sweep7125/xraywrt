@@ -17,39 +17,6 @@ PKG_STATE_DIR="$tmpdir/run"
 SUBSCRIPTION_META_FILE="$tmpdir/etc/subscription.json"
 mkdir -p "$PKG_STATE_DIR"
 
-subscription_set_fixture() {
- fake_uci_reset
- set_active_subscription https://same.example/sub
- fake_uci_set xraywrt.settings.subscription_interval provider
- : >"$tmpdir/set.calls"
- uci() {
-  case " $* " in *' commit '*) echo commit >>"$tmpdir/set.calls" ;; *' set '*) echo set >>"$tmpdir/set.calls" ;; esac
-  command uci "$@"
- }
- cron_update() { echo cron >>"$tmpdir/set.calls"; }
- dns_apply() { echo dns >>"$tmpdir/set.calls"; }
-}
-
-# polish: set unchanged skips commit
-(
- set -e
- subscription_set_fixture
- subscription_set https://same.example/sub 1 || fail 'unchanged setter must succeed'
- assert_eq '' "$(cat "$tmpdir/set.calls")" 'set unchanged skips commit, writes, cron and DNS'
-)
-pass 'set unchanged skips commit'
-
-# A changed flag commits once; another link is refused (use add/delete-subscription).
-(
- set -e
- subscription_set_fixture
- subscription_set https://same.example/sub 0 || fail 'changed setter must succeed'
- assert_eq 1 "$(grep -c '^commit$' "$tmpdir/set.calls")" 'changed flag commits once'
- assert_false 'another link refused' subscription_set https://changed.example/sub 0 2>/dev/null
-)
-fake_uci_reset
-pass 'changed flag commits once'
-
 # curl stub: logs args, writes $CURL_BODY to -o and $CURL_HEADERS to -D.
 cat >"$tmpdir/bin/curl" <<'C'
 #!/usr/bin/env bash
@@ -144,13 +111,13 @@ assert_eq network "$FETCH_ERROR" 'write error is not too_large'
 FETCH_CURL_ENCODING=''
 pass 'gzip is requested only when curl supports it'
 
-# Geodata files (up to 64 MB) get a stall limit and a total limit of 30 minutes with no curl retry (the caller tries every route); core packages get the same total limit per attempt.
+# Geodata files (up to 64 MB) get a stall limit and a total limit of 30 minutes with no curl retry (the caller tries every route); core packages get the same limits.
 : >"$CURL_LOG"
 CURL_BODY=data http_fetch https://example.com/g.dat "$tmpdir/o" 100 geodata 0 || fail "geodata fetch"
 assert_file_contains "$CURL_LOG" '--speed-limit 2048 --speed-time 60 --max-time 1800' 'geodata fetch is bounded in total time'
 : >"$CURL_LOG"
 CURL_BODY=data http_fetch https://example.com/c.apk "$tmpdir/o" 100 core 0 || fail "core fetch"
-assert_file_contains "$CURL_LOG" '--retry 2 --max-time 1800' 'core package fetch is bounded in total time'
+assert_file_contains "$CURL_LOG" '--speed-limit 2048 --speed-time 60 --max-time 1800' 'core package fetch is bounded in total time'
 pass 'geodata and core fetches have a total time limit'
 
 # Device identity is opt-in.
@@ -293,8 +260,8 @@ fixture_header_test() {
 	FETCH_HDR="$f"
 	assert_eq "$expected" "$(subscription_metadata_from_headers)" "$name"
 	# Production shell: BusyBox ash with BusyBox awk.
-	assert_eq "$expected" "$(FETCH_HDR="$f" PATH="$tmpdir/bb:$PATH" L="$ROOT_DIR/rootfs/usr/lib/xraywrt" \
-		ash -c '. "$L/constants.sh"; . "$L/helpers.sh"; . "$L/subscription.sh"; subscription_metadata_from_headers')" "$name (ash, BusyBox awk)"
+	assert_eq "$expected" "$(FETCH_HDR="$f" PATH="$tmpdir/bb:$PATH" \
+		ash -c '. "$XRAYWRT_LIB_DIR/constants.sh"; . "$XRAYWRT_LIB_DIR/helpers.sh"; xraywrt_load_modules; subscription_metadata_from_headers')" "$name (ash, BusyBox awk)"
 	rm -f "$f"
 }
 mkdir -p "$tmpdir/bb"
@@ -330,9 +297,8 @@ fixture_header_test \
 	'{"profile_title":"","announce":"","support_url":"","web_page_url":"","header_interval":null,"upload":1000,"download":3000,"total":50000,"expire":99999,"refill_date":null}' \
 	"E7 fixture: userinfo with spaces and odd order"
 
-# E7: one awk pass in subscription.sh, no fetch_header
-assert_eq 1 "$(sed -n '/subscription_metadata_from_headers() {/,/^}/p' "$ROOT_DIR/rootfs/usr/lib/xraywrt/subscription.sh" | grep -c 'awk ')" "single awk pass in subscription_metadata_from_headers"
-assert_false "no fetch_header calls in subscription.sh" grep -q 'fetch_header' "$ROOT_DIR/rootfs/usr/lib/xraywrt/subscription.sh"
+# E7: one awk pass
+assert_eq 1 "$(module_function subscription_metadata_from_headers | grep -c 'awk ')" "single awk pass in subscription_metadata_from_headers"
 pass "frozen subscription header fixtures and one awk pass"
 
 printf '%s\n' "$meta" >"$SUBSCRIPTION_META_FILE"
@@ -342,7 +308,7 @@ assert_eq 0 "$(settings_subscription_interval)" "explicit 0 disables"
 pass "auto interval"
 
 # E: concurrent downloads use their own temp files.
-grep -q 'fetch.headers.\$\$' "$XRAYWRT_LIB_DIR/fetch.sh" || fail "header dump must be per process"
+grep -rq 'fetch.headers.\$\$' "$XRAYWRT_LIB_DIR" || fail "header dump must be per process"
 pass "per-process temp files"
 
 load_modules lists.sh nft.sh route.sh
@@ -363,15 +329,7 @@ assert_eq 12000 "$(subscription_decode_metadata_value "base64:$payload" | wc -c 
 assert_eq '' "$(subscription_decode_metadata_value "base64:${payload}AAAAA$(printf 'A%.0s' {1..400})")" "over limit metadata dropped"
 assert_eq '' "$(subscription_decode_metadata_value base64:@@@)" "malformed metadata dropped"
 assert_eq Hello "$(subscription_decode_metadata_value Hello)" "plain metadata"
-# Set-subscription now accepts only the auto-update boolean.
-set_active_subscription https://sub.example/x
-for auto in 1 0; do
- subscription_set https://sub.example/x "$auto"
- assert_eq "$([ "$auto" = 1 ] && echo provider || echo never)" "$(uci_get subscription_interval)" "auto-update stored"
-done
-assert_false "numeric interval rejected" subscription_set https://sub.example/x 5 2>"$tmpdir/set.err"
-assert_file_contains "$tmpdir/set.err" 'Auto-update must be 0 or 1' "auto-update validation message"
-pass "metadata limits and on/off setter"
+pass "metadata limits"
 
 # A replacement URL is committed only after installation succeeds.
 settings_load() { SUBSCRIPTION_URL="$(active_subscription_url)"; }
@@ -428,6 +386,20 @@ pass 'replacement subscription URL transaction'
   stubs 'Stub' "$address" >"$tmpdir/stubs"
   refuse "$tmpdir/stubs" 'HTTP/2 200\r\n' '[E:subscription_refused|Stub]' "stub address '$address'"
  done
+
+ # Servers with a protocol XrayWRT does not know: the error names the protocols and the servers.
+ alien() { # <remarks> <protocol>...: one profile per pair
+  jq -n --args '$ARGS.positional as $a | [range(0; $a | length; 2) | {remarks: $a[.], outbounds: [{protocol: $a[. + 1], tag: "proxy", settings: {address: "vpn.example.net"}}, {protocol: "freedom"}, {protocol: "loopback"}]}]' "$@"
+ }
+ alien 'Сломанный' foo >"$tmpdir/alien"
+ refuse "$tmpdir/alien" 'HTTP/2 200\r\n' '[E:subscription_protocol|foo|Сломанный]' 'unknown protocol'
+ alien $'A "1"\a\nx' foo '100% <b>|]' Bar 'A' foo '' foo >"$tmpdir/alien"
+ refuse "$tmpdir/alien" 'HTTP/2 200\r\n' '[E:subscription_protocol|foo, Bar|A "1" x, 100% <b>//, A, proxy]' 'several unknown protocols'
+ alien 1 a 2 b 3 c 4 d 5 e >"$tmpdir/alien"
+ refuse "$tmpdir/alien" 'HTTP/2 200\r\n' '[E:subscription_protocol|a, b, c, d, …|1, 2, 3, 4, …]' 'many unknown protocols are cut'
+ refuse "$tmpdir/alien" 'HTTP/2 200\r\nx-hwid-max-devices-reached: true\r\n' '[E:subscription_device_limit]' 'device limit wins over the protocol'
+ alien "$(printf 'Ж%.0s' {1..400})" foo >"$tmpdir/alien"
+ assert_eq 253 "$(xraywrt-json refusal "$tmpdir/alien" | cut -f2 | tr -d '\n' | wc -c | tr -d ' ')" 'long name is cut'
 
  # One real address anywhere installs; announce alone is the panel's banner, not a refusal.
  for address in vpn.example.net 198.51.100.1 2001:db8::1 '[2001:db8::1]' ' vpn.example.net ' vpn.example.net. VPN.Example.NET впн.пример.рф '::ffff:198.51.100.1'; do
@@ -565,7 +537,7 @@ config_install() {
  echo '{"action":"saved"}'
 }
 atomic_copy() {
- echo "metadata $identity depth=${LOCK_DEPTH:-0} stage=${1##*/}" >>"$root/events"
+ echo "metadata $identity depth=${LOCK_HELD:-0} stage=${1##*/}" >>"$root/events"
  cp "$1" "$2"
 }
 lists_urls() { :; }

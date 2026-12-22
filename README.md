@@ -49,7 +49,7 @@ change the link.
 
 ## Updates
 
-Use **Updates → Check for updates → Update** or `xraywrt update-check` and
+Use **Updates → Check for updates → Install update** or `xraywrt update-check` and
 `xraywrt update`. The signed stable manifest covers the app, installed Russian
 translation and packaged core. A nightly check always runs; automatic installs
 are off by default and only you can enable them.
@@ -85,19 +85,22 @@ installer verifies them. It does not provide the core.
 
 ## Beta versions
 
-To test the next version before its release, switch the router to the beta channel:
+To test the next version before its release, turn on **Get beta versions** in LuCI:
+**Services → XrayWRT → Advanced**, section **Router**. Then open **Updates** and press
+**Check for updates**. Or install the beta with a command:
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/sweep7125/xraywrt/beta/install.sh | XRAYWRT_CHANNEL=beta sh
 ```
 
 Updates then come from the beta channel until the next stable release: after it the
-router returns to stable updates by itself, and the next beta comes only after this
-command again. The installed version is kept until stable catches up; there is no
-downgrade. To return earlier, run the same command with `XRAYWRT_CHANNEL=stable`
-(before the first stable release the stable channel has no update list: the command
-fails and the router stays on beta), or choose **Stable** in LuCI: **Services →
-XrayWRT → Updates**, **Update channel**, shown only on beta. This installs nothing.
+router returns to stable updates by itself, and the next beta comes only after you
+turn beta on again. To return earlier, turn **Get beta versions** off; this installs
+nothing. The installed version is kept until a newer stable one is released; there is no
+downgrade. The command with `XRAYWRT_CHANNEL=stable` also returns to stable updates, but
+installs a newer stable version at once if there is one. Before the first stable release the
+stable channel has no update list: the command fails and the router stays on beta, and with
+the switch turned off **Updates** shows that the check failed.
 
 ## If internet is lost
 

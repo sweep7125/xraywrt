@@ -5,7 +5,7 @@ source "$(dirname "$0")/testlib.sh"
 tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
-load_modules constants.sh helpers.sh validate.sh settings.sh lists.sh dns.sh xray-config.sh config.sh subscription.sh service.sh
+load_modules constants.sh helpers.sh validate.sh settings.sh lists.sh dns.sh xray-config.sh config.sh subscription.sh xray-api.sh service.sh
 
 FX="$ROOT_DIR/tests/fixtures/xray"
 setup_install() {
@@ -45,7 +45,7 @@ setup_install rollback
 rc=0
 config_install "$PKG_TMP_DIR/candidate" >"$tmpdir/out" 2>"$tmpdir/err" || rc=$?
 assert_eq 1 "$rc" 'core start failure fails install'
-assert_eq 'Error: new config failed to start, previous restored' "$(cat "$tmpdir/err")" 'rollback error'
+assert_eq 'Error: new config failed to start, previous restored [E:config_start]' "$(cat "$tmpdir/err")" 'rollback error'
 assert_eq '' "$(cat "$tmpdir/out")" 'failed install emits no success action'
 assert_true 'previous config restored' cmp -s "$XRAY_CONFIG" "$PKG_TMP_DIR/source.before"
 assert_true 'previous runtime restored' cmp -s "$RUNTIME_CONFIG" "$PKG_TMP_DIR/runtime.before"
@@ -54,6 +54,15 @@ assert_eq 'older backup' "$(cat "$XRAY_CONFIG_BACKUP")" 'failed install keeps ol
 assert_eq $'restart 0\nrestart 1' "$(cat "$PKG_TMP_DIR/events")" 'rollback restarts the previous runtime without new policy'
 assert_eq '' "$(find "$PKG_TMP_DIR" "${XRAY_CONFIG%/*}" -name '*.prev' -o -name '*.previous.*' -o -name '*.candidate*')" 'rollback leaves no staging files'
 pass 'config_install rolls back a runtime that does not start without rotating backup'
+(
+ # The saved settings are still not in use: a failed upload must not hide that.
+ setup_install refused
+ echo 'Not in use [E:apply_rejected]' >"$APPLY_WARNING_FILE"
+ policy_apply() { apply_warning_lists -E; }
+ assert_false 'refused: failed install' config_install "$PKG_TMP_DIR/candidate" >/dev/null 2>&1
+ assert_file_contains "$APPLY_WARNING_FILE" 'E:apply_rejected' 'a failed install keeps the reason of refused settings'
+)
+pass 'a failed install keeps the warning about refused settings'
 
 core_restart() { echo restart >>"$PKG_TMP_DIR/events"; }
 : >"$PKG_TMP_DIR/events"
@@ -108,6 +117,14 @@ pass 'service_reload guards the edited provider before replacing a live runtime'
  : >"$PKG_TMP_DIR/events"
  assert_eq unchanged "$(SUBSCRIPTION_INSTALLING=1 config_install "$XRAY_CONFIG" | xraywrt-json get action)" 'same bytes from a saved subscription'
  assert_eq '' "$(cat "$PKG_TMP_DIR/events")" 'an unchanged update of a saved subscription does not reload'
+ # A reload restarts the core when geodata changed on disk: a refused list alone is no reason for one.
+ printf '%s\n' 'Saved [E:subscription_lists]' 'Refused [E:lists_refused|1|1|a.example]' >"$APPLY_WARNING_FILE"
+ config_install "$XRAY_CONFIG" >/dev/null
+ assert_eq '' "$(cat "$PKG_TMP_DIR/events")" 'same bytes with only list warnings do not reload'
+ echo 'Routing failed [E:apply_partial]' >>"$APPLY_WARNING_FILE"
+ config_install "$XRAY_CONFIG" >/dev/null
+ assert_eq reload "$(cat "$PKG_TMP_DIR/events")" 'unapplied routing beside list warnings is tried again'
+ rm -f "$APPLY_WARNING_FILE"
 )
 pass 'a first link over the same bytes rebuilds the runtime'
 
@@ -150,6 +167,18 @@ for failed_file in profile runtime; do
  )
  pass "config_install restores everything after a failed $failed_file publish"
 done
+
+# Power loss: the bytes of the new config are on flash before its name points to them.
+(
+ setup_install sync-order
+ sync() { cmp -s "$XRAY_CONFIG.tmp" "$PKG_TMP_DIR/candidate" && echo "sync $(cmp -s "$XRAY_CONFIG" "$PKG_TMP_DIR/source.before" && echo before)" >>"$tmpdir/syncs"; }
+ : >"$tmpdir/syncs"
+ config_install "$PKG_TMP_DIR/candidate" >/dev/null
+ assert_eq 'sync before' "$(cat "$tmpdir/syncs")" 'one sync, between the copy and the rename'
+ config_install "$PKG_TMP_DIR/candidate" >/dev/null
+ assert_eq 1 "$(wc -l <"$tmpdir/syncs")" 'the same bytes need no sync'
+)
+pass 'config_install syncs a new config before the rename'
 
 (
  setup_install write-failure
@@ -258,7 +287,8 @@ EOF
   service_ready() { return 1; }
   service_running() { [ "$core" = alive ]; }
   pgrep() { [ "$core" = supervisor ] && [ "$*" = "-f $SUPERVISOR_PATTERN" ]; }
-  [ "$pending" != degraded ] || touch "$DEGRADED_FILE"
+  rm -f "$APPLY_WARNING_FILE"
+  [ "$pending" != degraded ] || { touch "$DEGRADED_FILE"; echo 'Not in use [E:apply_rejected]' >"$APPLY_WARNING_FILE"; }
   [ "$stop" = - ] || touch "$USER_STOP_FILE"
   [ "$error" = - ] || echo failed >"$LAST_ERROR_FILE"
   core_restart() { :; }
@@ -267,6 +297,7 @@ EOF
   assert_eq saved "$(jq -r .apply_status "$tmpdir/waiting")" 'waiting config is saved, not partial or applied'
   assert_eq "$pending" "$(jq -r .pending_reason "$tmpdir/waiting")" "saved reason identifies waiting state ($row)"
   assert_eq 0 "$(jq '.warnings | length' "$tmpdir/waiting")" 'normal waiting is not an error'
+  assert_false "a configuration in use has no old warning ($row)" test -e "$APPLY_WARNING_FILE"
  )
 done
 pass 'stopped, degraded and supervisor-starting accepted configs report saved with distinct pending reasons'
@@ -283,6 +314,18 @@ pass 'stopped, degraded and supervisor-starting accepted configs report saved wi
  assert_true 'unchanged profile retries previously failed routing' test -e "$PKG_TMP_DIR/retried"
 )
 pass 'new source with unchanged profile cannot clear a warning without retrying routing'
+
+(
+ setup_install unchanged-profile-list-warning
+ geodata_snapshot
+ echo 'Refused [E:lists_refused|1|1|a.example]' >"$APPLY_WARNING_FILE"
+ jq '.routing.rules += [{"port":"25","outboundTag":"block"}]' "$XRAY_CONFIG" >"$PKG_TMP_DIR/candidate"
+ core_restart() { :; }
+ policy_apply() { echo retried >"$PKG_TMP_DIR/retried"; }
+ config_install "$PKG_TMP_DIR/candidate" >/dev/null
+ assert_false 'a list warning alone does not apply the same profile again' test -e "$PKG_TMP_DIR/retried"
+)
+pass 'a list warning is not unapplied routing'
 
 (
  setup_install failed-backup

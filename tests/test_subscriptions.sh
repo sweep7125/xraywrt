@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Several saved subscriptions, one active: migration, add, switch, delete, per-subscription
+# Several saved subscriptions, one active: add, switch, delete, per-subscription
 # settings and lists, the geodata budget and the repair of an interrupted switch.
 
 set -euo pipefail
@@ -7,7 +7,8 @@ source "$(dirname "$0")/testlib.sh"
 tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
-load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh fetch.sh subscription.sh lists.sh dns.sh nft.sh route.sh config.sh service.sh migration.sh job.sh
+load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh fetch.sh subscription.sh lists.sh dns.sh nft.sh route.sh config.sh xray-api.sh service.sh migration.sh job.sh
+service_wait_started() { :; }
 setup_runtime_paths "$tmpdir"
 FX="$ROOT_DIR/tests/fixtures/xray"
 XRAY_CONFIG_BACKUP="$XRAY_CONFIG.bak"
@@ -81,22 +82,7 @@ mkbody c error
 mkbody d warning
 mkbody e none
 
-# --- migration: the saved link and server become the first, active subscription
-fake_uci_set xraywrt.settings.subscription_url https://p.example/a
-fake_uci_set xraywrt.settings.profile Fast
 settings_ensure_generated() { :; }
-migrate
-a="$(subscription_id_of_url https://p.example/a)"
-assert_eq "$a" "$(uci_get subscription)" 'migrated subscription is active'
-assert_eq Fast "$(subscription_option "$a" profile)" 'the server choice moved into the subscription'
-assert_eq '' "$(uci_get subscription_url)$(uci_get profile)" 'old options removed'
-assert_eq 1 "$(subscription_ids | wc -l | tr -d ' ')" 'one subscription'
-before="$(cat "$FAKE_UCI_DB")"
-migrate
-assert_eq "$before" "$(cat "$FAKE_UCI_DB")" 'migration is idempotent'
-assert_false 'migration restarts nothing and downloads nothing' test -s "$fetches" -o -s "$events"
-pass 'migration makes the saved link the first subscription'
-fake_uci_reset
 
 # --- add: the first subscription is a normal Connect
 # The link is saved only after the install: the generator must already see a provider's config.
@@ -538,6 +524,9 @@ twin="$(id_of twin)"
 	assert_eq switched "$(jq -r .action <<<"$out")" 'a failed policy: the files did switch'
 	assert_eq partial "$(jq -r .apply_status <<<"$out")" 'a failed policy is reported as partial, not applied'
 	assert_file_contains <(printf '%s' "$out") apply_partial 'the warning says routing was not applied'
+	runtime_refresh() { err_code config_rejected NOSUCH; return 1; }
+	out="$(subscription_use "$b" 2>/dev/null)"
+	assert_eq '["apply_rejected","config_rejected"]' "$(jq -c '[.warnings[] | capture("\\[E:(?<c>[a-z_]+)").c]' <<<"$out")" 'a refused configuration: the switch names the reason'
 )
 pass 'a switch applies the new settings and lists to the running service'
 
@@ -585,7 +574,14 @@ crash_switch "$b" install
 pass 'a failing repair blocks neither the start nor add and delete'
 
 # M2: after a repair the start works with the restored settings, not with those of the interrupted switch.
+# Without the marker (a restored old backup) the conversion must not commit the staged switch.
+for marker in 1 0; do
 fresh_pair
+UCI_STAGING=0
+uci_set dns_hijack_migrated "$marker"
+uci_commit
+UCI_STAGING=1
+uci_commit
 crash_switch "$b" precommit
 (
 	settings_ensure_generated() { :; }
@@ -605,6 +601,7 @@ crash_switch "$b" precommit
 	service_prepare || fail 'service_prepare'
 	assert_eq fake-ip "$UCI_MODE" 'the start continues with the restored settings'
 )
+done
 pass 'the start reloads the settings after a repair'
 
 # M3: a failing `touch -d @N` is a warning and the subscription counts as stale.
@@ -683,7 +680,7 @@ pass 'a redirected add can claim a replacement URL during download'
 # L3: a parked subscription keeps the latest usage counters, not the stale flash copy.
 fresh_pair
 printf '{"profile_title":"Title a","upload":1,"download":2,"total":100,"expire":0}\n' >"$SUBSCRIPTION_META_FILE"
-printf '{"upload":7,"download":8}\n' >"$(subscription_usage_file)"
+printf '{"upload":7,"download":8}\n' >"$SUBSCRIPTION_USAGE_FILE"
 subscription_use "$b" >/dev/null
 assert_eq '7:8:100' "$(jq -r '"\(.upload):\(.download):\(.total)"' "$XRAY_SUBS_DIR/$a/subscription.json")" "A is parked with its latest usage counters"
 pass 'parking keeps the latest usage counters'
@@ -691,7 +688,7 @@ pass 'parking keeps the latest usage counters'
 for snapshot in '{"upload":12,"download":3' '{"upload":true,"download":3}' $'{"upload":12,"download":3}\ngarbage'; do
  fresh_pair
  printf '{"profile_title":"Title a","upload":1,"download":2,"total":100,"expire":0}\n' >"$SUBSCRIPTION_META_FILE"
- printf '%s' "$snapshot" >"$(subscription_usage_file)"
+ printf '%s' "$snapshot" >"$SUBSCRIPTION_USAGE_FILE"
  subscription_use "$b" >/dev/null
  assert_eq '1:2' "$(jq -r '"\(.upload):\(.download)"' "$XRAY_SUBS_DIR/$a/subscription.json")" "invalid usage keeps flash counters: $snapshot"
 done
@@ -719,13 +716,135 @@ assert_eq "$a" "$(uci_get subscription)" 'move keeps identity'
 assert_eq never "$(uci_get subscription_interval)" 'move keeps auto-update off despite interval header'
 assert_eq mode "$(uci_get provider_override)" 'move keeps provider override'
 assert_eq fake-ip "$(uci_get mode)" 'move keeps settings'
-assert_eq 2 "$(jq .download "$(subscription_usage_file)")" 'move keeps usage'
+assert_eq 2 "$(jq .download "$SUBSCRIPTION_USAGE_FILE")" 'move keeps usage'
 assert_file_contains "$tmpdir/warns" 'subscription moved permanently: p.example → new.example' 'move logged'
 assert_false 'no credentials in warnings' grep -Eq 'secret|hidden' "$tmpdir/warns"
 pass 'permanent subscription redirects preserve identity and settings only after acceptance'
 
-# Deleting the last subscription: a fake-IP, provider-locked mode does not block the default config.
 redirects=''
+# Power loss: everything the switch installed is on flash before its way back (backup, journal, parked copy) goes.
+fresh_pair
+(
+	sync() { echo "sync config=$(cmp -s "$XRAY_CONFIG" "$bodies/b" && echo b) meta=$(jq -r .profile_title "$SUBSCRIPTION_META_FILE") backup=$(test -e "$XRAY_CONFIG_BACKUP" && echo yes) journal=$(test -e "$XRAY_SUBS_DIR/.switch" && echo yes) parked=$(test -e "$XRAY_SUBS_DIR/$b/config.json" && echo yes)" >>"$tmpdir/syncs"; }
+	: >"$tmpdir/syncs"
+	subscription_switch "$b" >/dev/null
+	assert_eq 'sync config=b meta=Title b backup=yes journal=yes parked=yes' "$(tail -n 1 "$tmpdir/syncs")" 'the last sync comes before the removals'
+	assert_eq 1 "$(grep -c 'meta=Title b' "$tmpdir/syncs")" 'one sync covers all removals'
+)
+assert_false 'the way back is gone after the sync' test -e "$XRAY_CONFIG_BACKUP" -o -e "$XRAY_SUBS_DIR/.switch" -o -e "$XRAY_SUBS_DIR/$b"
+pass 'a switch is synced before the old state is removed'
+
+# A delete that fails in UCI leaves nothing staged for a later commit.
+fresh_pair
+(
+	failing=''
+	uci() {
+		case "$*" in
+		"$failing") return 1 ;;
+		'-q commit xraywrt') cp "$FAKE_UCI_DB" "$tmpdir/uci.committed" ;;
+		'-q revert xraywrt') cp "$tmpdir/uci.committed" "$FAKE_UCI_DB" ;;
+		*) command uci "$@" ;;
+		esac
+	}
+	staged() { diff "$tmpdir/uci.committed" "$FAKE_UCI_DB" || :; }
+	failing='-q commit xraywrt'
+	assert_false 'a failed commit fails the delete' subscription_delete "$b" >/dev/null 2>&1
+	assert_eq '' "$(staged)" 'a failed commit leaves nothing staged'
+	assert_true 'the parked copy stays' test -e "$XRAY_SUBS_DIR/$b/config.json"
+	failing=''
+	subscription_delete "$b" >/dev/null
+	failing="-q delete xraywrt.$a"
+	assert_false 'a failed section delete fails the delete' subscription_delete "$a" >/dev/null 2>&1
+	assert_eq '' "$(staged)" 'the active id is not left staged for removal'
+	failing='-q commit xraywrt'
+	assert_false 'a failed commit fails the last delete' subscription_delete "$a" >/dev/null 2>&1
+	assert_eq '' "$(staged)" 'the last delete leaves nothing staged'
+	assert_eq "$a" "$(uci_get subscription)" 'the subscription is still the active one'
+	assert_true 'the backup stays until the delete is saved' cmp -s "$XRAY_CONFIG_BACKUP" "$bodies/a"
+	assert_eq https://p.example/a "$SUBSCRIPTION_URL" 'the settings are loaded again'
+)
+pass 'a failed delete leaves no staged UCI changes'
+
+# The same for a new subscription, a new link and a moved link; a link that is not saved is an error.
+fresh_pair
+(
+	failing=''
+	uci() {
+		case "$*" in
+		"$failing") return 1 ;;
+		'-q commit xraywrt') cp "$FAKE_UCI_DB" "$tmpdir/uci.committed" ;;
+		'-q revert xraywrt'*) cp "$tmpdir/uci.committed" "$FAKE_UCI_DB" ;;
+		*) command uci "$@" ;;
+		esac
+	}
+	staged() { diff "$tmpdir/uci.committed" "$FAKE_UCI_DB" || :; }
+	uci_commit
+	failing='-q commit xraywrt'
+	assert_false 'a subscription that is not saved is not added' subscription_add https://p.example/c >/dev/null 2>"$tmpdir/err"
+	assert_eq 'Error: Cannot save the settings. Check the free space on the router.' "$(tail -n 1 "$tmpdir/err")" 'nothing follows the reason'
+	assert_eq '' "$(staged)" 'the new subscription is not left staged'
+	(
+		subscription_option_set() { return 1; }
+		assert_false 'uci set fails' subscription_add https://p.example/c >/dev/null 2>"$tmpdir/err"
+	)
+	assert_file_contains "$tmpdir/err" 'Cannot save the subscription' 'a silent UCI failure has a text'
+	assert_eq '' "$(staged)" 'the refused subscription is not left staged'
+	redirects=$'HTTP/2 308\r\nLocation: https://p.example/moved\r\n\r\n' subscription_update >/dev/null 2>"$tmpdir/err"
+	assert_file_contains "$tmpdir/err" 'Cannot save the settings' 'the unsaved move is named'
+	assert_eq '' "$(staged)" 'the moved link is not left staged'
+	assert_false 'an unsaved new link is not a success' subscription_update https://p.example/c >/dev/null 2>&1
+	assert_eq '' "$(staged)" 'the new link is not left staged'
+)
+pass 'a failed save of a subscription is an error and leaves no staged UCI changes'
+
+# A provider list that turns out to be an error page is named in the result of connect, update and switch.
+fresh_pair
+(
+	eval "$(sed -n '/^lists_update_remote() {/,/^}/p' "$XRAYWRT_LIB_DIR/lists.sh")"
+	eval "$(declare -f http_fetch | sed '1s/http_fetch/fetch_fixture/')"
+	http_fetch() {
+		case "$1" in
+		https://lists.example/*) printf '<html>Not Found</html>\n' >"$2" ;;
+		*) fetch_fixture "$@" ;;
+		esac
+	}
+	for tag in a b; do
+		jq '.xraywrt["proxy-ips"] = ["https://lists.example/ips.txt"]' "$bodies/$tag" >"$tmpdir/body" && cp "$tmpdir/body" "$bodies/$tag"
+	done
+	refused='["subscription_lists","lists_refused|1|1|lists.example"]'
+	codes() { jq -c '[.warnings[]? | capture("\\[E:(?<c>[^]]*)\\]$").c]' <<<"$reply"; }
+	status() { jq -r '"\(.action):\(.apply_status)"' <<<"$reply"; }
+	reply="$(subscription_update 2>/dev/null)"
+	assert_eq partial "$(jq -r .apply_status <<<"$reply")" 'update: partial'
+	assert_eq "$refused" "$(codes)" 'update names the host'
+	assert_file_contains "$APPLY_WARNING_FILE" 'lists_refused|1|1|lists.example' 'Home has it too'
+	cp "$bodies/b" "$XRAY_SUBS_DIR/$b/config.json"
+	reply="$(subscription_use "$b" 2>/dev/null)"
+	assert_eq switched:partial "$(status)" 'switch: partial'
+	assert_eq "$refused" "$(codes)" 'switch names the host'
+	subscription_option_set "$a" updated "$(($(date +%s) - 30 * 3600))"
+	reply="$(SUB_FAIL=1 subscription_use "$a" 2>/dev/null)"
+	assert_eq '["subscription_lists","lists_refused|1|1|lists.example","subscription_stale","subscription_not_found"]' "$(codes)" 'a failed update after the switch keeps the list warning'
+	lists_update_remote() { echo changed; err_code lists_refused 'x %s %s %s' 1 1 lists.example; return 1; }
+	lists_policy_apply() { return 1; }
+	reply="$(subscription_settled '{"action":"switched","warnings":["Backup [E:apply_backup]"]}' 2>/dev/null)"
+	assert_eq '["apply_backup","apply_partial","subscription_lists","lists_refused|1|1|lists.example"]' "$(codes)" 'no warning hides another one'
+)
+fresh_pair
+(
+	eval "$(sed -n '/^lists_update_remote() {/,/^}/p' "$XRAYWRT_LIB_DIR/lists.sh")"
+	eval "$(declare -f http_fetch | sed '1s/http_fetch/fetch_fixture/')"
+	http_fetch() { case "$1" in https://lists.example/*) echo '<html>' >"$2" ;; *) fetch_fixture "$@" ;; esac; }
+	subscription_delete "$b" >/dev/null
+	subscription_delete "$a" >/dev/null
+	rm -rf "$POLICY_CACHE_DIR"
+	reply="$(subscription_add https://p.example/a 2>/dev/null)"
+	assert_eq 'partial lists_refused|1|1|lists.example' "$(jq -r '"\(.apply_status) \(.warnings[1] | capture("E:(?<c>[^]]*)").c)"' <<<"$reply")" 'connect names the host'
+)
+for tag in a b; do jq 'del(.xraywrt["proxy-ips"])' "$bodies/$tag" >"$tmpdir/body" && cp "$tmpdir/body" "$bodies/$tag"; done
+pass 'a refused provider list is reported after connect, update and switch'
+
+# Deleting the last subscription: a fake-IP, provider-locked mode does not block the default config.
 fresh_pair
 with_lock subscription_delete "$b" >/dev/null
 jq '.xraywrt.locked = ["mode"]' "$bodies/a" >"$bodies/a.locked" && mv "$bodies/a.locked" "$bodies/a"
@@ -769,6 +888,30 @@ settings_load
 assert_eq '' "$PROVIDER_LOCKS" 'no provider locks are left'
 pass 'deleting the last subscription installs the default config, also from a locked fake-IP mode'
 
+# On a full flash the configuration must not change when its subscription cannot be saved or deleted.
+fresh_pair
+with_lock subscription_delete "$b" >/dev/null
+(
+	PKG_CONFIG_FILE="$tmpdir/xraywrt.config"
+	PKG_PERSIST_DIR="$tmpdir/persist-full"
+	echo config >"$PKG_CONFIG_FILE"
+	mkdir "$PKG_PERSIST_DIR.space" # cannot be written, also by root
+	cp "$XRAY_CONFIG" "$tmpdir/full.config"
+	cp "$RUNTIME_CONFIG" "$tmpdir/full.runtime"
+	# The fake uci has no staging.
+	cp "$FAKE_UCI_DB" "$tmpdir/full.uci"
+	uci() { case " $* " in *' revert '*) cp "$tmpdir/full.uci" "$FAKE_UCI_DB" ;; *) command uci "$@" ;; esac; }
+	for change in "subscription_delete $a" 'subscription_update https://p.example/b'; do
+		# shellcheck disable=SC2086 # a command and its argument
+		assert_false "full flash: $change" $change >/dev/null 2>"$tmpdir/err"
+		assert_file_contains "$tmpdir/err" 'Cannot save the settings' "full flash: reason ($change)"
+		assert_true "full flash: configuration ($change)" cmp -s "$XRAY_CONFIG" "$tmpdir/full.config"
+		assert_true "full flash: running configuration ($change)" cmp -s "$RUNTIME_CONFIG" "$tmpdir/full.runtime"
+		assert_true "full flash: settings ($change)" cmp -s "$FAKE_UCI_DB" "$tmpdir/full.uci"
+	done
+)
+pass 'a full flash changes neither the configuration nor its subscription'
+
 # Deleting the last subscription whose provider hides the config: none of its text stays readable.
 mkbody a debug
 jq '.xraywrt["hide-config"] = true' "$bodies/a" >"$bodies/a.hidden" && mv "$bodies/a.hidden" "$bodies/a"
@@ -791,7 +934,7 @@ assert_false 'no provider text in the runtime config' grep -q 'geo.example.com/a
 pass 'deleting the last hiding subscription leaves none of its config readable'
 
 # The reason of a failed scheduled update stays until an update, a switch or a delete clears it.
-scheduled_update() { ( subscription_due() { return 0; }; package_update() { :; }; auto_update ) >/dev/null 2>"$tmpdir/err"; }
+scheduled_update() { ( subscription_due() { return 0; }; packages_due() { :; }; auto_update ) >/dev/null 2>"$tmpdir/err"; }
 stub_body() { jq -n --arg r "$1" '[{remarks: $r, outbounds: [{protocol: "vless", settings: {vnext: [{address: "0.0.0.0"}]}}]}]' >"$bodies/$2"; }
 mkbody a debug
 mkbody b info

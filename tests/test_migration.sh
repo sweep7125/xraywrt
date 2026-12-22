@@ -25,9 +25,12 @@ settings_ensure_generated() {
 uci() {
  case " $* " in *' commit '*) echo commit >>"$tmpdir/commit.calls" ;; esac
  # Real uci fails when the option to delete is absent: the migration must not stop there.
- case " $* " in *' delete xraywrt.settings.subscription_url '*) command uci "$@"; return 1 ;; esac
+ case " $* " in *' delete xraywrt.settings.dns_raw_upstream '*) command uci "$@"; return 1 ;; esac
+ # The fake has no staging: the option is absent in the committed file or not.
+ case " $* " in *' changes '*) echo changed; return ;; esac
  command uci "$@"
 }
+subscription_ids() { :; }
 
 (
  subscription_ids() { echo parked; }
@@ -79,11 +82,9 @@ assert_eq 0 "$(uci_get lists_interval)" 'lists_interval empty becomes 0'
 assert_eq warning "$(uci_get core_log_level)" 'core_log_level empty becomes warning'
 assert_eq '' "$(uci_get geodata_cron)" 'no old cron field'
 fake_uci_set xraywrt.settings.subscription_auto_update 0
-fake_uci_set xraywrt.settings.package_auto_update 1
 fake_uci_set xraywrt.settings.geodata_cron '0 5 * * *'
 migrate_settings
 assert_eq never "$(uci_get subscription_interval)" 'manual subscription stays manual'
-assert_eq daily "$(uci_get package_update_interval)" 'automatic packages become daily'
 assert_eq '' "$(uci_get geodata_cron)" 'legacy geodata cron removed'
 assert_eq ':core:' "$(uci_get dns_forward_other_types):$(uci_get mode):$(uci_get block_https_svcb)" 'new options filled'
 assert_eq '' "$(uci_get dns_raw_upstream)" 'DNS options stay empty: no public resolvers'
@@ -127,18 +128,12 @@ rm -f "$XRAY_CONFIG" "$PROFILE_FILE"
 pass 'migrate rebuilds the profile for block-client-ipv6'
 
 # polish: removed migrations
-removed_count="$(grep -rEc 'migrate_(dns_uci|route_07|list_suffix|cron|list_headers)|OLD_DNS_BACKUP_FILE|OLD_SUBSCRIPTION_OPTIONS|dns.backup' "$ROOT_DIR/rootfs" | awk -F: '{ n += $NF } END { print n + 0 }' || true)"
-assert_eq 0 "$removed_count" 'removed migrations'
+assert_true 'removed migrations' absent -rE 'migrate_(dns_uci|route_07|list_suffix|cron|list_headers)|OLD_DNS_BACKUP_FILE|OLD_SUBSCRIPTION_OPTIONS|dns.backup' "$ROOT_DIR/rootfs"
 pass 'removed migrations'
 
-# Spec 13: the automatic core update option is removed; MihoWRT leftovers are not migrated.
-fake_uci_set xraywrt.settings.core_auto_update 1
-migrate
-assert_false 'core_auto_update removed (spec 13)' uci -q get xraywrt.settings.core_auto_update
-assert_false 'no MihoWRT clean-up in the migration' grep -E 'mihomo_log_level|dashboard|runtime\.lock' "$ROOT_DIR/rootfs/usr/lib/xraywrt/migration.sh"
-pass 'core_auto_update removed'
+assert_true 'no MihoWRT clean-up in the migration' absent -E 'mihomo_log_level|dashboard|runtime\.lock' "$ROOT_DIR/rootfs/usr/lib/xraywrt/migration.sh"
 
-for opt in dns_refuse_other_types dns_block_https_rr dns_forward_other_types block_https_svcb dns_raw_lost dns_raw_upstream dns_raw_via; do
+for opt in dns_forward_other_types block_https_svcb dns_raw_lost dns_raw_upstream dns_raw_via; do
  fake_uci_set "xraywrt.settings.$opt" 1
  migrate
  assert_false "$opt removed" uci -q get "xraywrt.settings.$opt"
@@ -166,72 +161,116 @@ migrate
 assert_eq disable_quic "$(uci_get provider_override)" 'a later choice to follow the provider survives upgrade'
 pass 'legacy mode migration'
 
-# My rules replace the four lists of sites and addresses. Old "always direct" entries
-# become `<entry> direct` and come first; old "via VPN" addresses keep what they did
-# (`core`); sites via VPN and entries with ports have no target and stay as comments.
-legacy="$LIST_DIR"
-printf '# own\n1.1.1.1\nhttps://dst.example/list\n2.2.2.2;443\n' >"$legacy/always_proxy_dst.txt"
-printf '77.88.8.0/24\n2a02:6b8::/32\n9.9.9.9;53\nhttps://direct.example/list\n' >"$legacy/direct_dst.txt"
-printf 'geosite:youtube\ndomain:vpn.example\n' >"$legacy/fake_domains.txt"
-printf 'example.com\nfull:direct.example.org\n' >"$legacy/direct_domains.txt"
-printf '192.168.1.5\n' >"$SRC_LIST_FILE"
-fake_uci_set xraywrt.settings.dst_list_source own
-fake_uci_set xraywrt.settings.direct_list_source merge
-fake_uci_set xraywrt.settings.fake_domains_source own
-note='# Add a target (direct, core or a server tag) to each line below and remove the leading # to use it. Ports (;443) are no longer supported.'
-expected="example.com direct
-full:direct.example.org direct
-77.88.8.0/24 direct
-2a02:6b8::/32 direct
-https://direct.example/list direct
-1.1.1.1 core
-https://dst.example/list core
-$note
-# 9.9.9.9;53
-# 2.2.2.2;443
-# geosite:youtube
-# domain:vpn.example"
+# One example per generation of published settings: what is saved, and what it must become.
+# s1 is the active subscription, s2 a parked one with its own settings.
+subscription_ids() { echo s1; echo s2; }
+example() {
+ local section="" opt=""
+ fake_uci_reset
+ case "$1" in
+ v0.1.0) set -- mode=proxy-first disable_quic=1 dns_hijack=1 bypass_ntp=1 bypass_subscription_dns=1 block_client_ipv6=0 \
+   dns_forward_other_types=0 lists_interval=24 core_log_level=warning dns_raw_upstream=1.1.1.1 dns_raw_via=proxy dns_raw_lost=proxy ;;
+ v0.1.10) set -- mode=direct-first discord_voice=0 disable_quic=0 dns_hijack=0 bypass_ntp=0 bypass_subscription_dns=0 block_client_ipv6=0 \
+   dns_forward_other_types=1 block_https_svcb=0 lists_interval=0 core_log_level=debug provider_override='dns_hijack disable_quic bypass_ntp core_log_level' ;;
+ v0.2) set -- mode=fake-ip discord_voice=1 disable_quic=0 dns_hijack=0 block_client_ipv6=0 lists_interval=12 core_log_level=error \
+   subscription_interval=never provider_override='mode dns_hijack' ;;
+ esac
+ for section in settings s2; do
+  for opt in "$@"; do fake_uci_set "xraywrt.$section.${opt%%=*}" "${opt#*=}"; done
+ done
+ case "$1" in
+ mode=fake-ip) fake_uci_set xraywrt.settings.provider_defaults_migrated 1; fake_uci_set xraywrt.settings.dns_hijack_migrated 1 ;;
+ *)
+  fake_uci_set xraywrt.settings.netbird_proxy 0
+  fake_uci_set xraywrt.settings.geodata_cron '0 5 * * *'
+  fake_uci_set xraywrt.settings.subscription_auto_update 1
+  ;;
+ esac
+}
+result() { # <section>
+ sed -n "s/^xraywrt\\.$1\\.//p" "$FAKE_UCI_DB" | sort | tr '\n' ' '
+}
+expect() { # <version> <settings> <s2>
+ assert_eq "$2" "$(result settings)" "$1: settings"
+ assert_eq "$3" "$(result s2)" "$1: a parked subscription"
+}
+example v0.1.0
 migrate
-assert_eq "$expected" "$(cat "$RULES_FILE")" 'old entries become My rules, direct first'
-assert_eq '' "$(cat "$legacy/always_proxy_dst.txt")$(cat "$legacy/direct_dst.txt")" 'old address lists emptied'
-assert_false 'old site lists removed' test -e "$legacy/fake_domains.txt" -o -e "$legacy/direct_domains.txt"
-assert_eq 192.168.1.5 "$(cat "$SRC_LIST_FILE")" 'device lists untouched'
-assert_eq '' "$(uci_get dst_list_source)$(uci_get direct_list_source)$(uci_get fake_domains_source)" 'the three source options are removed'
-cp "$RULES_FILE" "$tmpdir/rules.migrated"
+expect v0.1.0 \
+ 'core_log_level=warning disable_quic=1 dns_hijack=1 dns_hijack_migrated=1 lists_interval=24 mode=core provider_defaults_migrated=1 subscription_interval=provider ' \
+ 'core_log_level=warning disable_quic=1 dns_hijack=1 lists_interval=24 mode=core '
+v0110_settings='core_log_level=debug discord_voice=0 dns_hijack_migrated=1 lists_interval=0 mode=fake-ip provider_defaults_migrated=1 provider_override=core_log_level mode subscription_interval=provider '
+v0110_s2='core_log_level=debug discord_voice=0 lists_interval=0 mode=fake-ip provider_override=core_log_level mode '
+example v0.1.10
 migrate
-assert_true 'migration is idempotent' cmp -s "$RULES_FILE" "$tmpdir/rules.migrated"
-# Every moved line is a valid rule, and the comments are not rules.
-printf 'proxy\n' | xraywrt-json rules check "$RULES_FILE" >"$tmpdir/rules.check"
-assert_eq '' "$(cat "$tmpdir/rules.check")" 'the migrated list passes the same check as a saved one'
-pass 'old lists migrate to My rules'
+expect v0.1.10 "$v0110_settings" "$v0110_s2"
+migrate
+expect 'v0.1.10 twice' "$v0110_settings" "$v0110_s2"
+example v0.2
+before="$(sort "$FAKE_UCI_DB")"
+migrate
+assert_eq "$before" "$(sort "$FAKE_UCI_DB")" 'v0.2: nothing to convert'
+pass 'settings of the published versions'
 
-# A parked subscription migrates in its own directory; an existing My rules text is kept below.
-mkdir -p "$XRAY_SUBS_DIR/s1/lists"
-printf '3.3.3.3\n' >"$XRAY_SUBS_DIR/s1/lists/dst.txt"
-printf 'old.example\n' >"$XRAY_SUBS_DIR/s1/lists/direct-domains.txt"
-printf 'kept.example core\n' >"$XRAY_SUBS_DIR/s1/lists/rules.txt"
-uci -q set xraywrt.s1=subscription
-uci -q set xraywrt.s1.dns_forward_other_types=0
-uci -q set xraywrt.s1.dns_raw_via=old
-uci -q set xraywrt.settings.sub_s1_dns_raw_upstream=old
-uci -q set xraywrt.s1.dst_list_source=own
-subscription_ids() { echo s1; }
-migrate
-assert_false 'parked forwarding removed' uci -q get xraywrt.s1.dns_forward_other_types
-assert_false 'parked raw setting removed' uci -q get xraywrt.s1.dns_raw_via
-assert_false 'legacy parked raw setting removed' uci -q get xraywrt.settings.sub_s1_dns_raw_upstream
-uci -q set xraywrt.s1.block_https_svcb=1
-migrate
-assert_false 'parked blocking removed' uci -q get xraywrt.s1.block_https_svcb
-assert_eq $'old.example direct\n3.3.3.3 core\nkept.example core' "$(cat "$XRAY_SUBS_DIR/s1/lists/rules.txt")" 'parked subscription migrated, its own rules kept'
-assert_false 'parked old file removed' test -e "$XRAY_SUBS_DIR/s1/lists/direct-domains.txt"
-assert_eq '' "$(uci -q get xraywrt.s1.dst_list_source || true)" 'parked source option removed'
-# A power cut between writing My rules and emptying the old files: the next run adds nothing twice.
-cp "$XRAY_SUBS_DIR/s1/lists/rules.txt" "$tmpdir/rules.s1"
-printf '3.3.3.3\n' >"$XRAY_SUBS_DIR/s1/lists/dst.txt"
-printf 'old.example\n' >"$XRAY_SUBS_DIR/s1/lists/direct-domains.txt"
-migrate
-assert_true 'an interrupted migration is not repeated' cmp -s "$XRAY_SUBS_DIR/s1/lists/rules.txt" "$tmpdir/rules.s1"
-assert_eq '' "$(cat "$XRAY_SUBS_DIR/s1/lists/dst.txt")" 'the old file is emptied on the second run'
-assert_false 'the old site list is removed on the second run' test -e "$XRAY_SUBS_DIR/s1/lists/direct-domains.txt"
-pass 'parked subscription lists migrate'
+# A cut before one uci write; the staged values stay, as after a kill.
+for cut in 'del_list xraywrt.settings.provider_override=dns_hijack' 'set xraywrt.s2.mode=fake-ip' 'delete xraywrt.settings.subscription_auto_update' 'set xraywrt.settings.dns_hijack_migrated=1'; do
+ example v0.1.10
+ (
+  uci() { case " $* " in *" $cut "*) : >"$tmpdir/cut"; exit 1 ;; esac; command uci "$@"; }
+  migrate
+ ) || :
+ assert_true "cut before: $cut" rm "$tmpdir/cut"
+ migrate
+ expect "cut before: $cut" "$v0110_settings" "$v0110_s2"
+done
+pass 'an interrupted migration is finished by the next run'
+
+# An old settings backup on the new app: the start converts it, also when it cannot be saved.
+load_modules service.sh
+subscription_recover() { :; }
+runtime_dirs_init() { :; }
+cron_update() { :; }
+# The build loads the settings.
+runtime_config_build() { uci_get mode >"$tmpdir/started"; }
+settings_ensure_generated() { uci_commit; }
+for commit in 0 1; do
+ example v0.1.0
+ uci() { case " $* " in *' commit '*) return "$commit" ;; esac; command uci "$@"; }
+ service_prepare
+ assert_eq core "$(cat "$tmpdir/started")" "an old backup starts (commit fails: $commit)"
+done
+(
+ migrate() { fail 'a normal start migrates nothing'; }
+ service_prepare
+)
+pass 'an old settings backup starts'
+
+# `uci commit` on a full flash succeeds and empties the config: it must not run when the config does not fit.
+(
+ PKG_CONFIG_FILE="$tmpdir/xraywrt.config"
+ PKG_PERSIST_DIR="$tmpdir/persist"
+ printf 'config\n' >"$PKG_CONFIG_FILE"
+ uci() { case " $* " in *' commit '*) : >"$tmpdir/committed" ;; esac; command uci "$@"; }
+ mkdir "$PKG_PERSIST_DIR.space" # cannot be written, also by root
+ assert_false 'a config that does not fit is not saved' uci_commit 2>"$tmpdir/commit.err"
+ assert_false 'uci commit does not run' test -e "$tmpdir/committed"
+ eval "$(module_function migrate_settings)"
+ example() { :; }
+ uci() { case " $* " in *' commit '*) : >"$tmpdir/committed" ;; *' changes '*) cat "$tmpdir/changes"; return ;; esac; command uci "$@"; }
+ : >"$tmpdir/changes"
+ assert_true 'nothing to convert: a full flash does not fail the upgrade' migrate_settings
+ echo xraywrt.settings.mode=core >"$tmpdir/changes"
+ assert_false 'converted settings that do not fit fail' migrate_settings 2>/dev/null
+ assert_false 'converted settings that do not fit are not committed' test -e "$tmpdir/committed"
+ assert_file_contains "$tmpdir/commit.err" 'Cannot save the settings' 'the reason is named'
+ assert_false 'another reason is not a full storage' grep -q storage_full "$tmpdir/commit.err"
+ rmdir "$PKG_PERSIST_DIR.space"
+ cat() { echo 'cat: write error: No space left on device' >&2; return 1; }
+ assert_false 'a full storage is refused' uci_space_check 2>"$tmpdir/space.err"
+ unset -f cat
+ assert_file_contains "$tmpdir/space.err" '[E:storage_full]' 'a full storage has its own code'
+ assert_true 'a config that fits is saved' uci_commit
+ assert_true 'uci commit runs' test -e "$tmpdir/committed"
+ assert_false 'the copy is removed' test -e "$PKG_PERSIST_DIR.space"
+)
+pass 'a full flash does not empty the settings'

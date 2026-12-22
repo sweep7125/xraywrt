@@ -183,18 +183,18 @@ while IFS='|' read -r tags mode want_out want_rec; do
 	assert_eq "$want_rec" "$(records)" "tags '$tags' $mode: records and warnings"
 	core_test "tags '$tags' $mode"
 done <<'EOF'
-|fake-ip|proxy=198.51.100.7,203.0.113.5 F=cs.example|skip-direct:1 skip-sites:proxy rules_proxy_tags|xwrt-dns-to-proxy direct_missing
-|core|proxy=198.51.100.7,203.0.113.5|skip-direct:1 skip-sites:proxy rules_proxy_tags|xwrt-dns-to-proxy direct_missing
-X|fake-ip|proxy=198.51.100.7 proxy=203.0.113.5 F=cs.example|skip-sites:direct skip-sites:proxy rules_direct_tags|xwrt-dns-to-direct rules_proxy_tags|xwrt-dns-to-proxy
-X|core|proxy=198.51.100.7 proxy=203.0.113.5|skip-sites:direct skip-sites:proxy rules_direct_tags|xwrt-dns-to-direct rules_proxy_tags|xwrt-dns-to-proxy
-D|fake-ip|proxy=198.51.100.7,203.0.113.5 F=cs.example|skip-direct:1 skip-sites:proxy rules_proxy_tags|xwrt-dns-to-proxy direct_missing
-D|core|proxy=198.51.100.7,203.0.113.5|skip-direct:1 skip-sites:proxy rules_proxy_tags|xwrt-dns-to-proxy direct_missing
+|fake-ip|proxy=198.51.100.7,203.0.113.5 F=cs.example|skip-direct:1 skip-sites:proxy rules_proxy_tags direct_missing
+|core|proxy=198.51.100.7,203.0.113.5|skip-direct:1 skip-sites:proxy rules_proxy_tags direct_missing
+X|fake-ip|proxy=198.51.100.7 proxy=203.0.113.5 F=cs.example|skip-sites:direct skip-sites:proxy rules_direct_tags rules_proxy_tags
+X|core|proxy=198.51.100.7 proxy=203.0.113.5|skip-sites:direct skip-sites:proxy rules_direct_tags rules_proxy_tags
+D|fake-ip|proxy=198.51.100.7,203.0.113.5 F=cs.example|skip-direct:1 skip-sites:proxy rules_proxy_tags direct_missing
+D|core|proxy=198.51.100.7,203.0.113.5|skip-direct:1 skip-sites:proxy rules_proxy_tags direct_missing
 P|fake-ip|proxy=ns.example proxy=198.51.100.7,203.0.113.5 proxy=lp.example F=ns.example P=ns.example F=cs.example F=lp.example P=lp.example|skip-direct:1 direct_missing
 P|core|proxy=ns.example proxy=198.51.100.7,203.0.113.5 proxy=lp.example P=ns.example P=lp.example|skip-direct:1 direct_missing
-XD|fake-ip|xwrt-direct=ds.example proxy=198.51.100.7 xwrt-direct=ld.example proxy=203.0.113.5 D=ds.example F=cs.example D=ld.example|skip-sites:proxy rules_proxy_tags|xwrt-dns-to-proxy
-XD|core|xwrt-direct=ds.example proxy=198.51.100.7 xwrt-direct=ld.example proxy=203.0.113.5 D=ds.example D=ld.example|skip-sites:proxy rules_proxy_tags|xwrt-dns-to-proxy
-XP|fake-ip|proxy=ns.example proxy=198.51.100.7 proxy=203.0.113.5 proxy=lp.example F=ns.example P=ns.example F=cs.example F=lp.example P=lp.example|skip-sites:direct rules_direct_tags|xwrt-dns-to-direct
-XP|core|proxy=ns.example proxy=198.51.100.7 proxy=203.0.113.5 proxy=lp.example P=ns.example P=lp.example|skip-sites:direct rules_direct_tags|xwrt-dns-to-direct
+XD|fake-ip|xwrt-direct=ds.example proxy=198.51.100.7 xwrt-direct=ld.example proxy=203.0.113.5 D=ds.example F=cs.example D=ld.example|skip-sites:proxy rules_proxy_tags
+XD|core|xwrt-direct=ds.example proxy=198.51.100.7 xwrt-direct=ld.example proxy=203.0.113.5 D=ds.example D=ld.example|skip-sites:proxy rules_proxy_tags
+XP|fake-ip|proxy=ns.example proxy=198.51.100.7 proxy=203.0.113.5 proxy=lp.example F=ns.example P=ns.example F=cs.example F=lp.example P=lp.example|skip-sites:direct rules_direct_tags
+XP|core|proxy=ns.example proxy=198.51.100.7 proxy=203.0.113.5 proxy=lp.example P=ns.example P=lp.example|skip-sites:direct rules_direct_tags
 DP|fake-ip|proxy=ns.example proxy=198.51.100.7,203.0.113.5 proxy=lp.example F=ns.example P=ns.example F=cs.example F=lp.example P=lp.example|skip-direct:1 direct_missing
 DP|core|proxy=ns.example proxy=198.51.100.7,203.0.113.5 proxy=lp.example P=ns.example P=lp.example|skip-direct:1 direct_missing
 EOF

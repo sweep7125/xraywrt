@@ -8,7 +8,7 @@ set_active_subscription https://sub.example/config
 export READY_TEST_DIR="$tmpdir"
 
 # Exercise the actual BusyBox runtime lock; readiness changes while waiting
-# for it are represented by a different result once LOCK_DEPTH is positive.
+# for it are represented by a different result once LOCK_HELD is positive.
 failed=0
 for operation in helper lists_apply lists_refresh subscription_update auto_update config_profile_apply; do
  for readiness in ready stopped; do
@@ -19,7 +19,7 @@ for module in constants helpers validate xray-config lists nft config subscripti
 done
 operation="$1"; readiness="$2"
 # No core in the fixture: keep the hourly core repair out of auto_update.
-package_update() { :; }
+packages_due() { :; }
 PKG_TMP_DIR="$READY_TEST_DIR/tmp"
 PKG_STATE_DIR="$READY_TEST_DIR/run"
 PROFILE_FILE="$PKG_TMP_DIR/profile"
@@ -30,7 +30,7 @@ events="$READY_TEST_DIR/events"
 : >"$events"
 settings_load() { LISTS_INTERVAL=1; SUBSCRIPTION_URL=https://sub.example/config; DNS_MODE=fake-ip; }
 service_ready() {
- if [ "${LOCK_DEPTH:-0}" -gt 0 ]; then
+ if [ "${LOCK_HELD:-0}" -gt 0 ]; then
   echo checked-under-lock >>"$events"
   [ "$readiness" = ready ]
  else

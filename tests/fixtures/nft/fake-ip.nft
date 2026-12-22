@@ -28,8 +28,12 @@ add chain inet xraywrt mangle_prerouting { type filter hook prerouting priority 
 add chain inet xraywrt prerouting_policy
 add chain inet xraywrt mangle_output { type route hook output priority mangle; policy accept; }
 add chain inet xraywrt proxy_redirect { type filter hook prerouting priority dstnat; policy accept; }
+add chain inet xraywrt postrouting_guard { type filter hook postrouting priority mangle; policy accept; }
+add rule inet xraywrt postrouting_guard meta mark & 0x08000000 == 0x08000000 oifname != "lo" counter drop
+add rule inet xraywrt postrouting_guard ip daddr 127.0.0.0/8 oifname != "lo" counter drop
+add rule inet xraywrt postrouting_guard ip6 daddr ::1 oifname != "lo" counter drop
 add chain inet xraywrt client_ipv6_egress { type filter hook forward priority -1; policy accept; }
-add rule inet xraywrt client_ipv6_egress ct direction reply return
+add rule inet xraywrt client_ipv6_egress ct direction reply ct mark & 0x02000000 == 0 return
 add rule inet xraywrt client_ipv6_egress meta nfproto != ipv6 return
 add rule inet xraywrt client_ipv6_egress iifname != @source_ifaces return
 add rule inet xraywrt client_ipv6_egress fib daddr type local return
@@ -49,7 +53,7 @@ add rule inet xraywrt dns_hijack ip daddr @localv4 return
 add rule inet xraywrt dns_hijack ip6 daddr @localv6 return
 add rule inet xraywrt dns_hijack iifname @source_ifaces udp dport 53 udp length >= 20 @th,80,7 0 @th,96,16 1 @th,112,32 0 @th,144,16 < 4 redirect to :53
 add rule inet xraywrt mangle_prerouting iifname @source_ifaces jump prerouting_policy
-add rule inet xraywrt prerouting_policy ct direction reply return
+add rule inet xraywrt prerouting_policy ct direction reply ct mark & 0x02000000 == 0 return
 add rule inet xraywrt prerouting_policy fib daddr type local return
 add rule inet xraywrt prerouting_policy ip daddr @localv4 return
 add rule inet xraywrt prerouting_policy ip6 daddr @localv6 return
@@ -79,6 +83,7 @@ add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta n
 add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:7894 accept
 add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta l4proto tcp meta mark set meta mark ^ 0x08000000 reject with tcp reset
 add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta mark set meta mark ^ 0x08000000 reject
+add rule inet xraywrt mangle_output oifname @source_ifaces ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | 0x02000000
 add rule inet xraywrt mangle_output meta mark & 0x10000000 == 0x10000000 return
 add rule inet xraywrt mangle_output ct direction reply return
 add rule inet xraywrt mangle_output meta l4proto { tcp, udp } th dport 7894 return

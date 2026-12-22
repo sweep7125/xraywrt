@@ -15,20 +15,21 @@ printf '%s\n' "$*" >>"$API_CALLS"
 [ "$2" != bi ] || cat "$API_FIXTURE"
 STUB
 chmod +x "$XRAY_BIN"
-assert_eq "$(jq -c . "$API_FIXTURE")" "$(xray_api_bi main)" 'bi JSON normalized through JSON helper'
+live_override() { xray_api_bi_raw main | xraywrt-json balancers override 2>/dev/null; }
+assert_eq node-b "$(live_override)" 'live override read from bi'
 assert_eq 'api bi --server=unix:/var/run/xraywrt/api.sock --timeout=3 -json -- main' "$(tail -1 "$API_CALLS")" 'bi server timeout and JSON flag'
 xray_api_bo main node-b
 assert_eq 'api bo --server=unix:/var/run/xraywrt/api.sock --timeout=3 -b main -- node-b' "$(tail -1 "$API_CALLS")" 'bo pin syntax'
 xray_api_bo main ''
 assert_eq 'api bo --server=unix:/var/run/xraywrt/api.sock --timeout=3 -b main -r' "$(tail -1 "$API_CALLS")" 'bo remove syntax'
 export API_FAIL=1
-assert_false 'bi propagates API error' xray_api_bi main
+assert_false 'a failed bi gives no override' live_override
 assert_false 'bo propagates API error' xray_api_bo main node-b
 export API_FAIL=0 API_FIXTURE="$tmpdir/bad"
 printf 'not JSON\n' >"$API_FIXTURE"
-assert_false 'bi rejects malformed JSON' xray_api_bi main
+assert_false 'malformed bi reply rejected' live_override
 printf '[]\n' >"$API_FIXTURE"
-assert_false 'bi rejects non-object JSON' xray_api_bi main
+assert_false 'non-object bi reply rejected' live_override
 pass 'Xray bi/bo wrappers'
 
 # B3: runtime selectors are prefixes; UI targets are actual outbound tags.
@@ -142,8 +143,9 @@ uci_entries=('backup=node-b') uci_saved=('backup=node-b')
 : >"$API_CALLS"
 : >"$tmpdir/uci.calls"
 UCI_FAIL=add_list
-assert_false 'UCI failure fails set' balancer_set main node-a 2>/dev/null
+assert_false 'UCI failure fails set' balancer_set main node-a 2>"$tmpdir/set.err"
 UCI_FAIL=''
+assert_eq 'Error: Cannot save balancer override' "$(cat "$tmpdir/set.err")" 'a silent UCI failure has a text'
 assert_eq 'revert xraywrt.settings.balancer_override' "$(cat "$tmpdir/uci.calls")" 'staged UCI reverted'
 assert_eq 'backup=node-b' "${uci_entries[*]}" 'UCI back to the saved list'
 assert_eq 'api bo --server=unix:/var/run/xraywrt/api.sock --timeout=3 -b main -- node-b' "$(tail -1 "$API_CALLS")" 'previous core override restored'
@@ -154,6 +156,22 @@ balancer_set gone '' >/dev/null
 assert_eq 'backup=node-b' "${uci_entries[*]}" 'absent balancer entry removed'
 assert_false 'absent balancer removal needs no API' test -s "$API_CALLS"
 pass 'set output, UCI rollback and stale removal'
+
+# The page maps only a code at the end: nothing may follow the reason of a failed save.
+(
+ PKG_CONFIG_FILE="$tmpdir/config" PKG_PERSIST_DIR="$tmpdir/persist"
+ echo config >"$PKG_CONFIG_FILE"
+ cat() { echo 'cat: write error: No space left on device' >&2; return 1; }
+ # The core refuses the rollback too, with its own text.
+ xray_api_bo() { [ "$2" = node-a ] || { echo 'API unavailable' >&2; return 1; }; }
+ for pair in 'main node-a' 'gone '; do
+  uci_entries=('gone=node-a' 'backup=node-b') uci_saved=('gone=node-a' 'backup=node-b')
+  assert_false "full storage: set $pair" balancer_set "${pair% *}" "${pair#* }" 2>"$tmpdir/full.err"
+  assert_eq 'Error: Cannot save the settings: the storage is full [E:storage_full]' "$(tail -n 1 "$tmpdir/full.err")" "full storage: the code is last ($pair)"
+  assert_eq 'gone=node-a backup=node-b' "${uci_entries[*]}" "full storage: saved list is back ($pair)"
+ done
+)
+pass 'a balancer choice that does not fit names the full storage'
 
 # One failing bi keeps the list; a time cap skips the rest.
 jq '.routing.balancers[1].fallbackTag = "node-a" | .routing.balancers += [{tag:"a=b",selector:["node-a"],strategy:{type:"random"}}]' "$ROOT_DIR/tests/fixtures/xray-api/config.json" >"$RUNTIME_CONFIG"
@@ -193,6 +211,7 @@ assert_true 'lenient reapply ignores API failure' balancer_overrides_apply
 assert_false 'strict reapply fails on API error' balancer_overrides_apply 1
 pass 'strict balancer override reapply'
 
+geodata_snapshot() { :; }
 # rmo reads any argument it can open as a JSON config (or stdin:/URL):
 # tags never reach argv, only a temp file of tag-only outbounds.
 cat >"$XRAY_BIN" <<'STUB'
@@ -206,7 +225,8 @@ XRAY_SHARE_DIR="$tmpdir/share"
 jq -n '{outbounds:[{tag:"direct",protocol:"freedom"},{tag:"/tmp/xraywrt/config.json",protocol:"freedom"},{tag:"stdin:",protocol:"freedom"},{tag:"keep",protocol:"freedom"}]}' >"$tmpdir/old.json"
 jq '.outbounds |= map(select(.tag == "direct" or .tag == "keep")) | .outbounds[1].protocol = "blackhole"' "$tmpdir/old.json" >"$tmpdir/cand.json"
 : >"$API_CALLS"
-xray_api_apply "$tmpdir/old.json" "$tmpdir/cand.json"
+assert_true "cand is a hot change" xray_api_plan "$tmpdir/old.json" "$tmpdir/cand.json" "$tmpdir/geodata"
+xray_api_apply "$tmpdir/cand.json"
 assert_eq 1 "$(grep -c '^api rmo ' "$API_CALLS")" 'one rmo call for all removed tags'
 assert_false 'removed tags never on argv' grep -qE 'config\.json|stdin:| keep$' "$API_CALLS"
 assert_eq '{"outbounds":[{"tag":"/tmp/xraywrt/config.json"},{"tag":"stdin:"},{"tag":"keep"}]}' "$(jq -c . "$API_CALLS.rmo")" 'rmo file lists removed tags only'
@@ -214,9 +234,10 @@ assert_eq keep "$(jq -r '[.outbounds[].tag] | join(" ")' "$API_CALLS.ado")" 'cha
 grep -qE '^api rmo --server=unix:/var/run/xraywrt/api.sock --timeout=30 /' "$API_CALLS" || fail "rmo: $(cat "$API_CALLS")"
 grep -qE '^api ado --server=unix:/var/run/xraywrt/api.sock --timeout=30 /' "$API_CALLS" || fail "ado: $(cat "$API_CALLS")"
 grep -qx "api adrules --server=unix:/var/run/xraywrt/api.sock --timeout=30 $tmpdir/cand.json" "$API_CALLS" || fail "adrules: $(cat "$API_CALLS")"
-assert_false 'temp delta files removed' test -e "$tmpdir/cand.json.outbounds" -o -e "$tmpdir/cand.json.removed"
+assert_false 'temp delta files removed' test -e "$tmpdir/cand.json.rmo" -o -e "$tmpdir/cand.json.ado"
 : >"$API_CALLS"
 jq '.outbounds += [{tag:"new",protocol:"freedom"}]' "$tmpdir/old.json" >"$tmpdir/add.json"
-xray_api_apply "$tmpdir/old.json" "$tmpdir/add.json"
+assert_true "add is a hot change" xray_api_plan "$tmpdir/old.json" "$tmpdir/add.json" "$tmpdir/geodata"
+xray_api_apply "$tmpdir/add.json"
 assert_false 'nothing removed, no rmo call' grep -q '^api rmo ' "$API_CALLS"
 pass 'apply passes removed tags by file with the apply timeout'

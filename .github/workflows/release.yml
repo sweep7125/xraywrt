@@ -51,6 +51,11 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match Makefile PKG_VERSION v$version (or v$version-rc<N>)" >&2
             exit 1
           fi
+          # The publish job takes the release notes from this section.
+          if ! grep -qxF "## $version" CHANGELOG.md; then
+            echo "CHANGELOG.md has no '## $version' section" >&2
+            exit 1
+          fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "PRERELEASE=$prerelease" >> "$GITHUB_ENV"
           echo "prerelease=$prerelease" >> "${GITHUB_OUTPUT:-/dev/null}"
@@ -93,14 +98,14 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .sdk
-          key: sdk-25.12
+          key: sdk-${{ hashFiles('tools/build-sdk.sh') }}
 
       - name: Build test image
         run: docker build -t xraywrt-test:local -f Dockerfile.test .
 
       - name: Run tests
         if: github.event_name == 'workflow_dispatch'
-        run: docker run --rm -v "$PWD:/workspace:ro" -w /workspace xraywrt-test:local bash tests/run.sh
+        run: docker run --rm --cap-add NET_ADMIN -e XRAY_TEST_REQUIRED=1 -e TEST_JOBS=4 -v "$PWD:/workspace:ro" -w /workspace xraywrt-test:local bash tests/run.sh
 
       - name: Build packages
         run: ./tools/build-sdk.sh build

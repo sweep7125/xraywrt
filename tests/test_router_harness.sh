@@ -284,17 +284,17 @@ echo 'ok - smoke defaults to XrayWRT core 0.30.0-r1 (no VM)'
 # XRAY_TEST_CORE=installed keeps the guest's core.
 smoke_core="$(sed -n '/^if \[ "\${XRAY_TEST_CORE:-}" = installed \]; then$/,/^fi$/p' "${ROUTER_DIR}/run-smoke.sh")"
 [ -n "$smoke_core" ] || fail 'smoke core selection block missing'
-smoke_core_run() { # smoke_core_run <core-version-json reply>
+smoke_core_run() { # smoke_core_run <status-json reply>
   XRAY_TEST_CORE=installed SMOKE_FAKE_REPLY="$1" SMOKE_FAKE_LOG="$tmpdir/smoke-core.log" LOG_DIR="$tmpdir" BUILD_DIR="$tmpdir/nobuild" bash -eu -c '
-    VM() { echo "$*" >>"$SMOKE_FAKE_LOG"; case "$*" in *core-version-json*) echo "$SMOKE_FAKE_REPLY" ;; esac; }
+    VM() { echo "$*" >>"$SMOKE_FAKE_LOG"; case "$*" in *status-json*) echo "$SMOKE_FAKE_REPLY" ;; esac; }
     fail() { echo "FAILED: $*"; exit 10; }
     curl() { echo curl >>"$SMOKE_FAKE_LOG"; }
     '"$smoke_core"
 }
 : >"$tmpdir/smoke-core.log"
-smoke_core_run '{"version":"26.10.28-1202","installed":true}' >/dev/null 2>&1 || fail 'smoke must accept an installed core with XRAY_TEST_CORE=installed'
+smoke_core_run '{"core":"26.10.28-1202","core_installed":true}' >/dev/null 2>&1 || fail 'smoke must accept an installed core with XRAY_TEST_CORE=installed'
 if grep -qE 'core-update|curl' "$tmpdir/smoke-core.log"; then fail 'XRAY_TEST_CORE=installed must not replace the installed core'; fi
-if smoke_core_run '{"version":"","installed":false}' >/dev/null 2>&1; then
+if smoke_core_run '{"core":"","core_installed":false}' >/dev/null 2>&1; then
   fail 'XRAY_TEST_CORE=installed must refuse a guest without a core'
 fi
 echo 'ok - smoke keeps the installed core with XRAY_TEST_CORE=installed (no VM)'

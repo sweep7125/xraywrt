@@ -31,7 +31,7 @@ assert.equal(api.errorText('boom [E:x|1]'), 'boom');
 assert.equal(api.errorText('broken [E:list_invalid|dst]'), 'broken', 'damaged tail must not break the page');
 const fs = require('fs'), vm = require('vm');
 const apiSource = h.readSource('rootfs/www/luci-static/resources/xraywrt/api.js');
-const table = vm.runInContext('(' + /const ERRORS = (\{[\s\S]*?\n\});/.exec(apiSource)[1] + ')', h.createContext());
+const table = vm.runInContext(/const ERRORS = ([\s\S]*?\n\}\).*);\n/.exec(apiSource)[1], h.createContext());
 const used = new Set();
 function scan(dir) {
  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -41,7 +41,12 @@ function scan(dir) {
   const literal = `("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*')`;
   const patterns = file.endsWith('.uc') || source.startsWith('#!/usr/bin/ucode')
    ? [new RegExp("(?:warn_code\\(profile,|code_message\\()\\s*'([a-z0-9_]+)',\\s*" + literal, 'g')]
-   : [new RegExp('(?:err_code|warn_code|code_message) ([a-z0-9_]+) ' + literal, 'g')];
+   : [new RegExp('(?:err_code|warn_code|code_message|geodata_error) ([a-z0-9_]+) ' + literal, 'g')];
+  // lists_update_remote passes the code of the first failed list on, always with three arguments.
+  for (const [, code] of source.matchAll(/(?:lists_remote_fail ".*"|echo) "?(lists_[a-z_]+)\b(?!")/g)) {
+   used.add(code);
+   assert(Object.hasOwn(table, code), file + ': missing translation ' + code);
+  }
   for (const pattern of patterns) for (const match of source.matchAll(pattern)) {
    const [, code, quoted] = match;
    used.add(code);

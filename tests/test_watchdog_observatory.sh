@@ -49,7 +49,7 @@ assert_eq '' "$(cat "$tmpdir/api.calls")" 'no API calls without observed balance
 assert_false 'no balancers clears signal' test -f "$OBSERVATORY_FILE"
 pass 'observatory signal needs a live observation; API failures are neutral'
 
-# One ucode start per balancer check: the core's answer is parsed once.
+# One ucode start per balancer, and none after the first live one.
 mkdir -p "$tmpdir/bin"
 printf '#!/bin/sh\necho "$1" >>"%s/json.calls"\nexec "%s/rootfs/usr/bin/xraywrt-json" "$@"\n' "$tmpdir" "$ROOT_DIR" >"$tmpdir/bin/xraywrt-json"
 chmod +x "$tmpdir/bin/xraywrt-json"
@@ -57,8 +57,8 @@ printf 'observe-balancer a\nobserve-balancer b\n' >"$PROFILE_FILE"
 printf '%s\n' "$live" | tee "$tmpdir/a.json" >"$tmpdir/b.json"
 : >"$tmpdir/json.calls"
 PATH="$tmpdir/bin:$PATH" watchdog_observatory_ok || fail 'live balancers are healthy'
-assert_eq $'observatory-target\nobservatory-target' "$(cat "$tmpdir/json.calls")" 'one ucode start per balancer'
-pass 'observatory check starts ucode once per balancer'
+assert_eq observatory-target "$(cat "$tmpdir/json.calls")" 'the first live balancer ends the check'
+pass 'observatory check starts ucode once and stops at the first live balancer'
 
 # Real supervisor: startup empties, live, three failures, three recovery cycles.
 eval "$(declare -f xray_api | sed '1s/xray_api/real_xray_api/')"

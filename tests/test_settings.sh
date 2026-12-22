@@ -75,9 +75,9 @@ fake_uci_set xraywrt.settings.disable_quic 0
 settings_load
 assert_eq 0 "$DISABLE_QUIC" 'explicit QUIC off wins'
 rm "$RULES_FILE"
-assert_eq "0:0" "$SUBSCRIPTION_INTERVAL:$LISTS_INTERVAL" "default intervals (no provider period)"
+assert_eq "0:0" "$(settings_subscription_interval):$LISTS_INTERVAL" "default intervals (no provider period)"
 assert_eq 0 "$DIRECT_LISTENER" "no config has no direct listener"
-assert_eq warning "$CORE_LOG_LEVEL" "default Xray log level"
+assert_eq warning "$UCI_CORE_LOG_LEVEL" "default Xray log level"
 assert_eq 'core:0:' "$UCI_MODE:$MODE_OVERRIDE:$PROFILE_NAME" "default generator inputs"
 assert_eq provider "$GEODATA_INTERVAL" 'default geodata cron'
 assert_eq '[]' "$GEODATA_ASSETS_JSON" 'default user geodata list'
@@ -121,7 +121,7 @@ for level in debug info warning error none; do
  fake_uci_reset
  fake_uci_set xraywrt.settings.core_log_level "$level"
  settings_load
- assert_eq "$level" "$CORE_LOG_LEVEL" "allowed log level"
+ assert_eq "$level" "$UCI_CORE_LOG_LEVEL" "allowed log level"
 done
 pass "settings rejects invalid values"
 
@@ -207,7 +207,6 @@ fake_uci_set xraywrt.settings.mode core
 settings_load
 assert_eq '0:0:fake-ip' "$DISABLE_QUIC:$DNS_HIJACK:$POLICY_MODE" "provider wins and the profile mode is effective"
 assert_eq 'fake-ip:1' "$DNS_MODE:$DIRECT_LISTENER" "fakedns domains enable fake-IP and the direct listener"
-assert_true "both provider keys exposed" test "${PROVIDER_KEYS#*disable_quic}" != "$PROVIDER_KEYS"
 assert_eq 'never:' "$PACKAGE_UPDATE_INTERVAL:$UPDATE_MIRRORS" 'no provider install permission or inactive mirror'
 assert_eq stable "$UPDATE_CHANNEL" 'the provider cannot set the update channel'
 for channel in Beta 'beta ' stable; do
@@ -280,15 +279,15 @@ fake_uci_set xraywrt.settings.core_auto_update 1
 unset CORE_AUTO_UPDATE
 settings_load
 assert_eq unset "${CORE_AUTO_UPDATE-unset}" 'settings_load reads no core_auto_update'
-assert_false 'shipped config has no core_auto_update' grep -q core_auto_update "$ROOT_DIR/rootfs/etc/config/xraywrt"
+assert_true 'shipped config has no core_auto_update' absent -q core_auto_update "$ROOT_DIR/rootfs/etc/config/xraywrt"
 pass 'no core_auto_update setting'
 
 # Spec 13: shipped UCI defaults.
 for opt in "mode 'core'" "core_log_level 'warning'"; do
 	assert_file_contains "$ROOT_DIR/rootfs/etc/config/xraywrt" "option $opt" "default $opt"
 done
-assert_false 'the old list source options are gone' grep -E '_list_source|fake_domains_source' "$ROOT_DIR/rootfs/etc/config/xraywrt"
-assert_false 'no public resolver defaults' grep -E 'dns_(raw_)?upstream|1\.1\.1\.1|8\.8\.8\.8' "$ROOT_DIR/rootfs/etc/config/xraywrt"
+assert_true 'the old list source options are gone' absent -E '_list_source|fake_domains_source' "$ROOT_DIR/rootfs/etc/config/xraywrt"
+assert_true 'no public resolver defaults' absent -E 'dns_(raw_)?upstream|1\.1\.1\.1|8\.8\.8\.8' "$ROOT_DIR/rootfs/etc/config/xraywrt"
 pass 'shipped UCI defaults'
 
 dns_wan_servers() { :; }
@@ -297,17 +296,12 @@ fake_uci_reset
 fake_uci_set xraywrt.settings.core_log_level error
 printf 'profile-schema 1\nfake-enabled 0\nset core_log_level debug\n' >"$PROFILE_FILE"
 settings_load
-assert_eq debug "$CORE_LOG_LEVEL" 'effective log level from provider profile'
 assert_eq error "$(xray_params_json | jq -r .log_level)" 'generator gets UCI fallback, not cached provider'
 assert_eq false "$(xray_params_json | jq -r .log_level_override)" 'provider log level not overridden'
 fake_uci_set xraywrt.settings.provider_override core_log_level
 settings_load
-assert_eq error "$CORE_LOG_LEVEL" 'override uses UCI log level'
 assert_eq true "$(xray_params_json | jq -r .log_level_override)" 'override passed to generator'
-: >"$PROFILE_FILE"
-settings_load
-assert_eq error "$CORE_LOG_LEVEL" 'absent provider uses UCI log level'
-pass 'core log level provider value and override'
+pass 'core log level: UCI fallback and override reach the generator'
 (
  fake_uci_reset
  set_active_subscription https://sub.example
@@ -319,7 +313,7 @@ pass 'core log level provider value and override'
  echo '{"header_interval":6}' >"$SUBSCRIPTION_META_FILE"
  printf 'profile-schema 1\nfake-enabled 0\nset disable_quic 0\nset lists_interval 12\nset dns_hijack 0\nlocked disable_quic\nlocked lists_interval\nlocked subscription_interval\nlocked dns_hijack\n' >"$PROFILE_FILE"
  settings_load
- assert_eq 0:12:6:0 "$DISABLE_QUIC:$LISTS_INTERVAL:$SUBSCRIPTION_INTERVAL:$DNS_HIJACK" 'provider locks ignore overrides'
+ assert_eq 0:12:6:0 "$DISABLE_QUIC:$LISTS_INTERVAL:$(settings_subscription_interval):$DNS_HIJACK" 'provider locks ignore overrides'
  rm "$SUBSCRIPTION_META_FILE"
  settings_load
  assert_false 'no interval header means no lock' provider_locked subscription_interval

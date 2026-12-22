@@ -30,19 +30,29 @@ function has_control(s) {
 	return index(s, '\x00') >= 0 || match(s, /[[:cntrl:]]/);
 }
 
-// Display text may lose controls; identifiers and URLs must keep their identity.
-function profile_field(value, display) {
+// At most `max` bytes of display text, never cut inside a UTF-8 character.
+function cut_text(text, max) {
+	if (length(text) <= max) return text;
+	while (max > 0 && (ord(text, max) & 0xC0) == 0x80) max--;
+	return trim(substr(text, 0, max)) + '…';
+}
+
+// Display text may lose controls and its end (`limit` bytes); identifiers and URLs must keep their identity.
+function profile_field(value, limit) {
 	let text = '' + value;
+	if (limit) text = cut_text(text, limit);
 	if (has_control(text)) {
-		if (!display) die(code_message('profile_invalid', 'config: The subscription contains invalid data and was not applied; the previous settings are kept.'));
+		if (!limit) die(code_message('profile_invalid', 'config: The subscription contains invalid data and was not applied; the previous settings are kept.'));
 		text = replace(join(' ', split(text, '\x00')), /[[:cntrl:]]/g, ' ');
 	}
 	return text;
 }
 
-const DISPLAY_KINDS = ['profile', 'warn', 'ignored'];
+// 400 bytes hold 200 Cyrillic letters. The Home page compares the profile name
+// with the full list, so only an absurd one is cut. warn_code cuts its arguments.
+const DISPLAY_LIMIT = 400, DISPLAY_KINDS = {profile: 4096, warn: 32768, ignored: DISPLAY_LIMIT, sniff: DISPLAY_LIMIT};
 function profile_record(profile, kind, ...fields) {
-	let line = join(' ', [kind, ...map(fields, (v) => profile_field(v, kind in DISPLAY_KINDS))]);
+	let line = join(' ', [kind, ...map(fields, (v) => profile_field(v, DISPLAY_KINDS[kind]))]);
 	push(profile, line);
 }
 
@@ -62,7 +72,7 @@ function check_identifiers(value) {
 }
 
 function warn_code(profile, code, fmt, ...args) {
-	profile_record(profile, 'warn', code_message(code, fmt, ...args));
+	profile_record(profile, 'warn', code_message(code, fmt, ...map(args, (a) => cut_text(sprintf('%s', a), DISPLAY_LIMIT))));
 }
 
 // The keys this generator reads or sanitises, in the core's spelling.
@@ -110,6 +120,9 @@ function load_source(text, parse) {
 	// ucode \x escapes are code points, not bytes: chr() for the UTF-8 BOM.
 	if (substr(text, 0, 3) == chr(239, 187, 191)) text = substr(text, 3);
 	let first = match(text, /^[[:space:]]*(.?)/)[1], value;
+	// Before the share links: a page may have links on lines of their own.
+	if (first == '<' && match(substr(text, 0, 4096), /<(!doctype[[:space:]]+html|html|head|body)[[:space:]>]/i))
+		die(code_message('config_web_page', 'config: a web page, not JSON'));
 	if (first != '{' && first != '[' && first != '"') {
 		let t = trim(text), plain = t;
 		if (match(t, /^[A-Za-z0-9+\/=_\r\n-]+$/)) plain = b64dec(replace(replace(t, /[\r\n]/g, ''), /[-_]/g, (c) => c == '-' ? '+' : '/')) ?? t;
@@ -126,7 +139,6 @@ function load_source(text, parse) {
 	}
 	let list = type(value) == 'array' ? value : [value];
 	if (!length(list)) die(code_message('config_outbounds', 'config: no outbounds'));
-	canonical_keys(list);
 	for (let c in list)
 		if (type(c?.xraywrt) == 'object') c.xraywrt = provider_block(c.xraywrt);
 	return {list, array: type(value) == 'array'};
@@ -157,8 +169,30 @@ function pinned_name(src) {
 	return named ? named.xraywrt['router-profile'] : null;
 }
 
+// The name of every profile as shown, stored and looked up. The first of equal
+// names keeps it, a repeat gets " (2)", " (3)"; a name the provider wrote is never taken.
+function profile_names(list) {
+	let raw = map(list, (c) => type(c) == 'object' ? c.remarks : null), taken = {}, seen = {};
+	// Names with control bytes are not offered; a NUL would also cut an object key.
+	let plain = (name) => type(name) == 'string' && name != '' && !has_control(name);
+	for (let name in raw) if (plain(name)) taken[name] = true;
+	return map(raw, (name) => {
+		if (!plain(name)) return name;
+		if (!seen[name]) {
+			seen[name] = 1;
+			return name;
+		}
+		let next = name;
+		while (taken[next]) next = sprintf('%s (%d)', name, ++seen[name]);
+		taken[next] = true;
+		return next;
+	});
+}
+
 function profile_named(src, name) {
-	return name == null ? null : filter(src.list, (c) => type(c) == 'object' && c.remarks == name)[0];
+	if (name == null) return null;
+	let names = profile_names(src.list);
+	return filter(src.list, (c, i) => type(c) == 'object' && names[i] == name)[0];
 }
 
 // Spec 5.3: array element by `remarks`; empty or unknown profile takes the
@@ -175,8 +209,10 @@ function select_profile(src, want, profile) {
 	}
 	if (!pinned && name != null)
 		warn_code(profile, 'router_profile_missing', 'router-profile "%s" not found', name);
+	canonical_keys(cfg);
 	if (!has_outbounds(cfg)) die(code_message('config_outbounds', 'config: no outbounds'));
-	if (type(cfg.remarks) == 'string' && cfg.remarks != '') profile_record(profile, 'profile', cfg.remarks);
+	let shown = profile_names(list)[index(list, cfg)];
+	if (type(shown) == 'string' && shown != '') profile_record(profile, 'profile', shown);
 	return cfg;
 }
 
@@ -385,14 +421,14 @@ function tag_is(x, tag) {
 // so nft lets core traffic out without a TPROXY loop. The first outbound
 // stays first (Xray's default); service outbounds go last.
 function apply_outbounds(cfg, params, profile) {
-	let mark = params.mark;
+	let mark = params.mark, marked = 0, first;
 	for (let i, ob in cfg.outbounds) {
 		if (type(ob) != 'object') invalid(sprintf('outbound #%d is not an object', i + 1));
 		let old = ob.streamSettings?.sockopt?.mark;
-		if (old != null && old != mark)
-			warn_code(profile, 'outbound_mark', 'outbound "%s" mark %s replaced with %s', ob.tag ?? '#' + (i + 1), old, mark);
+		if (old != null && old != mark && !marked++) first = ob.tag ?? '#' + (i + 1);
 		with_mark(ob, mark);
 	}
+	if (marked) warn_code(profile, 'outbound_mark', '%s outbounds had their own mark (first: "%s"), replaced with %s', marked, first, mark);
 	// Provider standard: the direct exit is only the outbound tagged xwrt-direct.
 	return filter(cfg.outbounds, (ob) => tag_is(ob, 'xwrt-direct'))[0];
 }
@@ -541,6 +577,7 @@ function router_rules(cfg, params, fake, own, direct) {
 }
 
 const SERVER_PROTOCOLS = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http', 'hysteria', 'masque', 'wireguard'];
+const LOCAL_PROTOCOLS = ['freedom', 'blackhole', 'dns', 'ntp', 'loopback'];
 
 // Host names only: IPs need no bootstrap, and anything else must not reach
 // the dnsmasq config.
@@ -594,25 +631,32 @@ function real_address(v) {
 // (Remnawave stubs for an expired user or a device limit). Returns null when
 // a profile has a server, else the reason: the stub remarks, then `extra`, as
 // one line of untrusted text with no control characters, at most 4 parts and
-// 450 bytes ('' when there is none).
+// 450 bytes ('' when there is none). Servers with a protocol unknown to
+// XrayWRT are no refusal: {protocols, names} says which, unless `extra` explains more.
 function refusal(text, extra, api) {
 	let list = length(text) ? load_source(text, api.parse).list : [], parts = [], reason = '';
+	canonical_keys(list);
 	for (let c in list)
 		if (type(c) == 'object' && length(filter(server_addresses(c), real_address))) return null;
-	for (let r in [...map(list, (c) => c?.remarks), extra]) {
-		if (type(r) != 'string') continue;
-		// The regex stops at NUL, so NUL goes first.
-		r = trim(replace(join('\x01', split(r, '\x00')), /[[:cntrl:]]+/g, ' '));
+	// The regex stops at NUL, so NUL goes first.
+	let clean = (v) => type(v) == 'string' ? trim(replace(join('\x01', split(v, '\x00')), /[[:cntrl:]]+/g, ' ')) : '';
+	let protocols = [], names = [];
+	for (let i, c in list)
+		for (let ob in arr(c?.outbounds)) {
+			let protocol = clean(ob?.protocol);
+			if (protocol == '' || protocol_of(ob) in [...SERVER_PROTOCOLS, ...LOCAL_PROTOCOLS]) continue;
+			push(protocols, protocol);
+			push(names, clean(c.remarks) || clean(ob.tag) || '#' + (i + 1));
+		}
+	if (length(protocols) && !length(extra)) {
+		let some = (values, max) => cut_text(join(', ', length(values = uniq(values)) > 4 ? [...slice(values, 0, 4), '…'] : values), max);
+		return {protocols: some(protocols, 100), names: some(names, 250)};
+	}
+	for (let r in map([...map(list, (c) => c?.remarks), extra], clean)) {
 		if (r != '' && !(r in parts) && length(parts) < 4) push(parts, r);
 	}
 	for (let p in parts) reason += (reason == '' ? '' : match(reason, /[.!?]$/) ? ' ' : '. ') + p;
-	if (length(reason) > 450) {
-		let end = 450;
-		// Cut before a UTF-8 continuation byte, never inside a character.
-		while (end > 0 && (ord(reason, end) & 0xC0) == 0x80) end--;
-		reason = trim(substr(reason, 0, end)) + '…';
-	}
-	return reason;
+	return cut_text(reason, 450);
 }
 
 const DNS_TAG = 'xraywrt-dns-internal';
@@ -760,11 +804,11 @@ function address_selector(word) {
 		ports = selector_ports(parts[1]);
 		if (ports == null) return null;
 	}
-	// Same as /^(.*)\/([0-9]+)$/ without a regexp per list row; the regexp stops at NUL, so a row with one takes it.
-	let nul = index(value, '\x00') >= 0, re = nul ? match(value, /^(.*)\/([0-9]+)$/) : null;
-	let slash = rindex(value, '/'), digits = nul ? re?.[2] ?? '' : slash >= 0 ? substr(value, slash + 1) : '';
+	// iptoarr stops at NUL, so the prefix length must too. No regexp: every list row comes here.
+	let address = index(value, '\x00') < 0 ? value : split(value, '\x00')[0], slash = rindex(address, '/');
+	let digits = slash >= 0 ? substr(address, slash + 1) : '';
 	let m = length(digits) && trim(digits, '0123456789') == '', bits = m ? +digits : null;
-	let addr = iptoarr(m ? (nul ? re[1] : substr(value, 0, slash)) : value);
+	let addr = iptoarr(m ? substr(address, 0, slash) : address);
 	if (addr) {
 		if (bits != null && bits > length(addr) * 8) return null;
 		return {kind: 'ip', value: arrtoip(addr) + (bits != null ? '/' + bits : ''), ports, proto, family: length(addr) == 4 ? 'ip' : 'ip6'};
@@ -780,11 +824,8 @@ function rule_what(word) {
 	if (selector) return selector;
 	// 1.2.3.4-1.2.3.9 is a mistyped address, not a site.
 	if (match(split(word, ';')[0], /^[0-9.-]+$/)) return null;
-	if (substr(word, 0, 7) == 'regexp:') {
-		let site = fake_entry(word);
-		return site != null ? {kind: 'site', value: site, ports: '', proto: ''} : null;
-	}
-	let parts = split(word, ';'), site = fake_entry(parts[0]);
+	// A regexp may contain ';': it takes no ports or protocol.
+	let parts = substr(word, 0, 7) == 'regexp:' ? [word] : split(word, ';'), site = fake_entry(parts[0]);
 	if (site == null) return null;
 	if (length(parts) == 1) return {kind: 'site', value: site, ports: '', proto: ''};
 	let qualifiers = address_selector('0.0.0.0;' + join(';', slice(parts, 1)));
@@ -808,13 +849,40 @@ function parse_rules(text, tags) {
 	return out;
 }
 
-// Problems of a saved My rules text: bad lines, unknown targets and too many sites.
-function check_rules(text, tags) {
+function geo_file(f) {
+	if (type(f) != 'string' || !match(f, /^[A-Za-z0-9_][A-Za-z0-9._-]*\.dat$/))
+		invalid(sprintf('geodata file "%s" is invalid', f ?? ''));
+	return f;
+}
+
+// v: one rule or an array of rules.
+function geo_walk(v, refs) {
+	if (type(v) == 'array') {
+		for (let x in v) geo_walk(x, refs);
+	} else if (type(v) == 'string') {
+		// Prefix test first: every site of My rules comes here up to three times.
+		let p = substr(v, 0, 4);
+		if (p != 'geos' && p != 'geoi' && p != 'ext:' && p != 'ext-' && ord(p) != 33) return;
+		// The core negates IP rules only: "!geosite:x" is plain text to it.
+		let m = match(v, /^(geosite):|^!*(geoip):/), f = m ? (m[1] || m[2]) + '.dat' : null;
+		if (!f && (m = match(v, /^(ext-domain|ext-site|!*ext(-ip)?):([^:]*):/))) f = geo_file(m[3]);
+		if (f && !(f in refs)) push(refs, f);
+	}
+}
+
+// Problems of a saved My rules text: bad lines, unknown targets, too many sites and
+// rule databases not in files (null: the settings are not known, not checked).
+function check_rules(text, tags, files) {
 	let errors = [], sites = 0;
 	for (let e in parse_rules(text, tags)) {
+		let refs = [];
+		if (!e.error && e.kind == 'site' && files)
+			try { geo_walk(e.value, refs); } catch (err) { e.error = 'bad_entry'; }
+		refs = filter(refs, (f) => !(f in files));
 		if (e.error) push(errors, {line: e.line, text: e.text, code: e.error, target: e.target});
 		// Only saving refuses http://: a saved line keeps its cached list.
 		else if (e.kind == 'url' && substr(e.value, 0, 7) == 'http://') push(errors, {line: e.line, text: e.text, code: 'https'});
+		else if (length(refs)) push(errors, {line: e.line, text: e.text, code: 'geodata', target: refs[0]});
 		else if (e.kind == 'site' && ++sites == FAKE_LIMIT + 1) push(errors, {line: e.line, text: e.text, code: 'limit'});
 	}
 	return errors;
@@ -946,14 +1014,13 @@ function prepare_address_run(run, remote, readfile, sniffing) {
 // Keep run boundaries identical for core and packet policy. Every site row is
 // written as it is: the user's lines are not optimised, a repeat included.
 function group_rule_runs(entries, on_error, on_limit) {
-	let runs = [], sites = 0, limited = false;
+	let runs = [], sites = 0;
 	for (let e in entries) {
 		if (e.error && e.error != 'limit') { if (on_error) on_error(e); continue; }
 		let kind = e.kind == 'site' ? 'site' : 'ip';
 		// The error limit: list_sites read no more rows.
 		if (kind == 'site' && (e.error || sites++ >= FAKE_LIMIT)) {
-			if (!limited && on_limit) on_limit();
-			limited = true;
+			if (on_limit) on_limit(e);
 			continue;
 		}
 		let last = runs[-1];
@@ -1025,136 +1092,107 @@ function address_prefix(value) {
 function prefix_address(prefix, family) {
 	let width = family == 'ip' ? 32 : 128, bytes = [];
 	for (let i = 0; i < width; i += 8) {
-		let chunk = substr(prefix, i, 8), byte = 0;
-		for (let j = 0; j < length(chunk); j++) byte |= +(substr(chunk, j, 1)) << (7 - j);
-		push(bytes, byte);
+		let chunk = substr(prefix, i, 8);
+		push(bytes, length(chunk) ? int(chunk, 2) << (8 - length(chunk)) : 0);
 	}
 	return arrtoip(bytes) + (length(prefix) < width ? '/' + length(prefix) : '');
 }
 
+// Stands for an omitted port qualifier: a typed one starts at 1.
+const ALL_PORTS = '0-65535';
+
 function port_ranges(ports) {
-	return ports ? map(split(ports, ','), (p) => {
+	return map(split(ports, ','), (p) => {
 		let bounds = split(p, '-');
 		return [+bounds[0], +(bounds[1] ?? bounds[0])];
-	}) : [[0, 65535]];
+	});
 }
 
+// Return the ports without the excluded ones: '' if none is left, the same text if none was cut.
 function subtract_ports(ports, excluded) {
-	for (let cut in excluded) {
-		let lo = cut[0], hi = cut[1];
-		let rest = [], changed = false;
-		for (let part in ports) {
+	if (excluded == ALL_PORTS) return '';
+	let left = port_ranges(ports), changed = false;
+	for (let cut in port_ranges(excluded)) {
+		let lo = cut[0], hi = cut[1], rest = [];
+		for (let part in left) {
 			let a = part[0], b = part[1];
 			if (hi < a || lo > b) { push(rest, part); continue; }
 			changed = true;
 			if (a < lo) push(rest, [a, lo - 1]);
 			if (hi < b) push(rest, [hi + 1, b]);
 		}
-		if (changed) ports = rest;
-		if (!length(ports)) break;
+		left = rest;
 	}
-	return ports;
+	return changed ? join(',', map(left, (r) => r[0] == r[1] ? '' + r[0] : r[0] + '-' + r[1])) : ports;
 }
 
+// One list per family and protocol of "<prefix bits> <ports>" texts. Sorted, a prefix
+// comes right before all prefixes inside it, because a space sorts before the digits.
 function add_address_shadow(shadows, row) {
-	let prefix = row.value ? address_prefix(row.value) : '', ports = port_ranges(row.ports);
-	for (let family in (row.family == 'any' ? ['ip', 'ip6'] : [row.family])) {
-		for (let proto in (row.proto ? [row.proto] : ['tcp', 'udp'])) {
-			let node = shadows[family + proto] ??= {};
-			for (let i = 0; i < length(prefix); i++) node = node[substr(prefix, i, 1)] ??= {};
-			node.ports ??= [];
-			push(node.ports, ...ports);
-		}
+	let entry = address_prefix(row.value) + ' ' + (row.ports || ALL_PORTS);
+	for (let proto in (row.proto ? [row.proto] : ['tcp', 'udp'])) push(shadows[row.family + proto] ??= [], entry);
+}
+
+// Cut list[lo] to list[hi - 1], the shadows inside bits, from the ports of prefix. Return the
+// ports left if they are the same for all of bits; else push address, ports pairs and return null.
+function unshadowed_prefix(out, list, lo, hi, bits, ports, prefix, family) {
+	let depth = length(bits);
+	for (; lo < hi && ports && ord(list[lo], depth) == 32; lo++) ports = subtract_ports(ports, substr(list[lo], depth + 1));
+	if (lo == hi || !ports) return ports;
+	let mid = lo, end = hi;
+	while (mid < end) {
+		let i = (mid + end) >> 1;
+		if (ord(list[i], depth) == 48) mid = i + 1; else end = i;
 	}
-}
-
-// Named rows read shadows only on their own prefix path (ancestors and
-// descendants): a shadow off every such path changes no rule.
-function address_paths(runs) {
-	let paths = {};
-	for (let run in runs) if (run.kind == 'ip' && !(run.target in RULE_WORDS)) for (let row in run.rows) {
-		let prefix = row.value ? address_prefix(row.value) : '';
-		for (let family in (row.family == 'any' ? ['ip', 'ip6'] : [row.family])) {
-			let node = paths[family] ??= {};
-			for (let i = 0; i < length(prefix); i++) node = node[substr(prefix, i, 1)] ??= {};
-			node.end = true;
-		}
+	if (depth < length(prefix)) {
+		let one = ord(prefix, depth) == 49;
+		return unshadowed_prefix(out, list, one ? mid : lo, one ? hi : mid, substr(prefix, 0, depth + 1), ports, prefix, family);
 	}
-	return paths;
-}
-
-function on_address_path(paths, row) {
-	let prefix = row.value ? address_prefix(row.value) : '';
-	for (let family in (row.family == 'any' ? ['ip', 'ip6'] : [row.family])) {
-		let node = paths[family];
-		for (let i = 0; node && !node.end && i < length(prefix); i++) node = node[substr(prefix, i, 1)];
-		if (node) return true;
+	let left = unshadowed_prefix(out, list, lo, mid, bits + '0', ports, prefix, family);
+	if (left) push(out, prefix_address(bits + '0', family), left);
+	let right = unshadowed_prefix(out, list, mid, hi, bits + '1', ports, prefix, family);
+	// Equal halves merge again, so shadows of other ports do not fragment a rule.
+	if (left != null && left == right) {
+		if (left) { pop(out); pop(out); }
+		return left;
 	}
-	return false;
+	if (right) push(out, prefix_address(bits + '1', family), right);
+	return null;
 }
 
-// Descend only prefixes containing shadows. Identical child port sets merge
-// again so irrelevant shadow ports do not fragment a rule.
-function unshadowed_prefix(node, ports) {
-	if (!node) return ports;
-	if (node.ports) ports = subtract_ports(ports, node.ports);
-	if (!length(ports) || !(node[0] || node[1])) return ports;
-	let left = unshadowed_prefix(node[0], ports);
-	let right = unshadowed_prefix(node[1], ports);
-	if (left == right || (type(left) == 'array' && type(right) == 'array' && sprintf('%J', left) == sprintf('%J', right))) return left;
-	return {left, right};
-}
-
-function emit_unshadowed(out, part, bits, prefix, ports, row, family, proto) {
-	if (type(part) == 'object') {
-		emit_unshadowed(out, part.left, bits + '0', prefix, ports, row, family, proto);
-		emit_unshadowed(out, part.right, bits + '1', prefix, ports, row, family, proto);
-	} else if (length(part)) {
-		let value = bits == prefix && row.value ? row.value : prefix_address(bits, family);
-		let ports_text = part == ports ? row.ports : join(',', map(part, (r) => r[0] == r[1] ? '' + r[0] : r[0] + '-' + r[1]));
-		push(out, {value, ports: ports_text, proto});
-	}
-}
-
+// Return the parts of a row outside the shadows by protocol, or null if no shadow cuts it.
 function unshadowed_address(shadows, row) {
-	if (!length(keys(shadows))) return [row];
-	let prefix = row.value ? address_prefix(row.value) : '', ports = port_ranges(row.ports), out = [], changed = false;
-	for (let family in (row.family == 'any' ? ['ip', 'ip6'] : [row.family])) {
-		for (let proto in (row.proto ? [row.proto] : ['tcp', 'udp'])) {
-			let node = shadows[family + proto], remaining = ports;
-			for (let i = 0; node && i < length(prefix) && length(remaining); i++) {
-				if (node.ports) remaining = subtract_ports(remaining, node.ports);
-				node = node[substr(prefix, i, 1)];
-			}
-			let ranges = length(remaining) ? unshadowed_prefix(node, remaining) : remaining;
-			if (ranges != ports) changed = true;
-			emit_unshadowed(out, ranges, prefix, prefix, ports, row, family, proto);
-		}
+	if (!length(shadows)) return null;
+	let prefix = address_prefix(row.value), ports = row.ports || ALL_PORTS, parts = {}, changed = false;
+	for (let proto in (row.proto ? [row.proto] : ['tcp', 'udp'])) {
+		let list = shadows[row.family + proto] ?? [], out = parts[proto] = [];
+		let left = unshadowed_prefix(out, list, 0, length(list), '', ports, prefix, row.family);
+		if (left) push(out, row.value, left);
+		if (left != ports) changed = true;
 	}
-	return changed ? out : [row];
+	return changed ? parts : null;
 }
 
 function address_route_rules(rows, shadows, ref, tag, nonpacket) {
 	let groups = {}, rules = [];
+	// shortcut: sorts again for each named run, 1 ms per 10,000 rows; keep the runs apart if many alternate.
+	for (let family, list in shadows) sort(list);
 	for (let row in rows) {
 		let parts = unshadowed_address(shadows, row);
-		if (!row.ports && !row.proto && !(length(parts) == 1 && parts[0] == row)) {
-			push(rules, {ip: row.value ? [row.value] : ['0.0.0.0/0', '::/0'], inboundTag: nonpacket});
-		}
-		for (let e in parts) {
-			let key = e.ports + ';' + e.proto;
-			let group = groups[key];
-			if (!group) {
-				let rule = {ip: []};
-				if (e.ports) rule.port = e.ports;
-				if (e.proto) rule.network = e.proto;
-				// Packet selectors must not be applied to Xray's own DNS queries.
-				if (e.ports || e.proto) rule.inboundTag = TPROXY_INS;
-				push(rules, rule);
-				group = groups[key] = {rule, seen: {}};
-			}
-			// A cache may contain an address wildcard scoped by port or transport.
-			for (let ip in (e.value ? [e.value] : ['0.0.0.0/0', '::/0'])) {
+		if (parts && !row.ports && !row.proto) push(rules, {ip: [row.value], inboundTag: nonpacket});
+		for (let proto, pairs in parts ?? {[row.proto]: [row.value, row.ports]}) {
+			for (let i = 0; i < length(pairs); i += 2) {
+				let ip = pairs[i], ports = pairs[i + 1] == ALL_PORTS ? '' : pairs[i + 1], key = ports + ';' + proto;
+				let group = groups[key];
+				if (!group) {
+					let rule = {ip: []};
+					if (ports) rule.port = ports;
+					if (proto) rule.network = proto;
+					// Packet selectors must not be applied to Xray's own DNS queries.
+					if (ports || proto) rule.inboundTag = TPROXY_INS;
+					push(rules, rule);
+					group = groups[key] = {rule, seen: {}};
+				}
 				if (group.seen[ip]) continue;
 				group.seen[ip] = true;
 				push(group.rule.ip, ip);
@@ -1175,12 +1213,18 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 	let text = params.rules_file ? api.readfile(params.rules_file) : null;
 	let missing = [];
 	let entries = parse_rules(text, found.tags);
+	// Lines missing from the config, by number: the result of a save names them (lists_apply).
+	let skips = {}, skip = (e, code) => { skips['' + e.line] ??= [code, e.text]; };
 	if (params.direct_only) entries = filter(entries, (e) => e.target == 'direct');
 	// Skip before reading list sites, so skipped ones do not use up the row bound.
 	let skip_direct = !direct && length(filter(entries, (e) => !e.error && e.target == 'direct'));
 	if (skip_direct) {
 		profile_record(profile, 'skip-direct', 1);
-		entries = filter(entries, (e) => e.error || e.target != 'direct');
+		entries = filter(entries, (e) => {
+			if (e.error || e.target != 'direct') return true;
+			skip(e, 'direct_missing');
+			return false;
+		});
 	}
 	let servers = cfg.dns?.servers ?? [], skipped = [];
 	skip_untagged_sites(entries, filter(['direct', 'proxy'], (kind) => !dns_routes(servers)[kind]));
@@ -1192,28 +1236,43 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 	// UX 4.2: sniffing must recognize direct sites in core. Fake-IP answers
 	// these names with real addresses, so they never reach the core.
 	let recognizes = core_fake || length(filter(split(sniff, ','), (s) => s in ['http', 'tls', 'quic'])) > 0;
+	let limited = false;
 	let runs = group_rule_runs(entries, (e) => {
 		if (e.error == 'unknown_target') {
+			skip(e, 'rules_target_missing');
 			if (!(e.target in missing)) push(missing, e.target);
 		} else if (e.error == 'site_tags') {
 			let kind = e.target == 'direct' ? 'direct' : 'proxy';
+			skip(e, 'rules_' + kind + '_tags');
 			if (!(kind in skipped)) push(skipped, kind);
 		} else if (e.error == 'list_sites_core') {
+			skip(e, 'rules_list_sites_core');
 			warn_code(profile, 'rules_list_sites_core', 'My rules: line %s: the sites of this list are skipped; for sites with ports or a protocol, add direct or a named target', e.line);
 		} else if (e.error == 'list_include') {
 			let host = match(e.value, /^https?:\/\/([^\/?#]*@)?(\[[^\]]*\]|[^\/?#:]*)/)?.[2];
 			warn_code(profile, 'rules_list_include', 'The list on line %s (%s) refers to other lists (include:). They are not read, so the list is incomplete.', e.line, trim(host, '[]'));
-		} else warn_code(profile, 'rule_ignored', 'My rules: line %s "%s" ignored', e.line, e.text);
-	}, () => warn_code(profile, 'rules_limit', 'My rules has more than %s sites, the rest is ignored', FAKE_LIMIT));
+		} else {
+			skip(e, 'rule_ignored');
+			warn_code(profile, 'rule_ignored', 'My rules: line %s "%s" ignored', e.line, e.text);
+		}
+	}, (e) => {
+		skip(e, 'rules_limit');
+		if (!limited) warn_code(profile, 'rules_limit', 'My rules has more than %s sites, the rest is ignored', FAKE_LIMIT);
+		limited = true;
+	});
 	let no_sniffing = !fake_ip && !recognizes && length(filter(runs, direct_sites)) > 0;
-	if (no_sniffing) runs = filter(runs, (r) => !direct_sites(r));
+	if (no_sniffing) runs = filter(runs, (r) => {
+		if (!direct_sites(r)) return true;
+		for (let e in r.items) skip(e, 'direct_no_sniffing');
+		return false;
+	});
 	if (length(missing)) warn_code(profile, 'rules_target_missing', 'My rules: the targets %s cannot be used, their lines are skipped; use a server or group from the subscription, or direct', join(', ', missing));
 	// rule_packet_addresses repeats the skip; without xwrt-direct no direct line is left here.
 	for (let kind in skipped) profile_record(profile, 'skip-sites', kind);
 	if ('direct' in skipped)
-		warn_code(profile, 'rules_direct_tags', 'Sites and IP addresses: direct lines for sites are skipped: the configuration has no %s.', 'xwrt-dns-to-direct');
+		warn_code(profile, 'rules_direct_tags', 'Sites and IP addresses: direct lines for sites are skipped: the configuration has no xwrt-dns-to-direct.');
 	if ('proxy' in skipped)
-		warn_code(profile, 'rules_proxy_tags', 'Sites and IP addresses: lines that send sites to a server or group are skipped: the configuration has no %s.', 'xwrt-dns-to-proxy');
+		warn_code(profile, 'rules_proxy_tags', 'Sites and IP addresses: lines that send sites to a server or group are skipped: the configuration has no xwrt-dns-to-proxy.');
 	let bootstrap = router_dns(cfg, params, profile);
 	if (!direct && (skip_direct || params.mode == 'fake-ip' || length(filter(servers, is_fakedns))))
 		warn_code(profile, 'direct_missing', 'The configuration has no xwrt-direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists.');
@@ -1234,6 +1293,8 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 		if (run.rejected && !run.oversized) {
 			profile_record(profile, 'rules-sniff-skipped-target', run.target);
 			warn_code(profile, 'rules_sniff_override', 'My rules: qualified named address selectors incompatible with sniffing are skipped');
+			for (let e in run.items)
+				if ((e.kind != 'url' || e.addresses) && sniff_overrides(sniffing, e)) skip(e, 'rules_sniff_override');
 		}
 		run.rows = filter(run.rows, (row) => {
 			let key = selector_text(row);
@@ -1243,7 +1304,7 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 		});
 	}
 	let dns = [], rules = [], direct_count = 0, fake_count = 0;
-	let nonpacket, named_paths = ordered ? address_paths(runs) : null;
+	let nonpacket;
 	for (let i, run in runs) {
 		let values = map(run.items, (e) => e.value), tag = sprintf('xraywrt-rule-%d', i + 1), ref;
 		if (run.target == 'direct') ref = {outboundTag: direct.tag};
@@ -1271,9 +1332,11 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 			if (resolver != null) push(dns, {...dns_copy(resolver, values), finalQuery: true});
 			if (run.target != 'core') push(rules, {domain: values, ...ref, ruleTag: tag});
 		} else if (run.target in RULE_WORDS) {
-			if (ordered) for (let row in run.rows) if (on_address_path(named_paths, row)) add_address_shadow(shadows, row);
+			// Only a later named run reads the shadows.
+			if (ordered && i < last_named) for (let row in run.rows) add_address_shadow(shadows, row);
 		} else if (run.oversized) {
 			// A list that grew must not stop the start: skip the rule, tell Home.
+			for (let e in run.items) skip(e, 'rules_too_large');
 			warn_code(profile, 'rules_too_large', 'My rules: the rule "%s" has more than %s addresses and is skipped', run.target, RULE_IPS_LIMIT);
 		} else {
 			// Before router_inbounds: the router's packet inbounds are not in the list.
@@ -1282,6 +1345,9 @@ function own_rules(cfg, params, api, profile, sniffing, sniff, direct) {
 		}
 	}
 	profile_record(profile, 'direct-domains', direct_count);
+	let numbers = sort(map(keys(skips), (n) => +n));
+	if (length(numbers)) profile_record(profile, 'skipped-rules', sprintf('%J', {count: length(numbers),
+		rows: map(slice(numbers, 0, 5), (n) => ({line: n, code: skips['' + n][0], text: profile_field(skips['' + n][1], 200)}))}));
 	return {dns, rules, fake_count, bootstrap};
 }
 
@@ -1320,40 +1386,30 @@ function router_fakedns(cfg, params, own, profile) {
 	return uniq([...ranges.ip, ...ranges.ip6]);
 }
 
-function geo_file(f) {
-	if (type(f) != 'string' || !match(f, /^[A-Za-z0-9_][A-Za-z0-9._-]*\.dat$/))
-		invalid(sprintf('geodata file "%s" is invalid', f ?? ''));
-	return f;
-}
-
-function geo_walk(v, refs) {
+// Fields the core reads as a list of geodata rules, by the object or array that holds
+// them, in lowercase (the core ignores key case). One string there is a comma-separated list.
+const GEO_LISTS = {
+	rules: ['domain', 'domains', 'ip', 'source', 'sourceip', 'localip'],
+	servers: ['domains', 'expectedips', 'expectips', 'unexpectedips'],
+	sniffing: ['domainsexcluded', 'ipsexcluded'],
+	finalrules: ['ip'],
+	firewall: ['ip']
+};
+// Rules elsewhere in inbounds and outbounds (finalmask filters, REALITY fallback): split only
+// forceFallbackIps, whose type in the core is not known; a missed reference is worse than an extra one.
+const GEO_KEYS = ['ip', 'domain', 'blockedsourceips', 'allowedsourceips'];
+function geo_fields(v, refs, parent) {
 	if (type(v) == 'array') {
-		for (let x in v) geo_walk(x, refs);
+		for (let x in v) geo_fields(x, refs, parent);
 	} else if (type(v) == 'object') {
-		for (let k, x in v) geo_walk(x, refs);
-	} else if (type(v) == 'string') {
-		// Prefix test first: every site of My rules comes here up to three times.
-		let p = substr(v, 0, 4);
-		if (p != 'geos' && p != 'geoi' && p != 'ext:') return;
-		let m = match(v, /^(geosite|geoip):/), f = m ? m[1] + '.dat' : null;
-		if (!f && (m = match(v, /^ext:(.*):[^:]*$/))) f = geo_file(m[1]);
-		if (f && !(f in refs)) push(refs, f);
+		for (let k, x in v) {
+			k = lc(k);
+			if (k in GEO_LISTS[parent] || k == 'forcefallbackips') geo_walk(type(x) == 'string' ? split(x, ',') : x, refs);
+			else if (k in GEO_KEYS) geo_walk(x, refs);
+			else if (!(k in DATA_KEYS)) geo_fields(x, refs, k);
+		}
 	}
 }
-
-// Keys of inbounds and outbounds whose values ferrum resolves as geodata rules: sniffing
-// exclusions, freedom firewall, dns outbound rules, finalmask filters, REALITY fallback.
-const GEO_KEYS = ['ip', 'domain', 'domainsExcluded', 'ipsExcluded', 'blockedSourceIPs', 'allowedSourceIPs', 'forceFallbackIps'];
-function geo_fields(v, refs) {
-	if (type(v) == 'array') {
-		for (let x in v) geo_fields(x, refs);
-	} else if (type(v) == 'object') {
-		for (let k, x in v)
-			if (k in GEO_KEYS) geo_walk(x, refs);
-			else geo_fields(x, refs);
-	}
-}
-
 
 function geodata_user_assets(cfg, params, profile) {
 	let entries = params.geodata_asset ?? [], own_names = [];
@@ -1387,11 +1443,10 @@ function geodata_user_assets(cfg, params, profile) {
 // assets and every file that the config refers to.
 function geodata_files(cfg) {
 	let refs = [];
-	geo_walk(cfg.routing, refs);
-	geo_walk(cfg.dns, refs);
+	geo_fields(cfg.routing?.rules, refs, 'rules');
+	geo_fields(cfg.dns?.servers, refs, 'servers');
 	// The core compiles each dns.hosts key as a domain rule.
 	if (type(cfg.dns?.hosts) == 'object') geo_walk(keys(cfg.dns.hosts), refs);
-	// Not geo_walk: a password or path there may look like ext:a:b.
 	geo_fields(cfg.inbounds, refs);
 	geo_fields(cfg.outbounds, refs);
 	return sort(refs);
@@ -1423,7 +1478,7 @@ function provider_locks(cfg, set, params, profile) {
 	for (let key in arr(cfg.xraywrt?.locked)) {
 		// Locks name the setting: snake_case, `-` reads as `_`.
 		if (type(key) == 'string') key = replace(key, /-/g, '_');
-		if (key in ['mode', 'dns_hijack', 'disable_quic', 'block_client_ipv6', 'discord_voice', 'lists_interval']) {
+		if (key in ['mode', 'lists_interval'] || (key != 'hide_config' && key in values(BOOL_KEYS))) {
 			if (set[key] == null) continue;
 			if (key == 'mode') params.mode_override = false;
 		} else if (key == 'core_log_level') {
@@ -1457,7 +1512,7 @@ function generate(text, params, api) {
 	profile_record(profile, 'mode', params.mode);
 	profile_record(profile, 'mode-source', mode_source);
 	let sniffing = provider_sniffing(cfg);
-	let sniff = sniffing?.enabled == true ? join(',', sniff_types(sniffing)) : '';
+	let sniff = sniffing?.enabled == true ? join(',', uniq(sniff_types(sniffing))) : '';
 	profile_record(profile, 'sniff', (sniff || '0'));
 	if (!sniff && length(filter(arr(cfg.routing?.rules), (r) => r?.domain != null)))
 		warn_code(profile, 'provider_no_sniffing', 'the provider config has no sniffing: domain rules see only IP addresses');
@@ -1498,11 +1553,12 @@ function config_hidden(text, want, api) {
 	return false;
 }
 
-// Spec 5.3: `remarks` of the profiles of an array source (object: none).
+// Spec 5.3: names of the profiles of an array source (object: none). A name with
+// control bytes is not offered: UCI output would read a newline in it as another setting.
 function profiles(text, api) {
 	let src = load_source(text, api.parse);
 	if (!src.array || profile_named(src, pinned_name(src))) return [];
-	return map(filter(src.list, (c) => type(c) == 'object' && type(c.remarks) == 'string' && c.remarks != ''), (c) => c.remarks);
+	return filter(profile_names(src.list), (name) => type(name) == 'string' && name != '' && !has_control(name));
 }
 
 function equal_config(a, b) {

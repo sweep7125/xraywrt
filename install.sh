@@ -18,6 +18,8 @@ RELEASE_URL="${XRAYWRT_RELEASE_URL:-}"
 CHANNEL=stable
 # The updater's state (constants.sh): its "published" is the replay floor of its "channel".
 UPDATE_STATE="/etc/xraywrt/update.json"
+# The package's preinst creates it (constants.sh).
+SKIP_START_FILE="/tmp/xraywrt.skip-start"
 # GITHUB_PROXIES of constants.sh (spec 4.1); not for an XRAYWRT_RELEASE_URL mirror.
 GITHUB_PROXIES="gh-proxy.com ghproxy.net"
 [ -z "$RELEASE_URL" ] || GITHUB_PROXIES=""
@@ -87,22 +89,27 @@ pkg_version() {
 	awk -v p="P:$1" '$0 == p { f = 1 } f && /^V:/ { print substr($0, 3); exit } /^$/ { f = 0 }' /lib/apk/db/installed
 }
 
+# --wait: a short database lock of another apk (LuCI's package page, cron) must not fail a change.
 # pkg_install_file <path>...: a downloaded package file (apk needs --allow-untrusted).
+# With the network, apk first asks every repository for its index, minutes when none answers:
+# use it only when a dependency is missing.
 pkg_install_file() {
-	apk add --allow-untrusted "$@"
+	set -- --allow-untrusted "$@"
+	if apk add --simulate --no-network "$@" >/dev/null 2>&1; then set -- --no-network "$@"; fi
+	apk add --wait 60 "$@"
 }
 
 # pkg_install <name>...: packages from the configured feeds.
 pkg_install() {
-	apk add "$@"
+	apk add --wait 60 "$@"
 }
 
 pkg_remove() {
-	apk del "$@"
+	apk del --wait 60 "$@"
 }
 
 pkg_update() {
-	apk update
+	apk update --wait 60
 }
 
 # dep_installed <name>: nftables is satisfied by either variant.
@@ -201,7 +208,7 @@ download_file() {
 
 	shift 2
 	case "$url" in https://*) set -- --proto =https --proto-redir =https "$@" ;; esac
-	curl -fsSLg --retry 3 --connect-timeout 15 --max-time 300 "$@" -o "$out" "$url"
+	curl -fsSLg --connect-timeout 15 --max-time 300 "$@" -o "$out" "$url"
 }
 
 # write_keys <dir>: the usign public keys of rootfs/usr/share/xraywrt/keys,
@@ -271,8 +278,8 @@ manifest_fetch() {
 	for url in $(manifest_sources); do
 		n=$((n + 1))
 		[ "$n" != 2 ] || [ "$best" = 0 ] || break
-		download_file "$url" "$file" --max-filesize 65536 --retry 0 --max-time 10 || continue
-		download_file "$url.sig" "$file.sig" --max-filesize 4096 --retry 0 --max-time 10 || continue
+		download_file "$url" "$file" --max-filesize 65536 --max-time 10 || continue
+		download_file "$url.sig" "$file.sig" --max-filesize 4096 --max-time 10 || continue
 		usign -V -q -m "$file" -x "$file.sig" -P "$keys" </dev/null || continue
 		manifest_plan "$file" "$1" >"$file.plan" 2>>"$WORK/rejected" || continue
 		published="$(sed -n 1p "$file.plan")"
@@ -301,23 +308,28 @@ asset_routes() {
 }
 
 # fetch_asset <out> <sha256> <url>...: every body must match the manifest
-# sha256; only mismatching bodies abort; returns 1 when no route served the file.
+# sha256; a mismatching body without a good one aborts; returns 1 when no route served the file.
+# The routes get a second round: a short network failure must not end the installation.
 fetch_asset() {
-	local out="$1" want="$2" name="${3##*/}" route="" host="" bad=0
+	local out="$1" want="$2" name="${3##*/}" round="" route="" host="" bad=0
 
 	shift 2
-	for route in $(asset_routes "$@"); do
-		host="${route#*://}"
-		host="${host%%/*}"
-		download_file "$route" "$out" || continue
-		if [ "$(sha256sum "$out" | awk '{ print $1 }')" = "$want" ]; then
-			# A mirror is the only route: nothing to name.
-			[ "$route" = "$1" ] || [ -n "$RELEASE_URL" ] || log "Downloaded $name via $host"
-			return 0
-		fi
-		rm -f "$out"
-		bad=1
-		warn "sha256 mismatch for $name from ${host:-$route}"
+	for round in 1 2; do
+		# As long as curl's own retries spanned on three routes (3 x 7 s).
+		[ "$round" = 1 ] || sleep 20
+		for route in $(asset_routes "$@"); do
+			host="${route#*://}"
+			host="${host%%/*}"
+			download_file "$route" "$out" --max-filesize 4194304 || continue
+			if [ "$(sha256sum "$out" | awk '{ print $1 }')" = "$want" ]; then
+				# A mirror is the only route: nothing to name.
+				[ "$route" = "$1" ] || [ -n "$RELEASE_URL" ] || log "Downloaded $name via $host"
+				return 0
+			fi
+			rm -f "$out"
+			bad=1
+			warn "sha256 mismatch for $name from ${host:-$route}"
+		done
 	done
 	[ "$bad" = 0 ] || die "sha256 mismatch for $name; XrayWRT was not installed or updated"
 	return 1
@@ -370,7 +382,14 @@ install_packages() {
 	# A failing apk add (postinst) can leave the new app installed: keep its channel.
 	OLD_CHANNEL=""
 	log "Installing $version..."
-	pkg_install_file "$WORK/$PKG.$EXT" >/dev/null || die "package installation failed"
+	# Ctrl+C or a lost SSH session must not leave the marker behind.
+	trap '' HUP INT TERM
+	pkg_install_file "$WORK/$PKG.$EXT" >/dev/null || {
+		# preinst armed the marker for a postinst that did not run.
+		rm -f "$SKIP_START_FILE"
+		die "package installation failed"
+	}
+	trap - HUP INT TERM
 	if [ "$with_ru" = 1 ]; then
 		pkg_install_file "$WORK/$I18N_PKG.$EXT" >/dev/null || err "Russian translation failed to install"
 	elif [ "$lang" != ru ] && pkg_installed "$I18N_PKG"; then
@@ -445,7 +464,7 @@ do_install() {
 		result="$("$XRAYWRT_BIN" core-update)" || {
 			reason="$(printf '%s' "$result" | xraywrt-json get error empty 2>/dev/null)" || reason=""
 			case "$reason" in
-			*"[E:core_arch|"* | *" has no releases "*)
+			*"[E:core_arch|"*)
 				# Spec 12: the package stays, the service stays disabled.
 				log ""
 				log "XrayWRT is installed, but the core is not available for this router."
@@ -462,7 +481,7 @@ do_install() {
 	log ""
 	if [ "$fresh" = 1 ]; then
 		/etc/init.d/xraywrt enable
-		log "XrayWRT is installed. Open LuCI → Services → XrayWRT and connect your subscription."
+		log "XrayWRT is installed. Open your router’s settings page in a browser, then Services → XrayWRT, and connect your subscription."
 	else
 		after="$(pkg_version "$PKG")"
 		if [ "$APP_KEPT" = 1 ]; then

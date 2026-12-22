@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.2.5
+
+- Upgrading from 0.1.10 or 0.2.0 no longer sends traffic of your devices past the VPN for several seconds. In our tests the interruption during such an upgrade also became shorter: about 3 to 4 seconds instead of 8 to 10.
+- After Stop and Start, DNS queries of devices that kept an old connection open go through XrayWRT again. Before, they could keep going directly.
+- After a rule change, connections that were already open follow the new rule also with flow offloading on. Before, they could stay direct as long as they were open.
+- UDP connections that were quiet for about a minute (games, calls) stay in the VPN when the server is the first to send again. Before, the replies of the device could go directly.
+- When a network restart removes the route XrayWRT needs, XrayWRT puts it back by itself, and packets already marked for the VPN are blocked meanwhile instead of leaving directly. A few UDP packets can still go directly during a network restart.
+- Stop also ends a start or a rule database download that is still running, and the last press of Stop or Start wins.
+- Home says whether traffic goes through the VPN, goes directly or is blocked, and offers Stop whenever traffic does not go directly.
+- When the core stops during a long download of a rule database, it is started again without waiting for the download. Before, XrayWRT could stop the new, working core again and again until the download ended.
+- Start while XrayWRT is already running applies the saved settings. Before, it could replace the configuration under the running core.
+- When the router's storage is full, the XrayWRT pages refuse to save instead of losing all settings.
+- When saved settings cannot be used, Home and Rules show the reason and what to do. An update of the app waits until they work.
+- When the core stops or does not become ready, Home explains it in plain words, in Russian too.
+- A failed core update keeps or restores the working core and starts the service again.
+- Updates wait up to a minute when another package installation is running on the router, and then say so instead of leaving the service stopped.
+- The check for updates no longer runs only at night: a router that has never checked does it within the hour, and one without a successful check for two days catches up in any hour, at most once a day.
+- A missing or damaged core is installed again within the hour, not only at night. If that fails, it is tried again once a day.
+- The switch "Get beta versions" is now on Advanced → Router; the channel choice on the Updates page is gone. Turning it off installs nothing and never downgrades.
+- A power loss while XrayWRT saves its update records no longer blocks later updates.
+- If the links of rule databases change while the files are being downloaded, nothing is replaced and the page asks you to start the update again.
+- The Updates page marks rule databases that the core could not check yet as "Available, not checked".
+- A rule in Sites and IP addresses that needs a rule database which is not on the router is refused, and the message names the line and the file. Upload the file on the Updates page first, or remove the line.
+- A downloaded list that has content but no usable line (for example an error page) is refused, now also on the first download. If there is a previous copy, it is kept.
+- When a list cannot be updated, the message names its host and the reason.
+- After saving Sites and IP addresses, the page names the lines that are not used and says why.
+- Many single addresses with `direct` followed by a rule with a port need much less memory: 19 MB instead of 210 MB for 3,000 scattered addresses in our test.
+- When a subscription has several servers with the same name, the later ones get " (2)", " (3)", so each of them can be chosen.
+- A subscription whose servers use only protocols that XrayWRT does not support is refused with a message that names the protocols.
+- Rule databases are also found in rules that exclude them (`!geoip:`) or list several values in one line, so they are downloaded, checked and kept like the others.
+- A restored backup with the settings of an older version is converted when the service starts.
+- Home, Updates and Help open faster with long lists of your own: reading the status took 24 ms instead of 231 ms with 10,000 lines in our test.
+- The downloadable report no longer counts the rows of the address lists.
+- Validate on the configuration page runs in the background, so a slow check no longer ends with a timeout in the browser.
+- The first press of Save in Sites and IP addresses is no longer lost when a note appears under the field.
+- Many messages and hints are written in plainer words, in English and in Russian.
+- The installer waits up to a minute for another package installation, and after a short network failure it tries all download sources a second time.
+- When a file is not found (404) at every source, the installer reports it about 20 seconds later than before, because of this second try.
+
 ## 0.2.4
 
 - Beta updates last until the next stable release: then the router returns to stable updates by itself. Beta is turned on only with the install command (`XRAYWRT_CHANNEL=beta`); the Updates page only offers the way back to Stable.

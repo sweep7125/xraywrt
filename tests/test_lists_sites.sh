@@ -111,6 +111,46 @@ for body in "${bodies[@]}"; do
 done
 pass 'error pages and foreign formats keep the cache'
 
+# Without an earlier copy (or with an empty one of an old version) the same bodies are refused too, and the
+# error says why. The list stays due, so a repaired link needs no forced update.
+first=https://lists.example.com/first.txt
+first_cache="$(lists_cache_file "$first")"
+refused() {
+	if lists_update_remote 0 "$first" >"$tmpdir/out" 2>"$tmpdir/err"; then fail "refused as a first download: $1"; fi
+	assert_eq unchanged "$(cat "$tmpdir/out")" "nothing changed: $1"
+	assert_file_contains "$tmpdir/err" 'Failed to update 1 of 1 remote lists: Remote list has no valid entries, not used: lists.example.com' "the error says why: $1"
+	assert_false "no copy is stored: $1" test -s "$first_cache"
+}
+printf '%s\n%s core\n' "$first" "$url" >"$RULES_FILE"
+for body in "${bodies[@]}" $'\r\n<html><body>Log in</body></html>\r' '[]' 'include:other-list'; do
+	printf '%s\n' "$body" >"$tmpdir/body"
+	refused "${body%%$'\n'*}"
+done
+printf '\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x4b\x4c\x4a\x06\x00\xc2\x41\x24\x35\x03\x00\x00\x00' >"$tmpdir/body"
+refused 'a gzip file'
+printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06' >"$tmpdir/body"
+refused 'a picture'
+: >"$first_cache"
+printf '<html>error</html>\n' >"$tmpdir/body"
+if lists_update_remote 1 "$first" >/dev/null 2>&1; then fail 'an empty copy of an old version must not hide an error page'; fi
+pass 'error pages are refused as a first download'
+
+# An honest list that is empty or holds only comments is accepted when there is nothing to lose.
+for body in '' $'\n\n' '# nothing here yet' $'# a\r\n\r\n  # b\r' $'\xef\xbb\xbf# comment after a byte order mark'; do
+	rm -f "$first_cache"
+	printf '%s\n' "$body" >"$tmpdir/body"
+	assert_eq changed "$(lists_update_remote 0 "$first")" "an empty list is accepted: ${body%%$'\n'*}"
+	assert_eq '' "$(cat "$first_cache")" "it has no rows: ${body%%$'\n'*}"
+	assert_eq unchanged "$(lists_update_remote 0 "$first")" 'and is not due again'
+done
+# One valid row is enough: such a file is still a list.
+rm -f "$first_cache"
+printf '<html>\nads.example.com\n</html>\n' >"$tmpdir/body"
+assert_eq changed "$(lists_update_remote 0 "$first")" 'a file with one valid row is accepted'
+assert_eq domain:ads.example.com "$(cat "$first_cache")" 'only the valid row is stored'
+printf '%s proxy\n' "$url" >"$RULES_FILE"
+pass 'honest empty lists are accepted'
+
 # Provider lists stay addresses: their sites are dropped, a body of sites alone keeps the cache.
 provider=https://provider.example/ips.txt
 printf 'has proxy-ips\nproxy-ip %s\n' "$provider" >>"$PROFILE_FILE"
@@ -129,9 +169,9 @@ pass 'provider lists stay addresses'
 	assert_eq "$url" "$(lists_rules_urls)" 'locked rules: only the direct link'
 	printf 'locked.example\n' >"$tmpdir/body"
 	lists_update_remote 1 "$url
-https://lists.example.com/hidden.txt" >/dev/null
+https://lists.example.com/hidden.txt" >/dev/null 2>&1 || :
 	assert_eq 'domain:locked.example' "$(cat "$cache")" 'a direct link keeps its sites'
-	assert_eq '' "$(cat "$(lists_cache_file https://lists.example.com/hidden.txt)")" 'a hidden link takes no sites'
+	assert_false 'a hidden link takes no sites' test -s "$(lists_cache_file https://lists.example.com/hidden.txt)"
 )
 pass 'locked rules: sites only from direct links'
 
@@ -182,7 +222,7 @@ if [ "$XRAY_TEST_BIN" != true ]; then
 	before="$(cat "$cache")"
 	printf 'new.example\nregexp:(broken\n' >"$tmpdir/body"
 	if lists_update_remote 1 "$url" >/dev/null 2>"$tmpdir/err"; then fail 'a broken regexp must fail the list'; fi
-	assert_file_contains "$tmpdir/err" 'Remote list not used, the core does not accept a regexp in it, previous copy kept: lists.example.com' 'the failure names the list'
+	assert_file_contains "$tmpdir/err" 'Remote list not used, the core does not accept a regexp in it: lists.example.com [E:lists_regexp|1|1|lists.example.com]' 'the failure names the list'
 	assert_file_contains "$tmpdir/err" 'Failed to update 1 of 1 remote lists' 'the list counts as failed'
 	assert_eq "$before" "$(cat "$cache")" 'a broken regexp keeps the previous copy'
 	assert_false 'the check config is removed' compgen -G "$PKG_TMP_DIR/list-regexp.*"
@@ -193,11 +233,11 @@ printf '#!/bin/sh\nkill -9 $$\n' >"$XRAY_BIN"
 chmod +x "$XRAY_BIN"
 printf 'new.example\nregexp:^b$\n' >"$tmpdir/body"
 if lists_update_remote 1 "$url" >/dev/null 2>"$tmpdir/err"; then fail 'a killed check must fail the list'; fi
-assert_file_contains "$tmpdir/err" 'Remote list not used, not enough memory to check its regexp rows, previous copy kept: lists.example.com' 'a killed check blames memory'
+assert_file_contains "$tmpdir/err" 'Remote list not used, not enough memory to check its regexp rows: lists.example.com [E:lists_unread|1|1|lists.example.com]' 'a killed check blames memory'
 rm "$XRAY_BIN"
 printf 'new.example\nregexp:^b$\n' >"$tmpdir/body"
 if lists_update_remote 1 "$url" >/dev/null 2>"$tmpdir/err"; then fail 'regexp rows need the core'; fi
-assert_file_contains "$tmpdir/err" 'Remote list not used, the core is missing to check its regexp rows, previous copy kept: lists.example.com' 'a missing core refuses regexp rows'
+assert_file_contains "$tmpdir/err" 'Remote list not used, the core is missing to check its regexp rows: lists.example.com [E:lists_core_missing|1|1|lists.example.com]' 'a missing core refuses regexp rows'
 printf 'new.example\n' >"$tmpdir/body"
 assert_eq changed "$(lists_update_remote 1 "$url")" 'a list without regexp rows needs no core'
 mv "$tmpdir/xray.off" "$XRAY_BIN"
@@ -246,7 +286,7 @@ printf 'other.example\n' >"$tmpdir/body"
 	lists_site_rows() { return 1; }
 	if lists_update_remote 1 "$url" >/dev/null 2>"$tmpdir/err"; then fail 'a failed site step must fail the list'; fi
 )
-assert_file_contains "$tmpdir/err" 'Remote list not used, its sites could not be read, previous copy kept: lists.example.com' 'the failure names the list'
+assert_file_contains "$tmpdir/err" 'Remote list not used, its sites could not be read: lists.example.com [E:lists_unread|1|1|lists.example.com]' 'the failure names the list'
 assert_file_contains "$tmpdir/err" 'Failed to update 1 of 1 remote lists' 'the list counts as failed'
 assert_eq "$before" "$(cat "$cache")" 'a failed site step keeps the previous copy'
 pass 'a failed site step keeps the cache'

@@ -425,6 +425,39 @@ assert_eq 10.2.3.4 "$(cat "$SRC_LIST_FILE")" 'device lists untouched by rules'
  lists_apply - "$tmpdir/none" - >/dev/null 2>&1 || :
 )
 assert_eq $'reload\nnft' "$(cat "$tmpdir/fake-reload.log")" 'a changed My rules regenerates the running core; an unchanged one only the firewall'
+# A save of My rules names the lines the new config skipped; that is no failure of the save.
+(
+ service_ready() { return 0; }
+ lists_update_remote() { :; }
+ nft_apply_if_ready() { :; }
+ service_reload() { [ "$reload" = ok ] || return 1; printf 'profile-schema 1\nrules-target proxy\n%s\n' "$record" >"$PROFILE_FILE"; }
+ reload=ok record='skipped-rules { "count": 1, "rows": [ { "line": 1, "code": "rules_direct_tags", "text": "a.test direct" } ] }'
+ printf 'a.test direct\n' >"$upload"
+ assert_eq '{"changed":true,"apply_status":"applied","skipped":{"count":1,"rows":[{"line":1,"code":"rules_direct_tags","text":"a.test direct"}]}}' \
+  "$(lists_apply "$upload" - - | jq -c '{changed,apply_status,skipped}')" 'the result names skipped lines'
+ reload=fail
+ printf 'b.test direct\n' >"$upload"
+ assert_eq '["partial",false]' "$(lists_apply "$upload" - - 2>/dev/null | jq -c '[.apply_status,has("skipped")]')" 'a failed reload names no line of an old profile'
+ # Rejected settings leave the core running: the reason is shown, not the advice to restart.
+ service_reload() { printf '%s\n' 'Not in use [E:apply_rejected]' 'failed to load geosite: NOSUCH' 'Xray rejected the configuration [E:config_rejected]' >"$APPLY_WARNING_FILE"; return 1; }
+ printf 'd.test direct\n' >"$upload"
+ lists_apply "$upload" - - >"$tmpdir/rejected.json" 2>/dev/null
+ assert_eq '["apply_rejected",null,"config_rejected"]' "$(jq -c '[.warnings[] | (capture("\\[E:(?<c>[a-z_]+)") // {c: null}).c]' "$tmpdir/rejected.json")" 'the reason replaces the general text'
+ assert_file_contains "$tmpdir/rejected.json" 'NOSUCH' 'the words of the core are kept'
+ # Saving the same lines again retries what is not in use yet.
+ service_reload() { echo again >>"$tmpdir/retry"; rm "$APPLY_WARNING_FILE"; }
+ printf 'd.test direct\n' >"$upload"
+ lists_apply "$upload" - - >/dev/null
+ assert_eq again "$(cat "$tmpdir/retry")" 'the same rules are applied again after a failure'
+ # Accepted settings that could not be published keep the general text.
+ service_reload() { atomic_write "$APPLY_WARNING_FILE" "$(apply_partial_message)"; return 1; }
+ printf 'e.test direct\n' >"$upload"
+ assert_eq 1 "$(lists_apply "$upload" - - 2>/dev/null | jq '[.warnings[] | select(contains("[E:apply_partial]"))] | length')" 'a failed publish keeps the restart advice'
+ service_reload() { printf 'profile-schema 1\nrules-target proxy\n%s\n' "$record" >"$PROFILE_FILE"; }
+ reload=ok record=''
+ printf 'c.test direct\n' >"$upload"
+ assert_eq false "$(lists_apply "$upload" - - | jq -c 'has("skipped")')" 'nothing skipped, no field'
+)
 awk 'BEGIN { for (i=0;i<70000;i++) print "example.com core" }' >"$upload"
 assert_false 'oversize rules rejected' lists_apply "$upload" - - 2>"$tmpdir/rules.err"
 assert_file_contains "$tmpdir/rules.err" 'List rules is larger than 1 MiB.' 'rules size error'
@@ -437,6 +470,21 @@ assert_false 'apply-lists rejects foreign path' lists_apply "$victim" - - 2>/dev
 assert_true 'rejected path is not deleted' test -f "$victim"
 rm -f "$victim"
 pass 'partial apply and own size'
+
+# Power loss: the staged lists are on flash before the renames; one sync for all of them, none without a change.
+(
+ sync() { echo "sync $(cat "$RULES_FILE") $(cat "$RULES_FILE".new.*) $(cat "$SRC_LIST_FILE".new.*)" >>"$tmpdir/syncs"; }
+ : >"$tmpdir/syncs"
+ printf '8.8.4.4 core\n' >"$RULES_FILE"
+ printf '1.0.0.1 core\n' >"$upload.r"
+ printf '10.9.8.7\n' >"$upload"
+ cp "$upload.r" "$upload.r2"; cp "$upload" "$upload.s2"
+ lists_apply "$upload.r" "$upload" - >/dev/null
+ assert_eq 'sync 8.8.4.4 core 1.0.0.1 core 10.9.8.7' "$(cat "$tmpdir/syncs")" 'one sync before both renames'
+ lists_apply "$upload.r2" "$upload.s2" - >/dev/null
+ assert_eq 1 "$(wc -l <"$tmpdir/syncs")" 'unchanged lists need no sync'
+)
+pass 'edited lists are synced before the rename'
 
 # My rules are checked before anything is installed: the error names the line and the targets.
 printf 'profile-schema 1\nfake-enabled 0\nrules-target proxy\nrules-target pool\n' >"$PROFILE_FILE"
@@ -463,6 +511,19 @@ rules_check $'1.2.3.4-1.2.3.9;443 direct\n' 'qualified IPv4 range' '[E:rules_bad
 printf 'set hide_config 1\n' >>"$PROFILE_FILE"
 rules_check $'a.example gone\n' 'hidden unknown target' '[E:rules_unknown_target|1|a.example gone|gone|direct, core]'
 sed -i '/^set hide_config /d' "$PROFILE_FILE"
+# A rule database that is neither on the router nor linked would stop the next start: the line is refused.
+mkdir -p "$XRAY_SHARE_DIR"
+# Saved while stopped: the link is only in UCI, not in the profile of the last configuration.
+fake_uci_set xraywrt.settings.geodata_asset 'linked.dat=https://geo.example/linked.dat'
+: >"$XRAY_SHARE_DIR/present.dat"
+rm -f "$XRAY_SHARE_DIR/geosite.dat"
+rules_check $'a.example direct\next:nofile.dat:test direct\n' 'missing rule database' '[E:rules_geodata|2|ext:nofile.dat:test direct|nofile.dat]'
+rules_check $'geosite:youtube\n' 'missing geosite.dat' '[E:rules_geodata|1|geosite:youtube|geosite.dat]'
+rules_check $'ext:nofile.txt:test direct\n' 'not a rule database name' '[E:rules_bad_entry|1|ext:nofile.txt:test direct]'
+printf 'ext:present.dat:a direct\next:linked.dat:b direct\n' >"$upload"
+assert_eq true "$(lists_apply "$upload" - - | jq -c .changed)" 'present and linked rule databases accepted'
+printf 'old.example core\n' >"$RULES_FILE"
+rm -f "$XRAY_SHARE_DIR/present.dat"
 # The error names at most 20 targets and marks a longer list with "...".
 twenty="$(seq -f ', t%g' 1 18 | tr -d '\n')"
 { printf 'profile-schema 1\nfake-enabled 0\n'; seq -f 'rules-target t%g' 1 20; } >"$PROFILE_FILE"

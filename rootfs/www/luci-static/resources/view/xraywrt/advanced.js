@@ -1,7 +1,6 @@
 'use strict';
 'require view';
 'require form';
-'require ui';
 'require rpc';
 'require xraywrt.configuration as configuration';
 'require uci';
@@ -25,9 +24,8 @@ return view.extend(api.guardView({
 	addFooter: () => E([]),
 
 	render: function([ profile, init = {} ]) {
-		// Read-only accounts get no UCI (it holds the subscription links), and this form is UCI.
 		if (api.readOnly())
-			return E('div', { class: 'mw-page' }, [ api.style(), E('h2', text(_('Advanced'))), E('p', { class: 'alert-message warning' }, text(api.ACCESS_DENIED)) ]);
+			return api.deniedPage(_('Advanced'));
 		this.profile = profile || {};
 		const description = _('Settings marked ‘From subscription’ can be changed for the current subscription. Applying changes may restart Xray.');
 		const note = api.lockedNote(this.profile, [ 'disable_quic', 'dns_hijack', 'core_log_level',
@@ -45,16 +43,24 @@ return view.extend(api.guardView({
 			o.cfgvalue = () => boot ? '1' : '0';
 			// LuCI writes a flag on every save: act only on a real change.
 			o.write = (sid, value) => (value === '1') === boot ? null
-				: (value === '1' ? api.service('enable') : api.service('disable')).then(() => { boot = value === '1'; });
+				: (value === '1' ? api.service('enable') : api.service('disable')).then(() => {
+					boot = value === '1';
+					api.notify(_('The “Start on boot” setting is saved.'));
+				});
 		}
 
-		o = s.option(widgets.DeviceSelect, 'source_network_interfaces', _('Device interfaces'), _('Traffic from these interfaces is handled. Usually br-lan.'));
+		o = s.option(widgets.DeviceSelect, 'source_network_interfaces', _('Device interfaces'), _('Devices on these networks go through XrayWRT. Usually br-lan. If you remove a network, its devices lose the VPN.'));
 		o.multiple = true;
 		o.noaliases = true;
 
+		o = s.option(form.Flag, 'update_channel', _('Get beta versions'), _('Beta versions come out earlier than regular ones and may have bugs, including loss of internet access. After turning this on, open Updates and press “Check for updates”. If automatic installation is on, beta versions are installed automatically too. When the next stable version is released, the router returns to stable updates and this turns off. If you turn it off earlier, the installed version stays until a newer stable one is released.'));
+		o.enabled = 'beta';
+		// beta_since is the updater's record of one beta term: it ends with the term.
+		o.remove = (sid) => [ 'update_channel', 'beta_since' ].forEach(name => uci.unset('xraywrt', sid, name));
+
 		// A second NamedSection for settings would duplicate LuCI's section ID.
 		s.option(form.DummyValue, '_connection').render = () => Promise.resolve(E('div', { class: 'mw-connection' }, [
-			E('hr'), E('h3', text(_('Connection settings')))
+			E('hr'), E('h3', text(_('Connection')))
 		]));
 
 		// Flags with a default must stay in UCI: form.Flag removes empty values.
@@ -73,7 +79,7 @@ return view.extend(api.guardView({
 			flag('block_client_ipv6', _('Block external IPv6 from clients'), _('Keep external IPv6 of client devices from reaching the internet without the VPN.'), '1');
 			flag('discord_voice', _('Discord calls via VPN'), _('In Fake-IP mode, routes detected Discord calls through the VPN. Requires conntrack accounting.'));
 		}
-		const quic = flag('disable_quic', _('Block QUIC for VPN traffic'), _('Rejects all QUIC sent into Xray, before subscription and site rules.'), '1');
+		const quic = flag('disable_quic', _('Block QUIC for VPN traffic'), _('Best left on: QUIC often works worse through a VPN. Sites open without it, over a regular connection. Also applies to sites that Xray then sends directly.'), '1');
 		const providerQuic = this.profile.provider?.disable_quic;
 		const writeQuic = quic?.write;
 		if (quic) quic.write = function(sid, value) {
@@ -83,7 +89,7 @@ return view.extend(api.guardView({
 			if (providerQuic != null)
 				return writeQuic.call(this, sid, 'provider');
 		};
-		flag('dns_hijack', _('Hijack DNS'), _('Send DNS queries over UDP port 53 to the router. TCP and encrypted DNS (DoH/DoT) are not redirected.'), '1');
+		flag('dns_hijack', _('Hijack DNS'), _('Best left on: otherwise some sites may bypass the VPN. Send DNS queries over UDP port 53 to the router. TCP and encrypted DNS (DoH/DoT) are not redirected.'), '1');
 
 		// Core
 		const labels = { none: _('Off'), error: _('Errors'), warning: _('Warnings'), info: _('Information'), debug: _('Debug') };

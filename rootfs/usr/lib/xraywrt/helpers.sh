@@ -40,10 +40,6 @@ warn_code() {
 	warn "$(code_message "$@")"
 }
 
-have_command() {
-	command -v "$1" >/dev/null 2>&1
-}
-
 ensure_dir() {
 	[ ! -d "$1" ] || return 0
 	case "$1" in
@@ -87,6 +83,11 @@ atomic_output() {
 	return 1
 }
 
+# For atomic_output: the new content reaches flash before the rename.
+synced() {
+	"$@" && sync
+}
+
 # MEM_AVAIL: MemAvailable in bytes; fails when it cannot be read.
 mem_avail() {
 	MEM_AVAIL="$(awk '$1 == "MemAvailable:" { print $2; exit }' "$MEMINFO_FILE" 2>/dev/null)"
@@ -106,8 +107,23 @@ uci_set() {
 	uci -q set "$PKG_CONFIG.settings.$1=$2"
 }
 
+# On a full flash `uci commit` succeeds and leaves an empty config: check first that it fits.
+uci_space_check() {
+	local probe="$PKG_PERSIST_DIR.space" error=""
+
+	[ -f "$PKG_CONFIG_FILE" ] || return 0
+	error="$({ umask 077; cat "$PKG_CONFIG_FILE" "$PKG_CONFIG_FILE" >"$probe"; } 2>&1)" && rm -f "$probe" && return
+	rm -f "$probe"
+	case "$error" in *'No space left on device'*) err_code storage_full 'Cannot save the settings: the storage is full'; return 1 ;; esac
+	err 'Cannot save the settings. Check the free space on the router.'
+	return 1
+}
+
 uci_commit() {
-	uci -q commit "$PKG_CONFIG"
+	uci_space_check || return 1
+	uci -q commit "$PKG_CONFIG" && return
+	err 'Cannot save the settings. Check the free space on the router.'
+	return 1
 }
 
 # Saved subscriptions are UCI sections of type subscription (url, profile,
@@ -157,14 +173,8 @@ subscription_new_id() {
 # The kernel owns exclusion. The owner pid is diagnostic metadata only.
 lock_acquire() {
 	local lock="${RUNTIME_LOCK_FILE:-/var/run/xraywrt/runtime.flock}"
-	local depth="" owner="" waited=0 timeout="${RUNTIME_LOCK_TIMEOUT:-120}"
+	local owner="" waited=0 timeout="${RUNTIME_LOCK_TIMEOUT:-120}"
 
-	depth="$(uint_norm "${LOCK_DEPTH:-0}")"
-	# Subshells inherit both fd 9 and depth: never open a second lock fd.
-	if [ "$depth" -gt 0 ]; then
-		LOCK_DEPTH=$((depth + 1))
-		return 0
-	fi
 	is_uint "$timeout" || {
 		err "Invalid RUNTIME_LOCK_TIMEOUT: $timeout"
 		return 1
@@ -184,7 +194,7 @@ lock_acquire() {
 				exec 9>&-
 				return 1
 			fi
-			LOCK_DEPTH=1
+			LOCK_HELD=1
 			return 0
 		fi
 		[ "$waited" -lt "$timeout" ] || {
@@ -199,31 +209,30 @@ lock_acquire() {
 }
 
 lock_release() {
-	local lock="${RUNTIME_LOCK_FILE:-/var/run/xraywrt/runtime.flock}" depth=""
+	local lock="${RUNTIME_LOCK_FILE:-/var/run/xraywrt/runtime.flock}"
 
-	depth="$(uint_norm "${LOCK_DEPTH:-0}")"
-	[ "$depth" -gt 0 ] || return 0
-	LOCK_DEPTH=$((depth - 1))
-	[ "$LOCK_DEPTH" -eq 0 ] || return 0
+	[ "${LOCK_HELD:-0}" = 1 ] || return 0
+	LOCK_HELD=0
 	# Remove metadata before unlocking so a new owner's pid cannot be removed.
 	rm -f "$lock.owner"
 	flock -u 9
 	exec 9>&-
-	return 0
 }
 
 # Probe through a separate fd; re-opening our own lock would report it busy.
 lock_busy() {
 	local lock="${RUNTIME_LOCK_FILE:-/var/run/xraywrt/runtime.flock}"
 
-	[ "${LOCK_DEPTH:-0}" -gt 0 ] && return 1
+	[ "${LOCK_HELD:-0}" = 0 ] || return 1
 	[ -d "${lock%/*}" ] || return 1
-	! ( exec 8>>"$lock"; flock -n 8 )
+	! ( exec 8>>"$lock"; exec flock -n 8 )
 }
 
 with_lock() {
 	local rc=0
 
+	# Subshells inherit fd 9 and the flag: never open a second lock fd.
+	[ "${LOCK_HELD:-0}" = 0 ] || { "$@"; return; }
 	lock_acquire || return 1
 	"$@" || rc=$?
 	lock_release
@@ -233,40 +242,21 @@ with_lock() {
 # Add or remove one marked crontab line; restart cron only on change.
 cron_sync() {
 	local marker="$1" enabled="$2" line="$3"
-	local file="${CRON_FILE:-/etc/crontabs/root}" cand=""
+	local file="${CRON_FILE:-/etc/crontabs/root}" cand="" rc=0
 
 	cand="$(mktemp /tmp/xraywrt-cron.XXXXXX 2>/dev/null)" || return 1
 	# grep -v exits 1 when nothing is left; 2 is a real error (e.g. ENOSPC).
-	if [ -e "$file" ]; then
-		grep -vF "$marker" "$file" >"$cand" 2>/dev/null
-		[ "$?" -le 1 ] || {
-			rm -f "$cand"
-			return 1
-		}
-	fi
-	if [ "$enabled" = "1" ] && ! printf '%s %s\n' "$line" "$marker" >>"$cand"; then
-		rm -f "$cand"
-		return 1
-	fi
-	if [ -e "$file" ] && cmp -s "$cand" "$file" 2>/dev/null; then
-		rm -f "$cand"
-		return 0
-	fi
-	if [ ! -e "$file" ] && [ "$enabled" != "1" ]; then
-		rm -f "$cand"
-		return 0
-	fi
-	ensure_dir "${file%/*}" || {
-		rm -f "$cand"
-		return 1
-	}
-	if ! atomic_copy "$cand" "$file"; then
-		rm -f "$cand"
-		return 1
+	{ [ ! -e "$file" ] || grep -vF "$marker" "$file" >"$cand" 2>/dev/null || [ "$?" = 1 ]; } &&
+		{ [ "$enabled" != 1 ] || printf '%s %s\n' "$line" "$marker" >>"$cand"; } || rc=1
+	if [ "$rc" = 0 ] && { [ -e "$file" ] || [ -s "$cand" ]; } && ! cmp -s "$cand" "$file" 2>/dev/null; then
+		if ensure_dir "${file%/*}" && atomic_copy "$cand" "$file"; then
+			[ ! -x /etc/init.d/cron ] || /etc/init.d/cron restart 9>&- >/dev/null 2>&1 || :
+		else
+			rc=1
+		fi
 	fi
 	rm -f "$cand"
-	[ -x /etc/init.d/cron ] && /etc/init.d/cron restart 9>&- >/dev/null 2>&1
-	return 0
+	return "$rc"
 }
 
 # LuCI uploads land in /tmp/<prefix><suffix>: a plain file, no subdirectory,
@@ -313,13 +303,13 @@ xraywrt_load_modules() {
 	lists-json) modules="validate.sh settings.sh xray-config.sh dns.sh lists.sh" ;;
 	diagnostics-json) modules="validate.sh dns.sh pkg.sh service.sh status.sh" ;;
 	logs-json | report-logs) modules="validate.sh status.sh" ;;
-	core-version-json) modules="validate.sh core.sh pkg.sh" ;;
 	profiles) modules="config.sh" ;;
 	read-config | report-config) modules="config.sh xray-config.sh" ;;
 	subscription-json) modules="validate.sh settings.sh subscription.sh xray-config.sh" ;;
 	balancers) modules="validate.sh settings.sh service.sh xray-api.sh xray-config.sh" ;;
 	service-state-json) modules="validate.sh service.sh nft.sh route.sh status.sh" ;;
 	job-status) modules="validate.sh job.sh" ;;
+	space-check) modules="" ;;
 	esac
 	dir="$(xraywrt_lib_dir)"
 	for module in $modules; do

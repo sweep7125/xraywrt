@@ -41,6 +41,8 @@ selector_routes() (
 	 | .api.listen = $api
 	 | .log = {access:$log,loglevel:"warning"}' <<<"$out" >"$tmpdir/selector-runtime.json"
 	: >"$tmpdir/access.log"
+	# Empty it here: the background core may do so only after the loop below has read "started" of the previous call.
+	: >"$tmpdir/selector-core.log"
 	"$XRAY_TEST_BIN" run -c "$tmpdir/selector-runtime.json" >"$tmpdir/selector-core.log" 2>&1 &
 	core=$!
 	for _ in {1..100}; do
@@ -48,6 +50,7 @@ selector_routes() (
 		kill -0 "$core" 2>/dev/null || fail "selector core start: $(cat "$tmpdir/selector-core.log")"
 		sleep .05
 	done
+	grep -q 'started' "$tmpdir/selector-core.log" || fail "selector core not started in time: $(cat "$tmpdir/selector-core.log")"
 	printf 'tcp\n' >/dev/tcp/127.0.0.1/$port
 	printf 'udp\n' >/dev/udp/127.0.0.1/$port
 	for _ in {1..100}; do
@@ -182,6 +185,108 @@ gen_rules core $'10.0.0.0/8;443;tcp core\n10.1.2.0/24;80 core\n192.0.2.0/24;443 
 assert_eq '[{"ip":["10.1.0.0/23","10.1.3.0/24","10.1.4.0/22","10.1.8.0/21","10.1.16.0/20","10.1.32.0/19","10.1.64.0/18","10.1.128.0/17"],"port":"0-442,444-65535","network":"tcp","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-4"},{"ip":["10.1.2.0/24"],"port":"0-79,81-442,444-65535","network":"tcp","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-4-2"},{"ip":["10.1.2.3"],"port":"81-90","network":"tcp","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"second","ruleTag":"xraywrt-rule-5"},{"ip":["10.1.2.3"],"port":"81-90","network":"udp","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"second","ruleTag":"xraywrt-rule-5-2"},{"ip":["198.51.100.0/24"],"port":"443","inboundTag":["xraywrt-tproxy4","xraywrt-tproxy6"],"outboundTag":"proxy","ruleTag":"xraywrt-rule-7"}]' "$(own_rules)" 'shadows on and off the path of named rows'
 core_test 'shadows on and off the path of named rows'
 pass 'My rules: only shadows on the path of a named row cut it'
+
+# The first own rule that matches a packet is that of the first matching line; a core or direct
+# line has none. Checked on random ordered policies at both edges of every typed range and next to
+# them, and at both edges of every generated prefix.
+cat >"$tmpdir/first-match.uc" <<'UCODE'
+let gen = loadfile(getenv('XRAYWRT_LIB_DIR') + '/xray-config.uc')();
+let configs = +ARGV[0], x = 20260727, checked = 0, routed = 0;
+function r(n) { x = (x * 1103515245 + 12345) & 0x7fffffff; return (x >> 8) % n; }
+function pick(list) { return list[r(length(list))]; }
+function hex(bytes) { return join('', map(bytes, (b) => sprintf('%02x', b))); }
+// First and last address of a prefix as bytes.
+function bounds(value) {
+	let p = split(value, '/'), lo = iptoarr(p[0]), hi = [...lo], bits = +(p[1] ?? length(lo) * 8);
+	for (let i = 0; i < length(lo); i++) {
+		let free = min(8, max(0, (i + 1) * 8 - bits)), mask = (1 << free) - 1;
+		lo[i] &= 255 - mask;
+		hi[i] |= mask;
+	}
+	return [lo, hi];
+}
+function step(bytes, by) {
+	bytes = [...bytes];
+	for (let i = length(bytes) - 1; i >= 0; i--) {
+		bytes[i] += by;
+		if (bytes[i] >= 0 && bytes[i] <= 255) break;
+		bytes[i] = by > 0 ? 0 : 255;
+	}
+	return bytes;
+}
+function selector(value, ports, proto, target) {
+	return {ranges: map(value, (v) => map(bounds(v), hex)), proto, target,
+		ports: ports ? map(split(ports, ','), (p) => map(split(p, '-'), (n) => +n)) : [[0, 65535]]};
+}
+function target_of(rules, addr, port, proto) {
+	for (let e in rules)
+		if ((!e.proto || e.proto == proto) &&
+			length(filter(e.ports, (p) => port >= p[0] && port <= (p[1] ?? p[0]))) &&
+			length(filter(e.ranges, (a) => length(a[0]) == length(addr) && addr >= a[0] && addr <= a[1]))) return e.target;
+	return null;
+}
+let src = sprintf('%J', {outbounds: [{tag: 'proxy', protocol: 'socks'}, {tag: 'second', protocol: 'socks'}, {tag: 'xwrt-direct', protocol: 'freedom'}],
+	routing: {balancers: [{tag: 'pool', selector: ['proxy', 'second']}]}});
+for (let n = 0; n < configs; n++) {
+	let text = '', lines = [], addrs = [], ports = [0, 443, 65535];
+	for (let i = 4 + r(20); i >= 0; i--) {
+		let wide = !r(8), v6 = r(2), near = r(2);
+		let value = v6 ? sprintf('2001:db8:%x::%x', near ? 0 : r(65536), r(32)) : near ? '10.0.0.' + r(256) : join('.', [r(224), r(256), r(256), r(256)]);
+		if (wide) value = v6 ? '::/0' : '0.0.0.0/0';
+		else if (r(2)) value += '/' + (v6 ? near ? 120 + r(9) : r(129) : near ? 24 + r(9) : r(33));
+		// The last line has a port: without one the policy has no order in the core.
+		let port = i ? pick(['', '', '443', '80,443', '80-90', '85-500,8443', '1-65535']) : '443', proto = pick(['', 'tcp', 'udp']);
+		let target = i ? pick(['direct', 'core', 'proxy', 'second', 'pool']) : 'proxy';
+		text += value + ';' + port + (proto ? ';' + proto : '') + ' ' + target + '\n';
+		text = replace(text, /; /, ' ');
+		push(lines, selector([value], port, proto, target in ['direct', 'core'] ? null : target));
+		let b = bounds(value);
+		push(addrs, b[0], b[1], step(b[0], -1), step(b[1], 1), map(b[0], () => r(256)));
+		for (let p in lines[-1].ports) push(ports, max(0, p[0] - 1), p[0], p[1] ?? p[0], min(65535, (p[1] ?? p[0]) + 1));
+	}
+	let config = gen.generate(src, {mode: 'core', mode_override: true, ports: {}, rules_file: 'rules', rules_remote: {}}, {parse: json, readfile: () => text}).config;
+	// Rules for the other inbounds of a cut row do not see these packets.
+	let rules = map(filter(config.routing.rules, (e) => substr(e.ruleTag ?? '', 0, 13) == 'xraywrt-rule-' && (!e.inboundTag || 'xraywrt-tproxy4' in e.inboundTag)),
+		(e) => selector(e.ip, e.port, e.network, e.outboundTag ?? e.balancerTag));
+	let samples = [];
+	for (let bytes in addrs) { let addr = hex(bytes); push(samples, addr, addr, addr, addr); }
+	for (let e in rules) for (let range in e.ranges) push(samples, ...range);
+	for (let addr in samples) {
+		let port = pick(ports), proto = pick(['tcp', 'udp']);
+		let want = target_of(lines, addr, port, proto), got = target_of(rules, addr, port, proto);
+		if (want != got) die(sprintf('%s port %d %s: %s, expected %s\n%s', addr, port, proto, got, want, text));
+		checked++;
+		if (want) routed++;
+	}
+}
+if (routed * 4 < checked || routed * 10 > checked * 9) die(sprintf('one-sided sample: %d of %d packets routed\n', routed, checked));
+print('ok\n');
+UCODE
+assert_eq ok "$(ucode "$tmpdir/first-match.uc" 60)" 'random ordered policies: the first matching line decides'
+pass 'My rules: first match at every range edge'
+
+# Scattered direct addresses before a port rule: one object per prefix bit took 208 MB for 3000.
+scattered() { awk -v n="$1" 'BEGIN { for (i = 0; i < n; i++) { x = (i * 2654435 + 12345) % 16777216; printf "%d.%d.%d.%d\n", 11 + i % 100, int(x / 65536), int(x / 256) % 256, x % 256 } }'; }
+printf '%s\n' 'https://list.test/scattered direct' '0.0.0.0/0;443;tcp proxy' >"$tmpdir/rules.txt"
+scattered 3000 >"$tmpdir/scattered.txt"
+(
+	ulimit -v 49152
+	gen "$tmpdir/src.json" ".rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {\"https://list.test/scattered\": \"$tmpdir/scattered.txt\"}"
+	assert_eq 0 "$rc" "3000 scattered addresses must fit in 48 MiB: $errtxt"
+)
+gen "$tmpdir/src.json" ".rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {\"https://list.test/scattered\": \"$tmpdir/scattered.txt\"}"
+assert_eq 0 "$rc" "3000 scattered addresses: $errtxt"
+core_test '3000 scattered addresses'
+# 70000 neighbours, about a full list: no direct address is lost, all others stay on the rule.
+awk 'BEGIN { for (i = 0; i < 70000; i++) printf "10.%d.%d.%d\n", int(i / 65536), int(i / 256) % 256, i % 256 }' >"$tmpdir/scattered.txt"
+(
+	ulimit -v 131072
+	gen "$tmpdir/src.json" ".rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {\"https://list.test/scattered\": \"$tmpdir/scattered.txt\"}"
+	assert_eq 0 "$rc" "70000 addresses must fit in 128 MiB: $errtxt"
+	# 10.0.0.0 to 10.1.17.111 is direct: the rule goes on at 10.1.17.112.
+	assert_eq '["0.0.0.0/5","8.0.0.0/7","10.1.17.112/28","10.1.17.128/25","10.1.18.0/23","10.1.20.0/22","10.1.24.0/21","10.1.32.0/19","10.1.64.0/18","10.1.128.0/17","10.2.0.0/15","10.4.0.0/14","10.8.0.0/13","10.16.0.0/12","10.32.0.0/11","10.64.0.0/10","10.128.0.0/9","11.0.0.0/8","12.0.0.0/6","16.0.0.0/4","32.0.0.0/3","64.0.0.0/2","128.0.0.0/1"]' "$(own_rules | jq -c '.[0].ip')" '70000 addresses are cut from the rule'
+)
+pass 'My rules: memory of a long direct list before a port rule'
 
 # A direct list claims rows only of a later named run that can have addresses: a list of
 # sites has none; a list with an IPv6 row (its first ':' where full: has it) or a typed address has.
@@ -444,11 +549,11 @@ assert_eq '[{"domain":["domain:example.com","full:www.example.org","keyword:vide
 list_gen fake-ip $'https://list.test/sites;443 core\nhttps://list.test/sites;8443 core'
 assert_eq '[]' "$(own_rules | jq -c '[.[] | select(.domain)]')" 'a qualified link to core takes no sites'
 assert_false 'no DNS copies of skipped list sites' grep -qF 'example.com' <<<"$(dns_servers)"
-assert_eq 2 "$(grep -c 'rules_list_sites_core' <<<"$prof")" 'one warning per list, not per site'
+assert_eq 2 "$(grep -c '^warn .*rules_list_sites_core' <<<"$prof")" 'one warning per list, not per site'
 prof_has 'warn My rules: line 1: the sites of this list are skipped; for sites with ports or a protocol, add direct or a named target'
 list_gen fake-ip $'typed.example proxy\nhttps://list.test/many proxy'
 assert_eq 10000 "$(own_rules | jq '[.[] | .domain // [] | .[]] | length')" 'list sites count towards the site limit'
-assert_eq 1 "$(grep -c 'rules_limit' <<<"$prof")" 'the limit is reported once'
+assert_eq 1 "$(grep -c '^warn .*rules_limit' <<<"$prof")" 'the limit is reported once'
 jq '.xraywrt = {locked: ["rules"]}' "$tmpdir/src.json" >"$tmpdir/locked.json"
 printf '%s\n' 'https://list.test/sites proxy' 'https://list.test/direct direct' >"$tmpdir/rules.txt"
 gen "$tmpdir/locked.json" ".from_subscription = true | .mode_override = true | .mode = \"fake-ip\" | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {\"https://list.test/sites\": \"$tmpdir/sites.txt\", \"https://list.test/direct\": \"$tmpdir/direct-sites.txt\"}"
@@ -473,7 +578,7 @@ printf '%s\n' 'domain:example.com' 'include:other' 'include:more' >"$tmpdir/inc.
 printf '%s\n' 'https://user@list.test:8443/inc proxy' 'https://user@list.test:8443/inc;443 direct' 'https://list.test/sites proxy' >"$tmpdir/rules.txt"
 gen "$tmpdir/src.json" ".mode_override = true | .mode = \"fake-ip\" | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {\"https://user@list.test:8443/inc\": \"$tmpdir/inc.txt\", \"https://list.test/sites\": \"$tmpdir/sites.txt\"}"
 assert_eq 0 "$rc" "include rows: $errtxt"
-assert_eq 1 "$(grep -c 'rules_list_include' <<<"$prof")" 'one include warning per list'
+assert_eq 1 "$(grep -c '^warn .*rules_list_include' <<<"$prof")" 'one include warning per list'
 prof_has 'warn The list on line 1 (list.test) refers to other lists (include:). They are not read, so the list is incomplete.'
 assert_true 'the warning carries the line and the host for the page' grep -qF ' [E:rules_list_include|1|list.test]' <<<"$prof"
 assert_false 'include rows reach neither rules nor DNS' grep -q 'include\|other' <<<"$(jq -c '.routing, .dns' <<<"$out")"
@@ -524,7 +629,7 @@ printf '{"https://list.test/short": "%s"}\n' "$tmpdir/short.txt" >"$tmpdir/remot
 	gen "$tmpdir/src.json" ".mode_override = true | .mode = \"fake-ip\" | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = $(cat "$tmpdir/remote.json")"
 	assert_eq 0 "$rc" "a 1 MiB list must fit in 48 MiB: $errtxt"
 	assert_eq 10000 "$(own_rules | jq '[.[] | .domain // [] | .[]] | length')" 'the first sites of a big list apply'
-	assert_eq 1 "$(grep -c 'rules_limit' <<<"$prof")" 'a big list reports the site limit'
+	assert_eq 1 "$(grep -c '^warn .*rules_limit' <<<"$prof")" 'a big list reports the site limit'
 	printf 'proxy\n' | xraywrt-json rules packet-addresses "$tmpdir/rules.txt" "$tmpdir/remote.json" "$tmpdir/out.json" >/dev/null ||
 		fail 'packet addresses of a 1 MiB list must fit in 48 MiB'
 )
@@ -542,7 +647,7 @@ printf '%s\n' "$remote" >"$tmpdir/remote.json"
 	ulimit -v 16384
 	gen "$tmpdir/src.json" ".mode_override = true | .mode = \"fake-ip\" | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = $remote"
 	assert_eq 0 "$rc" "1 MiB lists to core with ports must fit in 16 MiB: $errtxt"
-	assert_eq 16 "$(grep -c 'rules_list_sites_core' <<<"$prof")" 'each core link with ports says its sites are skipped'
+	assert_eq 16 "$(grep -c '^warn .*rules_list_sites_core' <<<"$prof")" 'each core link with ports says its sites are skipped'
 	printf 'proxy\n' | xraywrt-json rules packet-addresses "$tmpdir/rules.txt" "$tmpdir/remote.json" "$tmpdir/out.json" >/dev/null ||
 		fail 'packet addresses of 1 MiB lists to core with ports must fit in 16 MiB'
 )
@@ -579,7 +684,7 @@ printf '%s\n' 'https://list.test/tie proxy' >"$tmpdir/rules.txt"
 gen "$tmpdir/src.json" ".mode_override = true | .mode = \"fake-ip\" | .rules_file = \"$tmpdir/rules.txt\" | .rules_remote = {\"https://list.test/tie\": \"$tmpdir/tie.txt\"}"
 assert_eq 0 "$rc" "tie: $errtxt"
 assert_eq "[$list_limit,\"domain:last.example\"]" "$(own_rules | jq -c '[.[].domain[]] | [length, .[-1]]')" 'the last row read applies, the next is over the limit'
-assert_eq 1 "$(grep -c 'rules_limit' <<<"$prof")" 'the cut list reports the site limit'
+assert_eq 1 "$(grep -c '^warn .*rules_limit' <<<"$prof")" 'the cut list reports the site limit'
 # A list is stored as validated: the config is that of typed sites.
 printf '%s\n' Example.COM full:www.b.example keyword:video 'regexp:^cdn[0-9]+\.example$' 'domain:a.example' >"$tmpdir/plain-body.txt"
 site_rows "$tmpdir/plain-body.txt" >"$tmpdir/plain.txt"
@@ -640,3 +745,48 @@ gen_rules fake-ip "$rules_text"
 assert_eq "[{\"inboundTag\":null,\"to\":\"loop\",\"port\":null},{\"inboundTag\":null,\"to\":\"pool\",\"port\":null},{\"inboundTag\":null,\"to\":\"loop\",\"port\":null},{\"inboundTag\":$tproxy,\"to\":\"loop\",\"port\":\"443\"},{\"inboundTag\":$tproxy,\"to\":\"pool\",\"port\":\"443\"}]" "$(mine)" 'no loopback: My rules keep no inboundTag'
 assert_eq "$(jq -c '.routing.rules[] |= del(select((.ruleTag // "") | startswith("xraywrt-rule-")) | select(.port == null) | .inboundTag) | .routing' "$tmpdir/with-loop.json")" "$(jq -c .routing <<<"$out")" 'no loopback: the other rules are the same'
 pass 'My rules: flows a loopback routes again skip them'
+
+# Lines that did not make it into the config are named for the result of a save (lists_apply):
+# how many, and the first five with number, text and the code of their warning.
+skipped() { sed -n 's/^skipped-rules //p' <<<"$prof" | jq -c "${1:-.}"; }
+brief='[.count] + [.rows[] | "\(.line) \(.code)"]'
+src_json "{\"outbounds\":[$direct_ob,$proxy_ob],\"dns\":{\"servers\":[\"fakedns\",{\"address\":\"192.0.2.54\",\"tag\":\"xwrt-dns-to-proxy\"}]},$sniffing}"
+gen_rules fake-ip $'# comment\na.test direct\nb.test proxy\n9.9.9.9 direct'
+assert_eq '{"count":1,"rows":[{"line":2,"code":"rules_direct_tags","text":"a.test direct"}]}' "$(skipped)" 'a direct site without its DNS server'
+gen_rules fake-ip $'a.test gone\nb..test\nc.test direct\nb.test proxy\nc.test;443\nd.test direct\ne.test direct'
+assert_eq '[6,"1 rules_target_missing","2 rule_ignored","3 rules_direct_tags","5 rule_ignored","6 rules_direct_tags"]' "$(skipped "$brief")" 'every kind of line, in line order'
+gen_rules fake-ip "$(seq 1 3000 | sed 's/.*/s&.test direct/')"
+assert_eq '[3000,1,5]' "$(skipped '[.count, .rows[0].line, .rows[-1].line]')" 'thousands of lines: a count and five rows'
+[ "$(skipped | wc -c)" -lt 500 ] || fail 'the record of thousands of lines is small'
+gen_rules fake-ip "$(printf 'b.\177.\001"\\test%0600d direct' 0)"
+assert_eq 1 "$(skipped .count)" 'control bytes and quotes do not break the record'
+[ "$(skipped | wc -c)" -lt 700 ] || fail 'a long line is cut'
+gen_rules fake-ip $'b.test proxy\n9.9.9.9 direct\n1.1.1.1'
+assert_eq '' "$(skipped)" 'nothing skipped, no record'
+# One link is one line, whatever its list holds.
+printf '%s\n' domain:x.test domain:y.test 9.9.9.8 >"$tmpdir/skip-list.txt"
+gen_rules fake-ip $'https://list.test/skip direct\nz.test proxy' ".rules_remote = {\"https://list.test/skip\": \"$tmpdir/skip-list.txt\"}"
+assert_eq '[1,"1 rules_direct_tags"]' "$(skipped "$brief")" 'a link whose sites are skipped'
+src_json "{\"outbounds\":[$proxy_ob],\"dns\":{\"servers\":[$tagged_dns]},$sniffing}"
+gen_rules fake-ip $'a.test proxy\nb.test direct\n9.9.9.9 direct'
+assert_eq '[2,"2 direct_missing","3 direct_missing"]' "$(skipped "$brief")" 'no direct exit'
+src_json "{\"outbounds\":[$direct_ob,$proxy_ob],\"dns\":{\"servers\":[$tagged_dns]}}"
+gen_rules core $'a.test proxy\nb.test direct'
+assert_eq '[1,"2 direct_no_sniffing"]' "$(skipped "$brief")" 'core without sniffing'
+gen_rules fake-ip "$(seq 1 10003 | sed 's/.*/s&.test proxy/')"
+assert_eq '[3,"10001 rules_limit","10002 rules_limit","10003 rules_limit"]' "$(skipped "$brief")" 'lines past the site limit'
+awk 'BEGIN { for (i = 0; i <= 10000; i++) printf "10.%d.%d.%d\n", i / 65536, i / 256 % 256, i % 256 }' >"$tmpdir/skip-list.txt"
+gen_rules fake-ip $'9.9.9.9 direct\nhttps://list.test/skip proxy' ".rules_remote = {\"https://list.test/skip\": \"$tmpdir/skip-list.txt\"}"
+assert_eq '[1,"2 rules_too_large"]' "$(skipped "$brief")" 'an oversized list'
+src_json "{\"outbounds\":[$direct_ob,$proxy_ob],\"dns\":{\"servers\":[$tagged_dns]},\"inbounds\":[{\"tag\":\"provider\",\"protocol\":\"socks\",\"port\":1081,\"sniffing\":{\"enabled\":true,\"destOverride\":[\"http\",\"tls\"]}}]}"
+gen_rules core $'203.0.113.8;443;tcp proxy\n203.0.113.9;443;udp proxy'
+assert_eq '[1,"1 rules_sniff_override"]' "$(skipped "$brief")" 'a TCP line that sniffing overrides; the UDP line is used'
+# Bytes that are no UTF-8 survive the profile and the merge into the result of the save.
+src_json "{\"outbounds\":[$direct_ob,$proxy_ob],\"dns\":{\"servers\":[$tagged_dns]},$sniffing}"
+gen_rules fake-ip "$(printf 'b.\377test direct')"
+printf '%s\n' "$prof" >"$tmpdir/utf8.profile"
+result="$(PROFILE_FILE="$tmpdir/utf8.profile"; load_modules constants.sh helpers.sh xray-config.sh; PROFILE_FILE="$tmpdir/utf8.profile"
+	echo '{"changed":true}' | xraywrt-json merge object --argjson skipped "$(profile_get skipped-rules)")"
+assert_eq '[true,1,1]' "$(jq -c '[.changed, .skipped.count, .skipped.rows[0].line]' <<<"$result")" 'invalid UTF-8 in a skipped line'
+printf '%s' "$result" | iconv -f UTF-8 -t UTF-8 >/dev/null || fail 'the result is valid UTF-8'
+pass 'My rules: skipped lines are named'

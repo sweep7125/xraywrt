@@ -29,41 +29,29 @@ route_state_read() {
 	[ -n "$ROUTE_TABLE" ] && [ -n "$ROUTE_PRIORITY" ]
 }
 
-# Print the first value in [min,max] that does not appear in the used list.
-route_first_free() {
-	local min="$1" max="$2" used="$3" value="$1"
-
-	while [ "$value" -le "$max" ]; do
-		case " $used " in
-		*" $value "*) ;;
-		*)
-			echo "$value"
-			return 0
-			;;
-		esac
-		value=$((value + 1))
-	done
-	return 1
-}
-
 route_allocate() {
-	local fam="" used_tables="" used_prios="" file=""
+	local fam="" free=""
 
 	# ip-full prints table names, so reserve every configured id as well.
-	used_tables="$(for file in /etc/iproute2/rt_tables /etc/iproute2/rt_tables.d/*.conf; do
-		[ ! -r "$file" ] || awk '$1 ~ /^[0-9]+$/ { print $1 }' "$file"
-	done | tr '\n' ' ')"
-	for fam in $(route_families); do
-		used_tables="$used_tables $(ip -"$fam" route show table all 2>/dev/null | sed -n 's/.* table \([0-9]*\).*/\1/p' | sort -u | tr '\n' ' ')"
-		used_tables="$used_tables $(ip -"$fam" rule show 2>/dev/null | sed -n 's/.* lookup \([0-9]*\).*/\1/p' | tr '\n' ' ')"
-		used_prios="$used_prios $(ip -"$fam" rule show 2>/dev/null | sed -n 's/^\([0-9]*\):.*/\1/p' | tr '\n' ' ')"
-	done
-	ROUTE_TABLE="$(route_first_free "$ROUTE_TABLE_ID_AUTO_MIN" "$ROUTE_TABLE_ID_AUTO_MAX" "$used_tables")" || {
-		err "No free routing table id in $ROUTE_TABLE_ID_AUTO_MIN-$ROUTE_TABLE_ID_AUTO_MAX"
-		return 1
-	}
-	ROUTE_PRIORITY="$(route_first_free "$ROUTE_RULE_PRIORITY_AUTO_MIN" "$ROUTE_RULE_PRIORITY_AUTO_MAX" "$used_prios")" || {
-		err "No free ip rule priority in $ROUTE_RULE_PRIORITY_AUTO_MIN-$ROUTE_RULE_PRIORITY_AUTO_MAX"
+	free="$({
+		cat /etc/iproute2/rt_tables /etc/iproute2/rt_tables.d/*.conf
+		for fam in $(route_families); do
+			ip -"$fam" route show table all
+			ip -"$fam" rule show
+		done
+	} 2>/dev/null | awk -v table="$ROUTE_TABLE_ID_AUTO_MIN" -v table_max="$ROUTE_TABLE_ID_AUTO_MAX" \
+		-v priority="$ROUTE_RULE_PRIORITY_AUTO_MIN" -v priority_max="$ROUTE_RULE_PRIORITY_AUTO_MAX" '
+		$1 ~ /^[0-9]+$/ { tables[$1] = 1 }
+		$1 ~ /^[0-9]+:$/ { priorities[$1] = 1 }
+		{ for (i = 2; i < NF; i++) if ($i == "table" || $i == "lookup") tables[$(i + 1)] = 1 }
+		END {
+			while (table in tables) table++
+			while ((priority ":") in priorities) priority++
+			if (table <= table_max && priority <= priority_max) print table, priority
+		}')"
+	ROUTE_TABLE="${free% *}" ROUTE_PRIORITY="${free#* }"
+	[ -n "$free" ] || {
+		err "No free routing table id in $ROUTE_TABLE_ID_AUTO_MIN-$ROUTE_TABLE_ID_AUTO_MAX or ip rule priority in $ROUTE_RULE_PRIORITY_AUTO_MIN-$ROUTE_RULE_PRIORITY_AUTO_MAX"
 		return 1
 	}
 }
@@ -76,14 +64,7 @@ route_setup() {
 
 	local fam="" mark="$NFT_INTERCEPT_MARK" added=0
 
-	if route_state_read; then
-		if [ "$ROUTE_PRIORITY" -lt "$ROUTE_RULE_PRIORITY_AUTO_MIN" ] || [ "$ROUTE_PRIORITY" -gt "$ROUTE_RULE_PRIORITY_AUTO_MAX" ]; then
-			route_cleanup
-			route_allocate || return 1
-		fi
-	else
-		route_allocate || return 1
-	fi
+	route_state_read || route_allocate || return 1
 	ensure_dir "${ROUTE_STATE_FILE%/*}" || return 1
 	printf 'TABLE=%s\nPRIORITY=%s\n' "$ROUTE_TABLE" "$ROUTE_PRIORITY" >"$ROUTE_STATE_FILE" || return 1
 	for fam in $(route_families); do
@@ -119,12 +100,23 @@ route_cleanup() {
 
 # BusyBox/ip-tiny lack "ip rule show priority N", so match the listing.
 route_rule_present() {
-	local mark=""
+	local mark="${NFT_INTERCEPT_MARK#0x}"
 
-	mark="$(printf '%x' "$((NFT_INTERCEPT_MARK))")"
+	# ip prints the mark without leading zeros; no fork, this runs on every network event.
+	mark="${mark#"${mark%%[!0]*}"}"
 	ip -"$1" rule show 2>/dev/null | grep -qE "^$ROUTE_PRIORITY:[[:space:]].*fwmark 0x0*$mark(/0x0*$mark)?([[:space:]]|$)"
 }
 
+# The kernel drops the local route with lo, the rule stays: both count, in every family.
 route_active() {
-	route_state_read && route_rule_present 4
+	local fam=""
+
+	route_state_read || return 1
+	for fam in $(route_families); do
+		route_rule_present "$fam" || return 1
+		case "$(ip -"$fam" route show table "$ROUTE_TABLE" 2>/dev/null)" in
+		*'local default dev lo'*) ;;
+		*) return 1 ;;
+		esac
+	done
 }

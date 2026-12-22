@@ -23,6 +23,9 @@ printf 'Xray 1.2.3 (Xray, Penetrates Everything.)\n' >"$tmpdir/version"
 printf '{"remarks":"A"}\n' >"$XRAY_CONFIG"
 xray_config_generate() { cp "$1" "$2"; printf 'profile\n' >"$2.profile"; }
 xray_config_key() { return 1; }
+service_prepare() { runtime_config_build "$RUNTIME_CONFIG"; }
+# As in run_service.
+stop=0
 xray_config_prepare() { :; }
 settings_load() { :; }
 cron_update() { :; }
@@ -33,7 +36,7 @@ assert_stamp() {
  hash="$(sha256sum "$1" | cut -d' ' -f1)"
  share=""
  if [ -f "$XRAY_SHARE_DIR/geosite.dat" ]; then share="$(sha256sum "$XRAY_SHARE_DIR/geosite.dat")"; fi
- share="$(printf '%s' "$share" | sha256sum | cut -d' ' -f1)"
+ share="$(printf '%s' "${share:+$share$'\n'}" | sha256sum | cut -d' ' -f1)"
  assert_true 'successful config test writes stamp' test -f "$CONFIG_TESTED_FILE"
  assert_eq "$hash $2 $share" "$(cat "$CONFIG_TESTED_FILE")" 'stamp identifies config bytes, tested core and geodata'
 }
@@ -126,13 +129,13 @@ run_case() (
   touch "$tmpdir/reject"
   # procd sends stderr to syslog: count it with logger calls.
   logger() { echo "$*" >>"$tmpdir/syslog"; }
-  assert_false 'rejected config fails start' start_error_run runtime_config_build "$RUNTIME_CONFIG" 2>/dev/null
+  assert_false 'rejected config fails start' service_prepare_run 2>/dev/null
   assert_file_contains "$tmpdir/syslog" 'config: provider warning' 'the first rejection logs the warnings'
   : >"$tmpdir/syslog"
   assert_eq '1 1' "$(wc -l <"$tmpdir/fetches" | tr -d ' ') $(wc -l <"$tmpdir/calls" | tr -d ' ')" 'first rejection downloads and tests'
   assert_file_contains "$LAST_ERROR_FILE" 'invalid config' 'first rejection records the Xray error'
   cp "$LAST_ERROR_FILE" "$tmpdir/first.last"
-  assert_false 'unchanged rejected config fails again' start_error_run runtime_config_build "$RUNTIME_CONFIG" 2>>"$tmpdir/syslog"
+  assert_false 'unchanged rejected config fails again' service_prepare_run 2>>"$tmpdir/syslog"
   assert_eq '1 1' "$(wc -l <"$tmpdir/fetches" | tr -d ' ') $(wc -l <"$tmpdir/calls" | tr -d ' ')" 'retry of a rejected config neither downloads nor tests'
   # Home shows the start error: a retry must keep Xray's reason, not replace it.
   assert_eq "$(cat "$tmpdir/first.last")" "$(cat "$LAST_ERROR_FILE")" 'retry of a rejected config keeps the Xray error'
@@ -154,11 +157,11 @@ run_case() (
   printf 'MemAvailable: 262144 kB\n' >"$MEMINFO_FILE"
   http_fetch() { echo "$1" >>"$tmpdir/fetches"; FETCH_ERROR=""; printf 'site\n' >"$2"; }
   xray_config_generate() { cp "$1" "$2"; printf 'geodata geosite.dat https://cdn.example.com/geosite.dat\ngeodata-ref geosite.dat\ngeodata-ref geoip.dat\n' >"$2.profile"; }
-  assert_false 'missing geodata fails start' start_error_run runtime_config_build "$RUNTIME_CONFIG" 2>/dev/null
+  assert_false 'missing geodata fails start' service_prepare_run 2>/dev/null
   assert_file_contains "$LAST_ERROR_FILE" '[E:geodata_missing|geoip.dat]' 'missing geodata is the start error'
   assert_true 'missing geodata is stored as a rejection' test -s "$CONFIG_REJECTED_FILE"
   cp "$LAST_ERROR_FILE" "$tmpdir/first.last"
-  assert_false 'missing geodata fails again' start_error_run runtime_config_build "$RUNTIME_CONFIG" 2>/dev/null
+  assert_false 'missing geodata fails again' service_prepare_run 2>/dev/null
   assert_eq '1 0' "$(wc -l <"$tmpdir/fetches" | tr -d ' ') $(cat "$tmpdir/calls" 2>/dev/null | wc -l | tr -d ' ')" 'retry of missing geodata neither downloads nor tests'
   assert_eq "$(cat "$tmpdir/first.last")" "$(cat "$LAST_ERROR_FILE")" 'retry of missing geodata keeps its error'
   ;;

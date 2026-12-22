@@ -25,8 +25,8 @@ Run tests in the test container, from the repository root:
 
 ```sh
 docker build -t xraywrt-test:local -f Dockerfile.test .
-docker run --rm -v "$PWD:/workspace" -w /workspace xraywrt-test:local bash tests/<file>.sh
-docker run --rm -v "$PWD:/workspace" -w /workspace xraywrt-test:local bash tests/run.sh
+docker run --rm --cap-add NET_ADMIN -v "$PWD:/workspace" -w /workspace xraywrt-test:local bash tests/<file>.sh
+docker run --rm --cap-add NET_ADMIN -v "$PWD:/workspace" -w /workspace xraywrt-test:local bash tests/run.sh
 ```
 
 `tests/run.sh` runs the full suite and does not select files from arguments.
@@ -108,8 +108,8 @@ Release actions require explicit approval to tag, push and publish:
 
 Each channel has its manifest on the `updates` branch: `stable-v1.json` and
 `beta-v1.json`, each with its `.sig`. The router reads `beta-v1.json` only when
-UCI `xraywrt.settings.update_channel` is `beta` (set only by the installer's
-`XRAYWRT_CHANNEL=beta`); the signed `"channel"` field must match the file it asked
+UCI `xraywrt.settings.update_channel` is `beta` (set by the installer's
+`XRAYWRT_CHANNEL=beta` or by **Get beta versions** on the Advanced page); the signed `"channel"` field must match the file it asked
 for. A future schema 2 gets new file names, so the v1 files can be frozen
 at a bridge release that schema-1 routers still install.
 
@@ -120,7 +120,7 @@ Each command installs the public key in `rootfs/usr/share/xraywrt/keys/<fingerpr
 in the script’s checkout. Commit **only** the public keys before building.
 The secret is written to `<name>.sec` (a bare name uses the current directory).
 Keygen refuses secret paths inside a Git work tree. Never commit secrets; store
-them separately and securely and keep the backup offline. The installer upgrades 0.1.10 to 0.2.3:
+them separately and securely and keep the backup offline. The installer upgrades 0.1.10 to 0.2.5:
 the app first, then the new app installs core 0.30.0 or newer. Keep normal APKs and SHA256SUMS available.
 
 Publication verifies against keys committed in `HEAD`, not local edits.

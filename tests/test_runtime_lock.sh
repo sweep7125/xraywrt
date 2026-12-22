@@ -65,13 +65,13 @@ reentrant)
    [ -f "$RUNTIME_LOCK_FILE" ] && [ ! -L "$RUNTIME_LOCK_FILE" ] && [ -e /proc/$$/fd/9 ] || return 1
    busybox flock -n "$RUNTIME_LOCK_FILE" true && return 1
    with_lock true || return 1
-   [ "$LOCK_DEPTH" = 1 ] || return 1
+   [ "$LOCK_HELD" = 1 ] || return 1
    x="$(with_lock echo ok)" || return 1
-   [ "$x" = ok ] && [ "$LOCK_DEPTH" = 1 ] || return 1
+   [ "$x" = ok ] && [ "$LOCK_HELD" = 1 ] || return 1
    # A nested subshell release must not unlock the shared open description.
    ! busybox flock -n "$RUNTIME_LOCK_FILE" true
   }
-  with_lock nested && [ "$LOCK_DEPTH" = 0 ]
+  with_lock nested && [ "$LOCK_HELD" = 0 ]
  ' || fail "nested functions and command substitutions must be reentrant"
  probe || fail "outermost release must free lock immediately"
  ;;
@@ -99,7 +99,7 @@ failure_cleanup)
  holder
  run_ash '
   RUNTIME_LOCK_TIMEOUT=0 lock_acquire && exit 1
-  [ "${LOCK_DEPTH:-0}" = 0 ] || exit 1
+  [ "${LOCK_HELD:-0}" = 0 ] || exit 1
   [ ! -e /proc/$$/fd/9 ]
  ' 2>/dev/null || fail "failed acquisition must close fd 9 without changing depth"
  ;;

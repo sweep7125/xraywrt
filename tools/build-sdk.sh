@@ -152,17 +152,17 @@ ensure_docker_image() {
 	fi
 }
 
+# Always build: a changed pin in Dockerfile.test must reach the image; the
+# layer cache makes an unchanged build cheap.
 ensure_test_image() {
-	if ! docker image inspect "${TEST_IMAGE}" >/dev/null 2>&1 || [[ "$REBUILD_IMAGE" -eq 1 ]]; then
-		log_info "Building native test runner Docker image (${TEST_IMAGE})..."
-		local dockerfile="${REPO_ROOT}/Dockerfile.test"
-		if [[ ! -f "$dockerfile" ]]; then
-			log_err "Dockerfile.test not found at ${dockerfile}"
-			exit 1
-		fi
-		docker build -f "$dockerfile" -t "${TEST_IMAGE}" "${REPO_ROOT}"
-		log_info "Test Docker image ${TEST_IMAGE} ready."
+	log_info "Building native test runner Docker image (${TEST_IMAGE})..."
+	local dockerfile="${REPO_ROOT}/Dockerfile.test"
+	if [[ ! -f "$dockerfile" ]]; then
+		log_err "Dockerfile.test not found at ${dockerfile}"
+		exit 1
 	fi
+	docker build -f "$dockerfile" -t "${TEST_IMAGE}" "${REPO_ROOT}"
+	log_info "Test Docker image ${TEST_IMAGE} ready."
 }
 
 ensure_docker_volume() {
@@ -417,7 +417,8 @@ core_sums_update() {
 run_test() {
 	ensure_test_image
 	log_info "Running test suite (bash tests/run.sh) in native container (${TEST_IMAGE})..."
-	docker run --rm \
+	docker run --rm --cap-add NET_ADMIN \
+		-e TEST_JOBS -e XRAY_TEST_REQUIRED \
 		-v "${REPO_ROOT}:/workspace:ro" \
 		-w /workspace \
 		"${TEST_IMAGE}" \
@@ -426,7 +427,7 @@ run_test() {
 
 run_clean() {
 	log_info "Cleaning dist/ directory..."
-	rm -rf "${DIST_DIR}"/*.apk
+	rm -rf "${DIST_DIR}"/*.apk "${DIST_DIR}/SHA256SUMS-core"
 	if docker volume inspect "${DOCKER_VOLUME}" >/dev/null 2>&1; then
 		log_info "Cleaning package build inside Docker volume '${DOCKER_VOLUME}'..."
 		# shellcheck disable=SC2016
@@ -434,7 +435,7 @@ run_clean() {
 			if [ -d "${CONTAINER_SDK_DIR}" ]; then
 				cd "${CONTAINER_SDK_DIR}"
 				make -C package/luci-app-xraywrt clean TOPDIR="$PWD" 2>/dev/null || true
-				rm -rf bin/packages/*/*luci*xraywrt* 2>/dev/null || true
+				rm -rf bin/packages/*/*/luci*xraywrt* 2>/dev/null || true
 			fi
 		'
 	fi
@@ -460,7 +461,7 @@ Commands:
                  their lines in dist/SHA256SUMS-core (upload all to the release)
   test           Run full Linux test suite (bash tests/run.sh) in native test container
   prepare        Ensure archive, Docker image, Docker volume, and feeds cache
-  clean          Remove built packages from dist/ and clean package build directory
+  clean          Remove built packages and SHA256SUMS-core from dist/, clean package build directory
   shell          Open an interactive bash shell in the Linux SDK container
   help, -h       Show this help message
 

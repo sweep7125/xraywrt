@@ -36,12 +36,12 @@ settings_provider_entries() {
 	done
 }
 
-# UCI value, or the provider's when it sets the option and it is not overridden.
 contains_override() {
 	case " $PROVIDER_OVERRIDES " in *" $1 "*) return 0 ;; esac
 	return 1
 }
 
+# UCI value, or the provider's when it sets the option and it is not overridden.
 settings_value() {
 	local entry=""
 
@@ -99,11 +99,8 @@ settings_subscription_interval() {
 	local header="" setting=""
 
 	settings_uci_read subscription_interval provider
-	if [ "$setting" = never ] && ! provider_locked subscription_interval; then
-		echo 0
-		return 0
-	fi
-	header="$(xraywrt-json get header_interval empty "${SUBSCRIPTION_META_FILE:-/etc/xraywrt/subscription.json}" 2>/dev/null)"
+	[ "$setting" = never ] && ! provider_locked subscription_interval ||
+		header="$(xraywrt-json get header_interval empty "${SUBSCRIPTION_META_FILE:-/etc/xraywrt/subscription.json}" 2>/dev/null)"
 	if settings_interval_valid "$header"; then
 		uint_norm "$header"
 	else
@@ -192,25 +189,25 @@ settings_load() {
 	}
 	PROVIDER_LOCKS=""
 	[ -z "$SUBSCRIPTION_URL" ] || provider_locks_load
-	POLICY_MODE="$(profile_get mode)"
-	case "$POLICY_MODE" in
-	fake-ip | core) ;;
-	*) POLICY_MODE="core" ;;
-	esac
-	# Spec 8: fake-IP nft rules and the direct listener follow fakedns
+	# Mode, and spec 8: fake-IP nft rules and the direct listener follow fakedns
 	# activation in the generated config.
-	DNS_MODE=redir-host DIRECT_LISTENER=0
-	case "$(profile_get fake-enabled)" in
-	1) DNS_MODE=fake-ip DIRECT_LISTENER=1 ;;
-	esac
-	provider="$(settings_provider_entries)"
-	PROVIDER_KEYS=""
-	while IFS=' ' read -r key _; do
-		[ -z "$key" ] || PROVIDER_KEYS="$PROVIDER_KEYS$key "
-	done <<EOF_PROVIDER
-$provider
-EOF_PROVIDER
-	settings_value core_log_level warning; CORE_LOG_LEVEL="$setting"
+	POLICY_MODE=core DNS_MODE=redir-host DIRECT_LISTENER=0 UPDATE_MIRRORS=""
+	while IFS= read -r key; do
+		case "$key" in
+		"mode fake-ip") POLICY_MODE=fake-ip ;;
+		"fake-enabled 1") DNS_MODE=fake-ip DIRECT_LISTENER=1 ;;
+		"update-mirror "*) [ -z "$SUBSCRIPTION_URL" ] || UPDATE_MIRRORS="${UPDATE_MIRRORS:+$UPDATE_MIRRORS
+}${key#* }" ;;
+		"set "*)
+			key="${key#* }"
+			settings_provider_key "${key%% *}" || continue
+			provider="$provider$key
+"
+			;;
+		esac
+	done <<EOF_PROFILE
+$(grep -E '^(mode|fake-enabled|update-mirror|set) ' "$PROFILE_FILE" 2>/dev/null)
+EOF_PROFILE
 
 	settings_uci_read source_network_interfaces; SOURCE_INTERFACES="$setting"
 	[ -n "$SOURCE_INTERFACES" ] || SOURCE_INTERFACES="$(lan_device_detect)"
@@ -219,20 +216,17 @@ EOF_PROVIDER
 	done
 
 	settings_uci_read package_update_interval never; PACKAGE_UPDATE_INTERVAL="$setting"
-	# Set only by install.sh (XRAYWRT_CHANNEL), never by the provider; anything but beta is stable.
-	# The updater (update.sh, at the next stable release) and the Updates page only remove it.
+	# Set by install.sh (XRAYWRT_CHANNEL) and the Advanced page, never by the provider; anything
+	# but beta is stable. The updater (update.sh) removes it at the next stable release.
 	settings_uci_read update_channel; UPDATE_CHANNEL=stable
 	[ "$setting" != beta ] || UPDATE_CHANNEL=beta
-	UPDATE_MIRRORS=""
-	[ -z "$SUBSCRIPTION_URL" ] || UPDATE_MIRRORS="$(profile_entries update-mirror)"
 	settings_bool dns_hijack 1; DNS_HIJACK="$setting"
 	settings_bool disable_quic 1; DISABLE_QUIC="$setting"
 	settings_bool discord_voice 0; DISCORD_VOICE="$setting"
 	settings_bool block_client_ipv6 1; BLOCK_CLIENT_IPV6="$setting"
 
 	# A saved http:// link still loads: only its download is refused.
-	[ -z "$SUBSCRIPTION_URL" ] || is_http_url "$SUBSCRIPTION_URL" || settings_invalid subscription_url "$SUBSCRIPTION_URL" || return 1
-	SUBSCRIPTION_INTERVAL="$(settings_subscription_interval)"
+	[ -z "$SUBSCRIPTION_URL" ] || is_http_url "$SUBSCRIPTION_URL" || settings_invalid subscription_url 'not an http(s) link' || return 1
 	settings_value lists_interval 0
 	is_uint "$setting" && [ "$setting" -le 8760 ] || settings_invalid lists_interval "$setting" || return 1
 	LISTS_INTERVAL="$(uint_norm "$setting")"
@@ -252,7 +246,7 @@ settings_generator_load() {
 	*) settings_invalid mode "$UCI_MODE" || return 1 ;;
 	esac
 	MODE_OVERRIDE=0
-	case " $PROVIDER_OVERRIDES " in *" mode "*) MODE_OVERRIDE=1 ;; esac
+	! contains_override mode || MODE_OVERRIDE=1
 	settings_subscription_option profile; PROFILE_NAME="$setting"
 	settings_uci_read geodata_asset '[]'; GEODATA_ASSETS_JSON="$setting"
 	settings_subscription_option url; SUBSCRIPTION_URL="$setting"
@@ -261,7 +255,7 @@ settings_generator_load() {
 	is_uint "$CRON_MINUTE" && [ "$CRON_MINUTE" -le 59 ] || CRON_MINUTE=17
 	CRON_MINUTE="$(uint_norm "$CRON_MINUTE")"
 	LOG_LEVEL_OVERRIDE=0
-	case " $PROVIDER_OVERRIDES " in *" core_log_level "*) LOG_LEVEL_OVERRIDE=1 ;; esac
+	! contains_override core_log_level || LOG_LEVEL_OVERRIDE=1
 	settings_uci_read core_log_level warning; UCI_CORE_LOG_LEVEL="$setting"
 	case "$UCI_CORE_LOG_LEVEL" in
 	debug | info | warning | error | none) ;;

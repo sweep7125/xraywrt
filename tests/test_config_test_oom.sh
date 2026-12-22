@@ -42,3 +42,16 @@ PATH="$tmpdir/bin:$PATH" xray_config_generate "$ROOT_DIR/tests/fixtures/xray/src
  fail 'generation under the OOM stub'
 assert_eq 1000 "$(cat "$CORE_OOM_LOG")" 'generator increases OOM priority before parsing'
 pass 'generator raises OOM score'
+
+# Killed for lack of memory: a clear message, a retry (1, not 2), and the previous files stay.
+cp "$tmpdir/generated.json" "$tmpdir/keep.json"
+cp "$tmpdir/generated.json.profile" "$tmpdir/keep.profile"
+printf '#!/bin/sh\nkill -9 $$\n' >"$tmpdir/bin/xraywrt-json"
+rc=0
+PATH="$tmpdir/bin:$PATH" xray_config_generate "$ROOT_DIR/tests/fixtures/xray/src/single.json" "$tmpdir/generated.json" 2>"$tmpdir/gen.err" || rc=$?
+assert_eq 1 "$rc" 'a killed generator may be retried'
+assert_file_contains "$tmpdir/gen.err" 'Not enough memory to check the configuration [E:config_test_oom]' 'killed generator says memory'
+assert_true 'killed generator keeps the previous config' cmp "$tmpdir/keep.json" "$tmpdir/generated.json"
+assert_true 'killed generator keeps the previous profile' cmp "$tmpdir/keep.profile" "$tmpdir/generated.json.profile"
+assert_eq '' "$(find "$tmpdir" -name '*.tmp.*')" 'killed generator leaves no temporary files'
+pass 'killed generator reports low memory'

@@ -110,7 +110,7 @@ cmp -s "$FAKE_UCI_DB" "$tmpdir/uci.before" || fail "provider value persisted int
 assert_false "no UCI commit" test -e "$tmpdir/commits"
 pass "no persistence"
 
-assert_false 'no pinned IPv6 default' grep -q block_client_ipv6 "$ROOT_DIR/rootfs/etc/config/xraywrt"
+assert_true 'no pinned IPv6 default' absent -q block_client_ipv6 "$ROOT_DIR/rootfs/etc/config/xraywrt"
 pass "no pinned default"
 
 # Client boundary: real list resolution, custom interfaces and every supported
@@ -161,7 +161,7 @@ pass "no pinned default"
    continue
   fi
   assert_file_contains "$rules" 'add chain inet xraywrt client_ipv6_egress { type filter hook forward priority -1; policy accept; }' "$profile forward rejection"
-  expected='add rule inet xraywrt client_ipv6_egress ct direction reply return
+  expected='add rule inet xraywrt client_ipv6_egress ct direction reply ct mark & 0x02000000 == 0 return
 add rule inet xraywrt client_ipv6_egress meta nfproto != ipv6 return
 add rule inet xraywrt client_ipv6_egress iifname != @source_ifaces return
 add rule inet xraywrt client_ipv6_egress fib daddr type local return

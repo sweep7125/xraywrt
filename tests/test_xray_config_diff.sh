@@ -38,7 +38,7 @@ check_diff restart '.stats = {}'
 # AddOutbound makes the first added handler the default after rmo dropped it.
 jq '.outbounds[0].settings.vnext[0].port = 8443 | .outbounds += [{tag:"new",protocol:"freedom"}]' "$base" >"$tmpdir/new.json"
 assert_eq hot "$(xraywrt-json diff "$base" "$tmpdir/new.json")" 'changed default plus a new handler'
-xraywrt-json outbound-delta "$base" "$tmpdir/new.json" "$tmpdir/added.json" "$tmpdir/removed.json"
+xraywrt-json diff "$base" "$tmpdir/new.json" "$tmpdir/removed.json" "$tmpdir/added.json" >/dev/null
 assert_eq 'proxy new' "$(jq -r '[.outbounds[].tag] | join(" ")' "$tmpdir/added.json")" 'default handler is added first'
 assert_eq '{"outbounds":[{"tag":"proxy"}]}' "$(jq -c . "$tmpdir/removed.json")" 'changed default removed by tag'
 # Object key order is not a semantic config change.

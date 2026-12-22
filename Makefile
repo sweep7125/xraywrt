@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-xraywrt
-PKG_VERSION:=0.2.4
+PKG_VERSION:=0.2.5
 PKG_RELEASE:=1
 PKG_MAINTAINER:=ristavor <90447432+ristavor@users.noreply.github.com>
 PKG_LICENSE:=GPL-3.0-or-later
@@ -125,7 +125,8 @@ define Package/$(PKG_NAME)/preinst
 	done
 	# default_postinst may stop the service (skipped start below), so
 	# record the running state now; the new constants.sh is not installed yet.
-	rm -f /tmp/luci-app-xraywrt.was-running
+	# A failed upgrade leaves its marker for the retry; a fresh install drops it.
+	printf '%s\n' "$$installed" | grep -qxF $(PKG_NAME) || rm -f /tmp/luci-app-xraywrt.was-running
 	if pgrep -f "^(/bin/a?sh )?/usr/bin/xraywrt run-service$$" >/dev/null 2>&1; then
 		: >/tmp/luci-app-xraywrt.was-running
 	fi
@@ -137,8 +138,9 @@ define Package/$(PKG_NAME)/preinst
 		cp -p "$$src" "$$backup_file" || return 1
 	}
 	# apk runs default_postinst, which calls "/etc/init.d/xraywrt start",
-	# before our postinst: skip that start, postinst decides.
-	: >/tmp/xraywrt.skip-start
+	# before our postinst: skip that start, postinst decides. The marker counts
+	# only while this apk runs, not after a failed or interrupted upgrade.
+	echo "$$PPID" >/tmp/xraywrt.skip-start
 	rm -f $(PKG_CONFIG_BACKUP_FILE) || exit 1
 	rm -rf $(PKG_POLICY_LIST_BACKUP_DIR) || exit 1
 	backup_xraywrt_file /opt/xraywrt/config.json $(PKG_CONFIG_BACKUP_FILE) || exit 1

@@ -11,6 +11,7 @@ setting='' provider='discord_voice 1'
 uci_get() { printf '%s' "${2:-}"; }
 code_message() { printf '%s' "$2"; }
 nft_active() { return 0; }
+provider_locked() { return 1; }
 PROVIDER_OVERRIDES=
 settings_bool discord_voice 0
 [ "$setting" = 1 ] || { echo 'provider value ignored'; exit 1; }
@@ -32,8 +33,9 @@ mkdir -p "$ROUTE_PROC_ROOT/sys/net/netfilter"
 settings_require() { :; }
 ensure_dir() { mkdir -p "$1"; }
 atomic_write() { printf '%s\n' "$2" >"$1"; }
-nft_input_hash() { printf '%s' "${DISCORD_VOICE}-${POLICY_MODE}-${DISCORD_ACCOUNTING}"; }
-nft_render() { printf '%s\n' "${DISCORD_VOICE}-${POLICY_MODE}-${DISCORD_ACCOUNTING}" >"$1"; }
+nft_net_state() { :; }
+nft_input_hash() { nft_discord_ready && echo ready || echo off; }
+nft_render() { nft_input_hash >"$1"; }
 nft_active() { [ -f "$tmp/table" ]; }
 nft() {
  case "$1" in

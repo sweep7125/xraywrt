@@ -73,12 +73,13 @@ jq '{outbounds:[.outbounds[0]]}' "$tmpdir/base.json" >"$tmpdir/add.json"
 "$XRAY_TEST_BIN" api ado --server="unix:$XRAY_API_SOCKET" "$tmpdir/add.json"
 printf 'probe remove/add default outbound: HTTP %s\n' "$(status probe.test)"
 load_modules constants.sh helpers.sh validate.sh xray-api.sh
+geodata_snapshot() { :; }
 XRAY_API_SOCKET="$tmpdir/api.sock"
 XRAY_BIN="$XRAY_TEST_BIN" XRAY_SHARE_DIR="$tmpdir" XRAY_API_SOCKET="$tmpdir/api.sock"
 jq '.outbounds[0] = {tag:"direct",protocol:"blackhole"}' "$tmpdir/base.json" >"$tmpdir/default.json"
-xray_api_apply "$tmpdir/base.json" "$tmpdir/default.json"
+xray_api_plan "$tmpdir/base.json" "$tmpdir/default.json" "$tmpdir/geodata" && xray_api_apply "$tmpdir/default.json"
 assert_eq 000 "$(status probe.test)" 'changed default uses replacement handler, not its old pointer'
-xray_api_apply "$tmpdir/default.json" "$tmpdir/base.json"
+xray_api_plan "$tmpdir/default.json" "$tmpdir/base.json" "$tmpdir/geodata" && xray_api_apply "$tmpdir/base.json"
 assert_eq 204 "$(status probe.test)" 'restored default uses replacement freedom handler'
 echo 'probe changed default handler: HTTP 000 then 204'
 jq '.routing.balancers = [{tag:"main",selector:["direct"],strategy:{type:"random"}}]' "$tmpdir/base.json" >"$tmpdir/balancer.json"
@@ -91,9 +92,9 @@ else
  echo 'probe removed balancer: absent'
 fi
 jq '.outbounds += [{tag:"new",protocol:"freedom"}] | .routing.rules += [{domain:["full:probe.test"],outboundTag:"block"}]' "$tmpdir/base.json" >"$tmpdir/hot.json"
-xray_api_apply "$tmpdir/base.json" "$tmpdir/hot.json"
+xray_api_plan "$tmpdir/base.json" "$tmpdir/hot.json" "$tmpdir/geodata" && xray_api_apply "$tmpdir/hot.json"
 assert_eq 000 "$(status probe.test)" 'shared API wrapper adds outbound and replaces rules'
 jq '(.outbounds[] | select(.tag == "block")) |= {tag:"block",protocol:"freedom",settings:{domainStrategy:"UseIP"}}' "$tmpdir/hot.json" >"$tmpdir/hot-next.json"
-xray_api_apply "$tmpdir/hot.json" "$tmpdir/hot-next.json"
+xray_api_plan "$tmpdir/hot.json" "$tmpdir/hot-next.json" "$tmpdir/geodata" && xray_api_apply "$tmpdir/hot-next.json"
 assert_eq 204 "$(status probe.test)" 'shared API wrapper replaces just changed outbound'
 echo 'probe shared xray_api_apply: HTTP 000 then 204, core PID unchanged'

@@ -8,7 +8,7 @@ job_id_valid() {
 }
 
 job_usage() {
-	err "Usage: job-start <connect <url>|add-subscription <url>|use-subscription <id>|delete-subscription <id>|update-subscription [url]|update-lists|apply-lists <path|-> <path|-> <path|->|save-config <path>|restore-config|core-update|update-check|update|geodata-update [--force|--file <path> --name <file>]|auto-update|service <start|stop|restart>>"
+	err "Usage: job-start <connect <url>|add-subscription <url>|use-subscription <id>|delete-subscription <id>|update-subscription [url]|update-lists|apply-lists <path|-> <path|-> <path|->|save-config <path>|config-check <path>|restore-config|core-update|update-check|update|geodata-update [--force|--file <path> --name <file>]|auto-update|service <start|stop|restart>>"
 	return 1
 }
 
@@ -45,7 +45,7 @@ job_validate() {
 			}
 		done
 		;;
-	save-config)
+	save-config | config-check)
 		[ $# -eq 1 ] || { job_usage; return 1; }
 		config_temp_path_allowed "$1" || { err "Config path not allowed: $1"; return 1; }
 		;;
@@ -131,41 +131,25 @@ job_start_locked() {
 	return 1
 }
 
-# Under the state lock, drop only uploads the active job does not own.
+# The page gives every upload a new name, so no other job can own these files.
 job_upload_drop() {
-	local arg="" active="" pid="" owned=""
-
-	case "$1" in save-config | apply-lists | geodata-update) ;; *) return 0 ;; esac
-	if [ -L "$JOBS_DIR/active" ]; then
-		active="$(readlink "$JOBS_DIR/active")" && job_id_valid "$active" || return 1
-		IFS= read -r pid <"$JOBS_DIR/$active.pid" && is_uint "$pid" || return 1
-		# Preserve trailing newlines in the final argument across command substitution.
-		owned="$(tr '\000' '\n' <"${JOB_PROC_DIR:-/proc}/$pid/cmdline" && printf .)" || return 1
-		[ "$owned" != . ] || return 1
-	fi
+	local arg=""
 
 	for arg in "$@"; do
 		case "$1:$arg" in
-		geodata-update:/tmp/xraywrt-geodata.* | save-config:/tmp/xraywrt-config.* | apply-lists:/tmp/xraywrt-policy-list.*)
-			case "$owned" in
-			*"
-$arg
-"*) continue ;;
-			esac
-			rm -f "$arg" ;;
+		geodata-update:/tmp/xraywrt-geodata.* | save-config:/tmp/xraywrt-config.* | config-check:/tmp/xraywrt-config.* | apply-lists:/tmp/xraywrt-policy-list.*)
+			rm -f "$arg"
+			;;
 		esac
 	done
 }
 
 job_start_attempt() {
 	local op="$1" id="" active="" started="" pid="" busy_op=""
-	started="$(date +%s)"
-	id="$started-$$"
+
 	# Direct shell callers may start twice in the same second and process.
-	while [ -e "$JOBS_DIR/$id.json" ]; do
+	while started="$(date +%s)" && id="$started-$$" && [ -e "$JOBS_DIR/$id.json" ]; do
 		sleep 1
-		started="$(date +%s)"
-		id="$started-$$"
 	done
 	xraywrt-json build job --arg id "$id" --arg op "$op" --argjson started "$started" >"$JOBS_DIR/$id.json.tmp.$$" &&
 		mv -f "$JOBS_DIR/$id.json.tmp.$$" "$JOBS_DIR/$id.json" || return 1
@@ -190,6 +174,8 @@ job_start_attempt() {
 		fi
 	done
 	job_prune
+	# The slot is ours, so no geodata update is alive: free the RAM a killed one left.
+	rm -rf "$GEODATA_TMP_DIR.update"
 	( /usr/bin/xraywrt job-run "$id" "$@" ) 8>&- 9>&- </dev/null >/dev/null 2>&1 &
 	pid=$!
 	printf '%s\n' "$pid" >"$JOBS_DIR/$id.pid"
@@ -211,11 +197,15 @@ job_execute() {
 	update-lists) lists_refresh ;;
 	apply-lists) lists_apply "$@" ;;
 	save-config) with_lock config_save "$1" ;;
+	# A rejected config is a result; only a check without a verdict fails.
+	config-check) with_lock config_check_json "$1" || { rm -f "$1"; [ -s "$JOBS_DIR/$id.out" ]; } ;;
 	restore-config) with_lock config_restore ;;
 	core-update | update-check | update) package_update "$op" "$@" ;;
-	geodata-update) with_lock geodata_update "$@" ;;
+	geodata-update) geodata_update "$@" ;;
 	auto-update) auto_update ;;
-	service) /etc/init.d/xraywrt "$1" 9>&- >/dev/null && printf '{}\n' ;;
+	service)
+		/etc/init.d/xraywrt "$1" 9>&- >/dev/null && { [ "$1" = stop ] || service_wait_started; } && printf '{}\n'
+		;;
 	esac
 }
 
@@ -225,10 +215,7 @@ job_log_cap() {
 	[ -f "$file" ] || return 0
 	[ "$(wc -c <"$file" 2>/dev/null)" -gt "$max" ] 2>/dev/null || return 0
 	tmp="$file.cap.$$"
-	if tail -c "$max" "$file" >"$tmp" 2>/dev/null && mv -f "$tmp" "$file"; then
-		return 0
-	fi
-	rm -f "$tmp"
+	{ tail -c "$max" "$file" >"$tmp" 2>/dev/null && mv -f "$tmp" "$file"; } || rm -f "$tmp"
 }
 
 # Run in the detached CLI itself: job_start records its PID for reconciliation.
@@ -240,9 +227,7 @@ job_run() {
 		return 1
 	fi
 	shift
-	if ! error="$(job_validate "$@" 2>&1)"; then
-		error="$(printf '%s\n' "$error" | sed 's/^Error: //')"
-	elif [ "$(readlink "$JOBS_DIR/active" 2>/dev/null)" != "$id" ] ||
+	if [ "$(readlink "$JOBS_DIR/active" 2>/dev/null)" != "$id" ] ||
 		[ "$(xraywrt-json get state:op "$JOBS_DIR/$id.json" 2>/dev/null)" != "running:$op" ]; then
 		error="Job is not active: $id"
 	fi

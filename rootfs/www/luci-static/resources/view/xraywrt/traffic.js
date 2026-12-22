@@ -31,7 +31,8 @@ return view.extend(api.guardView({
 				return lists;
 			}).catch((e) => ({ error: api.errorText(e) })),
 			api.read('profile-json'),
-			callLeases().catch(() => null)
+			callLeases().catch(() => null),
+			api.read('service-state-json').catch(() => ({}))
 		]);
 	},
 
@@ -54,10 +55,15 @@ return view.extend(api.guardView({
 		return o;
 	},
 
-	render: function([ lists, profile, leases ]) {
-		// Read-only accounts get no UCI (it holds the subscription links), and this form is UCI.
+	// As on Home. The service stores the reason when a saved change cannot be used.
+	showApplyWarning: function(state) {
+		this.applyWarning.textContent = api.applyWarningText(state);
+		this.applyWarning.hidden = !state.apply_warning;
+	},
+
+	render: function([ lists, profile, leases, state = {} ]) {
 		if (api.readOnly())
-			return E('div', { class: 'mw-page' }, [ api.style(), E('h2', text(_('Rules'))), E('p', { class: 'alert-message warning' }, text(api.ACCESS_DENIED)) ]);
+			return api.deniedPage(_('Rules'));
 		this.listsError = lists.error;
 		this.lists = this.listsError ? { rules: '', src: '', direct_src: '' } : lists;
 		this.edited = {};
@@ -70,28 +76,45 @@ return view.extend(api.guardView({
 			warning.replaceChildren();
 			if (mode === 'core') {
 				warning.appendChild(E('p', text(_('In this mode, traffic already follows the subscription rules. Lines with core or no target change little. Use direct for exceptions.'))));
-				if (!recognizesSites)
-					warning.appendChild(E('p', text(_('Site recognition is not enabled in the configuration, so direct site rules without ports or a protocol are not used. Site rules with ports or a protocol also need recognized traffic.'))));
+				// The notice about skipped direct lines already says it.
+				if (!recognizesSites && !(this.profile.site_tag_warnings || []).some(line => /\[E:(rules_direct_tags|direct_missing)\]/.test(line)))
+					warning.appendChild(E('p', { class: 'alert-message warning' }, text(_('Rules like “example.com direct” do not work now: site recognition is not enabled in the configuration. If the configuration came from your subscription, contact your VPN provider. Rules for IP addresses and devices work. Site rules with ports or a protocol also need recognition.'))));
 			}
 		};
 		updateGuidance(this.profile.mode);
-		const description = _('Choose which sites and devices connect through your subscription’s server (VPN) and which connect directly. These rules apply to the current subscription.');
+		const description = _('Choose which sites and devices connect through your subscription’s server (VPN) and which connect directly. These rules apply to the current subscription.') + ' ' + _('Changes take effect after you save them with the button at the bottom of the page.');
 		const note = api.lockedNote(this.profile, [ 'mode', 'rules' ]);
 		const m = new form.Map('xraywrt', _('Rules'), note ? [ description, note ] : description);
 		const s = m.section(form.NamedSection, 'settings', 'settings');
 
+		const modeLocked = this.profile.locked?.includes('mode');
 		// The mode the configuration gives. An overridden mode hides it unless it sets it.
 		const own = this.profile.mode_source === 'user' ? this.profile.provider?.mode : this.profile.mode;
 		let o;
-		const modeLocked = this.profile.locked?.includes('mode');
+		this.titles = api.LIST_TITLES();
+		// VPN devices apply in fake-ip; direct devices apply in both modes.
+		if (!this.profile.locked?.includes('rules') && (!modeLocked || own === 'fake-ip')) {
+			o = this.devicesOption(s, 'src', '', leases);
+			if (modeKnown && !modeLocked) {
+				o.depends('mode', 'fake-ip');
+				if (own === 'fake-ip') o.depends('mode', 'provider');
+			}
+		}
+
+		this.devicesOption(s, 'direct_src', _('These devices connect directly. IPv6 blocking still applies.'), leases);
+
+		this.rulesOption(s, ports, warning);
+
+		// Last: a risky setting that rarely needs a change.
 		if (!modeKnown && !modeLocked) {
 			o = s.option(form.DummyValue, '_mode', _('Traffic mode'));
 			o.cfgvalue = () => api.modeLabel(this.profile.mode) + ' ' + _('(could not read the configuration)');
 		}
 		else if (!modeLocked) {
-			const meaning = mode => mode === 'core' ? _('Xray handles all traffic except the exclusions below.')
+			const meaning = mode => _('You usually do not need to change this. An unsuitable mode can break access to sites.') + ' ' + (
+				mode === 'core' ? _('Xray handles all traffic except the exclusions below.')
 				: mode === 'fake-ip' ? _('Xray handles fake IPs, selected addresses and devices. Requires FakeDNS and a regular DNS server.')
-				: _('The subscription does not specify a traffic mode.');
+				: _('The subscription does not specify a traffic mode.'));
 			const modeOption = api.providerScalar(this.profile, form.ListValue, 'mode', (Type) => {
 				const mode = s.option(Type, 'mode', _('Traffic mode'), meaning(this.profile.mode));
 				mode.value('core', api.modeLabel('core'));
@@ -107,24 +130,12 @@ return view.extend(api.guardView({
 			};
 		}
 
-		this.titles = api.LIST_TITLES();
-		// VPN devices apply in fake-ip; direct devices apply in both modes.
-		if (!this.profile.locked?.includes('rules') && (!modeLocked || own === 'fake-ip')) {
-			o = this.devicesOption(s, 'src', '', leases);
-			if (modeKnown && !modeLocked) {
-				o.depends('mode', 'fake-ip');
-				if (own === 'fake-ip') o.depends('mode', 'provider');
-			}
-		}
-
-		this.devicesOption(s, 'direct_src', _('These devices connect directly. IPv6 blocking still applies.'), leases);
-
-		this.rulesOption(s, ports, warning);
-
 		this.map = m;
 		return m.render().then((node) => {
 			// Right after the heading and description, like on the other pages.
-			const notice = api.jobNotice();
+			this.applyWarning = E('div', { role: 'status', class: 'alert-message warning', style: 'white-space: pre-line' });
+			this.showApplyWarning(state);
+			const notice = E('div', [ api.jobNotice(), this.applyWarning ]);
 			const heading = node.querySelector?.('.cbi-map-descr') || node.querySelector?.('h2');
 			if (heading?.after)
 				heading.after(notice);
@@ -179,8 +190,12 @@ return view.extend(api.guardView({
 				ports,
 				E('p', text(_('Other site forms: keyword:video, regexp:^cdn[0-9]+\\.example\\.com$, ext:custom.dat:tag. Comments start with #. Saving is refused until every line is valid.')))
 			]);
-			return E('div', {}, [ node, E('div', { class: 'cbi-value-description' },
-				text(_('One rule per line: a site or address, then an optional target. Use direct to bypass the VPN. Use core or omit the target to follow the subscription rules.'))),
+			return E('div', {}, [ node, E('div', { class: 'cbi-value-description' }, text([
+					_('One rule per line. To open a site without the VPN, write its name, a space and the word direct, for example: example.com direct.'),
+					// No list of names to point at when it is hidden or empty.
+					...(targets.length ? [ _('To send a site through a particular server, use a name from “Servers and groups” instead of direct.') ] : []),
+					_('Without a second word, the subscription rules decide.')
+				].join(' '))),
 				E('div', { class: 'mw-row' }, [
 					...(targets.length > TARGETS_SHOWN ? [ api.toggle(arrowLabel(_('Servers and groups'), '▾'), arrowLabel(_('Servers and groups'), '▴'), tags) ] : []),
 					api.toggle(arrowLabel(_('Rule examples and syntax'), '▾'), arrowLabel(_('Rule examples and syntax'), '▴'), format)
@@ -234,6 +249,9 @@ return view.extend(api.guardView({
 				(/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(entry) || /^\d+\.\d+\.\d+\.\d+$/.test(entry)) && !connected.has(entry));
 			missing.textContent = absent.length ? _('Not connected now: %s').format(absent.join(', ')) : '';
 		};
+		// input: a note that first appears on change (blur) moves Save between mouse down and mouse up.
+		area.addEventListener('input', updateMissing);
+		// change: the picker adds lines from code.
 		area.addEventListener('change', updateMissing);
 		updateMissing();
 
@@ -283,16 +301,8 @@ return view.extend(api.guardView({
 
 	// Lists first: a rejected list must not save or re-render the form.
 	handleSaveApply: async function(ev, mode) {
-		if (api.jobRunning) {
-			try {
-				const status = await api.read('job-status');
-				api.notify(_('"%s" is running…').format(api.jobLabel(status.op)));
-			}
-			catch (e) {
-				api.notify(api.errorText(e), 'error');
-			}
-			return;
-		}
+		if (api.jobRunning)
+			return api.notify(_('Another operation is running. Wait until it finishes.'));
 		if (this.saving)
 			return;
 		this.saving = true;
@@ -319,10 +329,13 @@ return view.extend(api.guardView({
 			}
 			const changes = await uci.changes();
 			if (Object.keys(changes).some((config) => changes[config].length)) {
-				if (listResult?.apply_status === 'partial') api.keepResult(listResult);
+				// The reloaded page shows a stored warning itself.
+				if (listResult?.skipped) api.keepResult({ skipped: listResult.skipped });
 				return ui.changes.apply(mode == '0');
 			}
 			api.notifyResult(listResult, _('Changes applied.'));
+			// The notice has the reason already.
+			this.showApplyWarning(listResult?.warnings?.length ? {} : await api.read('service-state-json').catch(() => ({})));
 		}
 		catch (e) {
 			api.notify(api.errorText(e), 'error');

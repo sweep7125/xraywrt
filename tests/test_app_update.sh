@@ -2,7 +2,7 @@
 set -euo pipefail
 source "$(dirname "$0")/testlib.sh"
 source "$(dirname "$0")/core_fixture.sh"
-load_modules app.sh
+load_modules service.sh app.sh
 
 # shellcheck disable=SC2154 # core_fixture.sh
 state="$tmpdir/installed"
@@ -17,7 +17,9 @@ pkg_version() {
 }
 app_clear_cache() { :; }
 service_running() { [[ $active == 1 && ! -f $tmpdir/gone ]]; }
+supervisor_alive() { [[ ! -f $tmpdir/orphan ]]; }
 core_service_start() {
+	[ ! -f "$USER_STOP_FILE" ] || return 0
 	echo start >>"$tmpdir/starts"
 	[[ $fault != gone-failure ]]
 }
@@ -57,10 +59,15 @@ apk() {
 		if [[ $version == "$installed" && $fault == metadata ]]; then version=0.1.9-r2; fi
 		name=${2##*/}; printf 'name: %s\nversion: %s\n' "${name%.apk}" "$version" ;;
 	add)
+		# pkg_install_file's dependency check.
+		[[ $2 != --simulate ]] || return 0
 		echo "$*" >>"$tmpdir/adds"
+		[[ $fault != busy ]] || { echo 'ERROR: Unable to lock database: Interrupted system call' >&2; return 1; }
+		[[ $fault != read-only ]] || { echo 'ERROR: Unable to lock database: Read-only file system' >&2; return 1; }
 		[[ $fail_add != 1 ]] || return 1
 		if [[ $version == "$installed" ]]; then
 			if [[ $fault == gone-* ]]; then touch "$tmpdir/gone"; fi
+			if [[ $fault == orphan ]]; then touch "$tmpdir/orphan"; fi
 			if [[ $fault == gone-stop ]]; then touch "$USER_STOP_FILE"; fi
 			[[ $fault != restore-failure ]] || return 1
 			[[ $fault != restore-mismatch ]] || return 0
@@ -86,7 +93,9 @@ for fault in network asset checksum metadata ru; do
 done
 for fault in network ru; do
 	echo "$installed" >"$state"
-	rollback_optional=true upgrade 2>/dev/null | jq -e '.updated and (.warnings | length == 1)' >/dev/null
+	app_warning=""
+	rollback_optional=true upgrade 2>/dev/null
+	assert_true "optional rollback $fault warns" test -n "$app_warning"
 	assert_eq 0.2.3-r1 "$(cat "$state")" "optional rollback $fault installs"
 	rm "$tmpdir/adds"
 	pass "app installs without rollback copy when optional: $fault"
@@ -101,6 +110,14 @@ assert_eq "$installed" "$(cat "$state")" 'old app retained'
 assert_false 'failed install disarms the skip-start marker' test -e "$SKIP_START_FILE"
 assert_eq 1 "$(wc -l <"$tmpdir/adds")" 'no unnecessary rollback'
 assert_file_not_contains "$tmpdir/urls" luci-i18n 'no translation downloaded when absent'
+fault=busy
+assert_false 'busy package database' upgrade 2>"$tmpdir/error"
+assert_eq 'Error: another installation is running, nothing was installed [E:pkg_busy]' "$(cat "$tmpdir/error")" 'busy package database: plain reason only'
+fault=read-only
+assert_false 'read-only package database' upgrade 2>"$tmpdir/error"
+assert_file_contains "$tmpdir/error" 'Read-only file system' 'read-only flash: the real reason'
+assert_file_not_contains "$tmpdir/error" pkg_busy 'read-only flash is not another installation'
+fault=none
 pass 'app checksum and install failures keep old version'
 with_ru=0 fail_add=2
 assert_false 'postinst failure' upgrade 2>"$tmpdir/error"
@@ -109,7 +126,7 @@ assert_eq "$installed" "$(cat "$state")" 'postinst failure restores previous app
 pass 'app restores a package changed before apk reported failure'
 with_ru=1 fail_add=0 ready=0
 assert_false 'health failure' upgrade 2>"$tmpdir/error"
-assert_file_contains "$tmpdir/error" '[E:app_restore_unhealthy]' 'rollback readiness failure reported'
+assert_file_contains "$tmpdir/error" '[E:app_restored]' 'health failure reported'
 assert_eq "$installed" "$(cat "$state")" 'rollback installed'
 assert_file_contains "$tmpdir/adds" '/new/luci-i18n-xraywrt-ru.apk' 'upgrade installed translation'
 assert_file_contains "$tmpdir/adds" '/old/luci-i18n-xraywrt-ru.apk' 'restore installed translation'
@@ -121,31 +138,32 @@ for fault in restore-failure restore-mismatch restore-ru-mismatch; do
 	rm -f "$tmpdir/ru-mismatch"
 	pass "app reports $fault"
 done
-for fault in gone-start gone-failure gone-stop; do
+for fault in gone-start gone-failure gone-stop orphan; do
 	: >"$tmpdir/starts"
 	assert_false "$fault" upgrade 2>"$tmpdir/error"
-	expected=app_restored starts=1
-	if [[ $fault == gone-failure ]]; then expected=app_restore_unhealthy; fi
+	starts=1
 	if [[ $fault == gone-stop ]]; then starts=0; fi
-	assert_file_contains "$tmpdir/error" "[E:$expected]" "$fault reported"
+	assert_file_contains "$tmpdir/error" "[E:app_restored]" "$fault reported"
 	assert_eq "$starts" "$(wc -l <"$tmpdir/starts")" "$fault service starts"
-	rm -f "$tmpdir/gone" "$USER_STOP_FILE"
-	pass "app rollback with missing service PID: $fault"
+	rm -f "$tmpdir/gone" "$tmpdir/orphan" "$USER_STOP_FILE"
+	pass "app rollback without a complete service: $fault"
 done
 echo "$installed" >"$state"
 fault=none active=0
-upgrade | jq -e '.updated' >/dev/null
+upgrade
 pass 'stopped service needs no readiness check or restart'
 echo "$installed" >"$state"
 active=1
 no_rollback=true
 echo '{}' >"$tmpdir/state"
 assert_false 'no rollback after startup failure' upgrade 2>"$tmpdir/error"
-assert_file_contains "$tmpdir/error" '[E:app_start_no_rollback]' 'startup failure not masked by warning'
+assert_file_contains "$tmpdir/error" '[E:app_failed_no_rollback]' 'startup failure not masked by warning'
 pass 'app startup failure without rollback is an error'
 echo "$installed" >"$state"
 ready=1
-upgrade 2>/dev/null | jq -e '.updated and .version == "0.2.3-r1" and (.warnings | length == 1)' >/dev/null
+app_warning=""
+upgrade 2>/dev/null
+assert_true 'no rollback package: warning' test -n "$app_warning"
 pass 'unpublished installed release warns without blocking the app update'
 
 load_modules update.sh
@@ -192,3 +210,29 @@ for run in nightly update revoked; do
 	assert_eq 0.2.3-r1 "$(cat "$state")" "$run installs without the rollback copy"
 done
 pass 'rollback download failure blocks only a nightly update of a non-revoked app'
+
+# A restart would build the settings that were refused: the app update waits, and the version is not marked as failed.
+fault=none revoked='[]'
+for op in update nightly; do
+	echo "$installed" >"$state"
+	manifest "$installed" >"$UPDATE_STATE"
+	: >"$tmpdir/adds"
+	: >"$tmpdir/urls"
+	printf 'Not in use [E:apply_rejected]\nNOSUCH [E:config_rejected]\n' >"$APPLY_WARNING_FILE"
+	if package_update "$op" >/dev/null 2>"$tmpdir/error"; then fail "$op does not wait"; fi
+	assert_eq "Error: The XrayWRT update waits until the saved settings work. [E:app_waits]
+Not in use [E:apply_rejected]
+NOSUCH [E:config_rejected]" "$(cat "$tmpdir/error")" "$op: the stored reason"
+	assert_eq "$installed" "$(cat "$state")" "$op: app kept"
+	assert_eq '' "$(cat "$tmpdir/adds" "$tmpdir/urls")" "$op: nothing downloaded or installed"
+	assert_eq app "$(jq -r .last_result.changes "$UPDATE_STATE")" "$op: still offered"
+	rm "$APPLY_WARNING_FILE"
+	package_update nightly | jq -e '.updated' >/dev/null || fail "$op: not marked as failed"
+done
+echo "$installed" >"$state"
+manifest "$installed" >"$UPDATE_STATE"
+echo 'Not in use [E:apply_rejected]' >"$APPLY_WARNING_FILE"
+active=0
+package_update nightly | jq -e '.updated' >/dev/null || fail 'a stopped service does not hold the update'
+rm "$APPLY_WARNING_FILE"
+pass 'the app update waits while a running service cannot use the saved settings'

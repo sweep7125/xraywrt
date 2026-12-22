@@ -22,11 +22,11 @@ for field in remarks unknown warning; do
 done
 pass 'display fields cannot inject profile records'
 
-# Display sanitation can collide, but the catalog and selected source identity cannot.
+# Display sanitation can collide, but the selected source identity cannot.
 jq -n '[{remarks:"Имя\n A",outbounds:[{tag:"first",protocol:"freedom"}]},
  {remarks:"Имя  A",outbounds:[{tag:"second",protocol:"freedom"}]}]' >"$tmpdir/src.json"
 cp "$tmpdir/src.json" "$tmpdir/source.before"
-assert_eq '["Имя\n A","Имя  A"]' "$(xraywrt-json profiles "$tmpdir/src.json" | jq -c .)" 'original names in catalog'
+assert_eq '["Имя  A"]' "$(xraywrt-json profiles "$tmpdir/src.json" | jq -c .)" 'a name with control bytes is not offered'
 for name in $'Имя\n A' 'Имя  A'; do
  filter="$(jq -nr --arg n "$name" '".profile = " + ($n | tojson)')"
  gen "$tmpdir/src.json" "$filter"
@@ -95,9 +95,9 @@ SUBSCRIPTION_META_FILE="$tmpdir/meta"
 printf '{"header_interval":"6"}\n' >"$SUBSCRIPTION_META_FILE"
 fake_uci_set xraywrt.settings.subscription_interval never
 settings_load
-assert_eq 0 "$SUBSCRIPTION_INTERVAL" 'router-only auto-update cannot come from provider'
+assert_eq 0 "$(settings_subscription_interval)" 'router-only auto-update cannot come from provider'
 assert_eq 0 "$DISABLE_QUIC" 'approved provider settings still apply'
-assert_eq 'disable_quic ' "$PROVIDER_KEYS" 'only approved provider keys are advertised'
+assert_eq 'disable_quic 0' "$(settings_provider_entries)" 'only approved provider keys are advertised'
 pass 'shell reader whitelists provider settings'
 )
 ;; esac
@@ -143,9 +143,11 @@ case "${1:-all}" in all|locked-rebuild)
 
  load_modules pkg.sh status.sh
  service_running() { return 1; }
+ supervisor_alive() { return 1; }
+ nft_active() { return 1; }
  route_state_read() { :; }
+ route_rule_present() { return 1; }
  core_version() { :; }
- lists_count() { echo 0; }
  rm -f "$PROFILE_FILE"
  jq '.dns.servers=["fakedns","1.1.1.1"] | .xraywrt = {"disable-quic":true,"mode":"fake-ip"}' "$FX/src/single.json" >"$XRAY_CONFIG"
  settings_load

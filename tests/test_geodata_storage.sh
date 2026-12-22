@@ -36,12 +36,11 @@ geodata_stage_file "$tmpdir/upload" a.dat
 geodata_stage_file "$tmpdir/upload" b.dat
 (
  cp() { [ "$2" != "$XRAY_SHARE_DIR/b.dat.new" ] || return 1; command cp "$@"; }
- assert_false 'second flash copy fails before journal' geodata_publish
+ assert_false 'second flash copy fails before the first rename' geodata_publish
  geodata_settle err
  assert_false 'failed preparation removes first backup link' test -e "$XRAY_SHARE_DIR/a.dat.old"
  assert_false 'failed preparation removes first new file' test -e "$XRAY_SHARE_DIR/a.dat.new"
  assert_false 'failed preparation removes second backup link' test -e "$XRAY_SHARE_DIR/b.dat.old"
- assert_false 'failed preparation removes temporary journal' test -e "$XRAY_SHARE_DIR/.geodata-transaction.tmp"
  assert_eq old-a "$(cat "$XRAY_SHARE_DIR/a.dat")" 'failed preparation preserves active bytes'
 )
-pass 'pre-journal write failure cleans all flash preparation'
+pass 'write failure cleans all flash preparation'

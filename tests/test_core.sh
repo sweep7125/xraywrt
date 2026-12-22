@@ -97,7 +97,26 @@ jq -e '(.inbounds | map(.tag) | index("xraywrt-tproxy4")) == null and .outbounds
 rm -f "$XRAY_CONFIG"
 pass 'missing geodata tests the base config'
 
+# A running service would restart on settings that do not work: keep the old core.
+(
+	service_running() { return 0; }
+	: >"$CORE_TEST_LOG"
+	echo '{"outbounds": []}' >"$XRAY_CONFIG"
+	assert_false 'running: rejected config' core_candidate_test "$tmpdir/asset"
+	case "$CORE_ERROR" in *'[E:core_waits|'?*) ;; *) fail "running: rejected config: $CORE_ERROR" ;; esac
+	cp "$ROOT_DIR/tests/fixtures/xray/src/single.json" "$XRAY_CONFIG"
+	assert_false 'running: missing geodata' core_candidate_test "$tmpdir/asset"
+	assert_eq 'the saved settings do not work yet: geoip.dat [E:core_waits|geoip.dat]' "$CORE_ERROR" 'running: missing geodata named'
+	assert_eq '' "$(cat "$CORE_TEST_LOG")" 'running: no base config test'
+)
+rm -f "$XRAY_CONFIG"
+pass 'a running service gets no new core while the saved settings do not work'
+
 # A rejecting core is reported with its last line.
 if REJECT=1 core_candidate_test "$tmpdir/asset" 2>/dev/null; then fail 'rejected config accepted'; fi
 assert_eq 'new core rejects the current config: Failed to start: main: failed to load config files: [x/ > bad [E:core_config|Failed to start: main: failed to load config files: [x/ > bad]' "$CORE_ERROR" 'run -test failure text'
 pass 'candidate rejection text'
+# Killed for lack of memory: not the candidate's fault.
+if OOM=1 core_candidate_test "$tmpdir/asset" 2>/dev/null; then fail 'killed check accepted'; fi
+assert_eq 'Not enough memory to check the configuration [E:config_test_oom]' "$CORE_ERROR" 'killed check says memory, not rejection'
+pass 'candidate check killed for lack of memory'

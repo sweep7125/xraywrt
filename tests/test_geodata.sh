@@ -128,12 +128,6 @@ rm -f "$share"/*
 printf x | tee "$share/geosite.dat" "$share/geoip.dat" "$share/old.dat" "$share/mine.dat" "$share/ref.dat" >/dev/null
 printf 'mine.dat\n' >"$GEODATA_MANUAL_FILE"
 profile 'geodata geosite.dat https://cdn.example.com/geosite.dat' 'geodata-ref ref.dat' 'geodata-ref geosite.dat'
-(
- printf 'geodata geoip.dat https://cdn.example.com/geoip.dat\n' >"$tmpdir/prune.profile"
- geodata_assets() { return 1; }
- geodata_prune "$tmpdir/prune.profile" || fail 'failed enumeration should skip pruning'
- assert_true 'failed enumeration preserves unreferenced assets' test -f "$share/geoip.dat"
-)
 touch "$share/notes" "$share/-x.dat"
 (
  cat() { return 2; }
@@ -205,9 +199,16 @@ pass 'config test fetches geodata'
  assert_false 'unknown core geodata state requires restart' geodata_unchanged
  printf 'aaaa' >"$XRAY_SHARE_DIR/geosite.dat"
  geodata_snapshot
- sha256sum "$XRAY_SHARE_DIR/geosite.dat" >"$tmpdir/expected-snapshot"
- assert_true 'snapshot preserves sha256sum byte format' cmp -s "$tmpdir/expected-snapshot" "$RUNTIME_CONFIG.geodata"
+ assert_eq "$(sha256sum "$XRAY_SHARE_DIR/geosite.dat")" "$(grep "$GEODATA_HASH_LINE" "$RUNTIME_CONFIG.geodata")" 'snapshot keeps the content hashes'
  assert_true 'unchanged core files permit hot apply' geodata_unchanged
+ # Unchanged stamps: tens of megabytes are not read again.
+ (
+  sha256sum() { case "$*" in *.dat*) echo read >>"$tmpdir/reads" ;; esac; command sha256sum "$@"; }
+  geodata_unchanged && geodata_snapshot && geodata_hashes >/dev/null
+  assert_false 'untouched files are not hashed again' test -e "$tmpdir/reads"
+  touch "$XRAY_SHARE_DIR/geosite.dat"
+  assert_true 'rewritten with the same bytes: unchanged' geodata_unchanged
+ )
  printf 'new category' >"$XRAY_SHARE_DIR/new.dat"
  assert_true 'new un-cached file permits hot apply' geodata_unchanged
  cp -p "$XRAY_SHARE_DIR/geosite.dat" "$tmpdir/stamp"

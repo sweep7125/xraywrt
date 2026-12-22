@@ -7,12 +7,12 @@ LIB="${XRAYWRT_LIB_DIR:-/usr/lib/xraywrt}"
 usage() {
 	cat >&2 <<'EOF'
 Usage: xraywrt <command>
-Service:  prepare | run-service | wait-stopped | stop-now | reload | migrate | uninstall
+Service:  run-service | wait-started | wait-stopped | stop-now | reload | migrate | uninstall
 Config:   read-config [tmp] | runtime-config | report-config | save-config <tmp> | restore-config
-          profiles | config-check [tmp]
-Subscr.:  subscription-json [--mask] | set-subscription <url> <0|1> | update-subscription [url]
+          profiles | config-check [tmp] | space-check
+Subscr.:  subscription-json [--mask] | update-subscription [url]
 Lists:    lists-json | apply-lists <rules-tmp|-> <src-tmp|-> <direct-src-tmp|->
-Updates:  auto-update | net-refresh | update-check | update | core-version-json
+Updates:  auto-update | net-refresh | update-check | update
           core-update [--no-rollback]
 Balancers: balancers | balancer-set <tag> <target|"">
 Status:   status-json | service-state-json | profile-json | diagnostics-json | logs-json [lines]
@@ -32,19 +32,16 @@ case "$cmd" in
 job-start) job_start "$@" ;;
 job-run) job_run "$@" ;;
 job-status) job_status "$@" ;;
-prepare) service_prepare_cmd ;;
 run-service) run_service ;;
+wait-started) service_wait_started ;;
 wait-stopped) service_wait_stopped ;;
 stop-now)
 	need_args $# 0
 	# Not a job: Stop must work while a long job holds the only job slot.
-	( /etc/init.d/xraywrt stop ) 8>&- 9>&- </dev/null >/dev/null 2>&1 &
+	# The file first: it ends the waits of that job while init's stop may still queue.
+	ensure_dir "$PKG_STATE_DIR" && : >"$USER_STOP_FILE"
+	/etc/init.d/xraywrt stop 8>&- 9>&- </dev/null >/dev/null 2>&1 &
 	printf '{}\n'
-	;;
-recover-runtime)
-	need_args $# 1
-	is_uint "$1" || usage
-	with_lock service_recovery_reload "$1"
 	;;
 uninstall)
 	need_args $# 0
@@ -52,7 +49,7 @@ uninstall)
 	/etc/init.d/xraywrt stop 9>&- >/dev/null 2>&1 || true
 	with_lock uninstall_cleanup
 	;;
-reload) with_lock service_reload ;;
+reload) with_lock service_reload "$@" ;;
 migrate) with_lock migrate ;;
 read-config) config_read_json "${1:-}" ;;
 runtime-config)
@@ -79,13 +76,13 @@ config-check)
 	[ $# -le 1 ] || usage
 	RUNTIME_LOCK_TIMEOUT=5 with_lock config_check_json "${1:-}"
 	;;
+space-check)
+	need_args $# 0
+	uci_space_check
+	;;
 subscription-json)
 	[ $# -eq 0 ] || [ "$*" = --mask ] || usage
 	subscription_json "$@"
-	;;
-set-subscription)
-	need_args $# 2
-	with_lock subscription_set "$1" "$2"
 	;;
 lists-json)
 	need_args $# 0
@@ -100,9 +97,8 @@ lists-json)
 	;;
 auto-update)
 	settings_load || exit 1
-	if ! subscription_due && ! package_update_due; then
-		[ "$LISTS_INTERVAL" -gt 0 ] || exit 0
-		urls="$(lists_urls)" || exit 1
+	if ! subscription_due && [ -z "$(packages_due)" ]; then
+		urls="$(lists_due_urls)" || exit 1
 		[ -n "$urls" ] || exit 0
 	fi
 	job_start auto-update >/dev/null
@@ -118,7 +114,6 @@ save-config | restore-config | update-subscription | apply-lists | update-check 
 	esac
 	job_execute "$cmd" "$@"
 	;;
-core-version-json) core_version_json ;;
 diagnostics-json)
 	need_args $# 0
 	diagnostics_json

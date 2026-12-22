@@ -29,6 +29,7 @@ ip() {
 }
 events="$tmpdir/events"
 route_setup() { :; }
+route_active() { return 0; }
 
 check_wan_dns() (
  local scenario="$1"
@@ -97,6 +98,13 @@ check_refresh() (
   net_refresh
   assert_eq $'dns\nnft' "$(cat "$events")" 'missing policy table refreshes despite same fingerprint'
   ;;
+ route_missing)
+  : >"$events"
+  route_active() { return 1; }
+  route_setup() { echo route >>"$events"; }
+  net_refresh
+  assert_eq $'dns\nroute\nnft' "$(cat "$events")" 'missing policy route is repaired despite same fingerprint'
+  ;;
  prefix4 | prefix6 | dns)
   : >"$events"
   case "$scenario" in
@@ -140,18 +148,23 @@ check_ipv6_enable() (
  echo 1 >"$ROUTE_PROC_ROOT/sys/net/ipv6/conf/all/disable_ipv6"
  rm -f "$NET_FP_FILE"
  : >"$events"
+ rm -f "$tmpdir"/kernel.*
  ip() {
   case "$*" in
-  '-4 route show table main' | '-6 route show table main' | '-4 route show default' | '-6 route show default') : ;;
-  '-4 rule show') echo '50: from all fwmark 0x1/0x1 lookup 100' ;;
-  '-6 rule show') : ;;
-  *) echo "$*" >>"$events" ;;
+  *' route show table main' | *' route show default') : ;;
+  *' rule show' | *' route show table 100') cat "$tmpdir/kernel.${1#-}.$2" 2>/dev/null || : ;;
+  *)
+   echo "$*" >>"$events"
+   case "$*" in
+   *' route replace local default dev lo table 100') echo 'local default dev lo scope host' >"$tmpdir/kernel.${1#-}.route" ;;
+   *' rule add '*) printf '50:\tfrom all fwmark 0x8000000/0x8000000 lookup 100\n' >"$tmpdir/kernel.${1#-}.rule" ;;
+   esac ;;
   esac
  }
  dns_apply() { :; }
  nft_apply() {
   if route_ipv6_enabled; then
-   assert_file_contains "$events" '-6 rule add fwmark' 'v6 routing installed before nft'
+   assert_true 'v6 routing installed before nft' test -s "$tmpdir/kernel.6.rule"
   fi
  }
  net_refresh
@@ -163,6 +176,14 @@ check_ipv6_enable() (
  : >"$events"
  net_refresh
  assert_eq '' "$(cat "$events")" 'unchanged fingerprint skips route setup too'
+ for lost in 4.route 4.rule 6.route 6.rule; do
+  rm "$tmpdir/kernel.$lost"
+  net_refresh
+  assert_true "lost $lost restored with an unchanged fingerprint" test -s "$tmpdir/kernel.$lost"
+  : >"$events"
+  net_refresh
+  assert_eq '' "$(cat "$events")" "nothing to repair after $lost"
+ done
 )
 check_ipv6_enable
 pass 'net refresh restores IPv6 routing before nft on runtime enable'
@@ -189,10 +210,51 @@ check_invalidation() (
 )
 
 failed=0
-for scenario in same ipv6_toggle table_missing prefix4 prefix6 dns failure snapshot; do
+for scenario in same ipv6_toggle table_missing route_missing prefix4 prefix6 dns failure snapshot; do
  if check_refresh "$scenario"; then pass "net refresh fingerprint: $scenario"; else failed=1; fi
 done
 for scenario in start stop settings lists dns nft_failure dns_failure; do
  if check_invalidation "$scenario"; then pass "net fingerprint invalidation: $scenario"; else failed=1; fi
 done
+
+# Hotplug does not run on ifdown: settings refused during an outage meet the old fingerprint when the WAN is back.
+check_refused() (
+ local scenario="$1" reason='config: no WAN DNS server to replace localhost'
+ rm -f "$NET_FP_FILE" "$PROFILE_FILE"
+ mkdir -p "${PROFILE_FILE%/*}"
+ dns_apply() { rm -f "$NET_FP_FILE"; }
+ nft_apply() { :; }
+ cron_update() { :; }
+ service_ready() { return 0; }
+ policy_apply() { dns_apply; apply_warning_lists -E; }
+ net_refresh
+ case "$scenario" in
+ other) reason='new config failed to start, previous restored [E:config_start]' ;;
+ changed) echo uses-wan-dns >"$PROFILE_FILE"; reason=other; printf 'nameserver 10.0.0.9\n' >"$DNS_AUTO_RESOLVFILE" ;;
+ no_dns) : >"$DNS_AUTO_RESOLVFILE" ;;
+ esac
+ printf 'saved [E:apply_rejected]\n%s\n' "$reason" >"$APPLY_WARNING_FILE"
+ runtime_refresh() { echo runtime >>"$events"; [ "$scenario" != fails ] || { err_code config_start 'did not start'; return 2; }; }
+ : >"$events"
+ net_refresh 2>/dev/null || :
+ net_refresh 2>/dev/null || :
+ case "$scenario" in
+ back | changed)
+  assert_eq runtime "$(cat "$events")" "$scenario: one new try"
+  assert_false "$scenario: settings in use have no warning" test -e "$APPLY_WARNING_FILE"
+  ;;
+ fails)
+  assert_eq runtime "$(cat "$events")" 'a config that does not start is tried once, not at every event'
+  assert_eq 'E:apply_rejected E:config_start' "$(grep -o 'E:[a-z_]*' "$APPLY_WARNING_FILE" | tr '\n' ' ' | sed 's/ $//')" 'the new reason replaces the old one'
+  ;;
+ *)
+  assert_eq '' "$(cat "$events")" "$scenario: no new try"
+  assert_true "$scenario: warning kept" grep -q apply_rejected "$APPLY_WARNING_FILE"
+  ;;
+ esac
+ rm -f "$APPLY_WARNING_FILE"
+ printf 'nameserver 10.0.0.1\n' >"$DNS_AUTO_RESOLVFILE"
+)
+for s in back fails other no_dns changed; do check_refused "$s"; done
+pass 'settings refused for lack of a WAN DNS server are tried again when it is back'
 exit "$failed"

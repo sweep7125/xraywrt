@@ -14,7 +14,7 @@ update_sources() {
 # The origin (first source) is asked first: nothing can be newer, so its accepted manifest ends the search.
 # Otherwise every source is asked: a stale mirror or proxy must not hide a newer signed manifest.
 update_fetch() {
-	local url="" file="$dir/candidate" ru="" arch="" core="$installed_core" published="" best=0 schema_rejected="" n=0
+	local url="" file="$dir/candidate" ru="" arch="" core="$installed_core" published="" best=0 n=0
 
 	arch="$(openwrt_arch)"
 	# A second fetch in one check (update_beta_term) must not report the first one's rejections.
@@ -27,15 +27,11 @@ update_fetch() {
 		http_fetch "$url" "$file" 65536 10 0 </dev/null || continue
 		http_fetch "$url.sig" "$file.sig" 4096 10 0 </dev/null || continue
 		usign -V -q -m "$file" -x "$file.sig" -P "$UPDATE_KEYS" </dev/null || continue
-		if xraywrt-json update-plan "$file" "$dir/state" "$arch" "$installed_app" "$core" "$ru" "$UPDATE_CHANNEL" >"$file.plan" 2>"$dir/rejected"; then
-			published="$(xraywrt-json get published "$file.plan")" || return 1
-			[ "$published" -gt "$best" ] || continue
-			best="$published"
-			mv "$file" "$dir/manifest.json" && mv "$file.plan" "$dir/plan" || return 1
-			continue
-		fi
-		# A source can serve a newer schema's signed bytes at this URL: skip it, report it only if no source has schema 1.
-		if grep -qF '[E:update_schema]' "$dir/rejected"; then schema_rejected="$(cat "$dir/rejected")"; fi
+		xraywrt-json update-plan "$file" "$dir/state" "$arch" "$installed_app" "$core" "$ru" "$UPDATE_CHANNEL" >"$file.plan" 2>"$dir/rejected" || continue
+		published="$(xraywrt-json get published "$file.plan")" || return 1
+		[ "$published" -gt "$best" ] || continue
+		best="$published"
+		mv "$file" "$dir/manifest.json" && mv "$file.plan" "$dir/plan" || return 1
 	done <<SOURCES
 $(update_sources)
 SOURCES
@@ -43,8 +39,7 @@ SOURCES
 		UPDATE_MANIFEST="$dir/manifest.json"
 		return 0
 	fi
-	if [ -n "$schema_rejected" ]; then printf '%s\n' "$schema_rejected" >&2
-	elif [ -s "$dir/rejected" ]; then cat "$dir/rejected" >&2; else err_code update_manifest 'Cannot download a verified update manifest'; fi
+	if [ -s "$dir/rejected" ]; then cat "$dir/rejected" >&2; else err_code update_manifest 'Cannot download a verified update manifest'; fi
 	return 1
 }
 
@@ -57,16 +52,14 @@ update_beta_term() {
 	stable="$(xraywrt-json get stable "$dir/plan")" || return 1
 	since="$(uci_get beta_since)"
 	if ! is_uint "$since"; then
-		if ! { uci_set beta_since "$stable" && uci_commit; }; then
-			err 'Cannot save the update channel'
-			return 1
-		fi
-		return 0
+		uci_set beta_since "$stable" || { err 'Cannot save the update channel'; return 1; }
+		uci_commit
+		return
 	fi
 	[ "$stable" -gt "$since" ] || return 0
 	uci -q delete "$PKG_CONFIG.settings.update_channel"
 	uci -q delete "$PKG_CONFIG.settings.beta_since"
-	uci_commit || { err 'Cannot save the update channel'; return 1; }
+	uci_commit || return 1
 	log 'Beta updates ended with a stable release; update channel is Stable'
 	# The beta manifest must not become the stable floor if no stable manifest is accepted.
 	UPDATE_CHANNEL=stable UPDATE_MANIFEST=""
@@ -74,7 +67,7 @@ update_beta_term() {
 }
 
 update_save() {
-	printf '%s\n' "$1" | atomic_output "$UPDATE_STATE" xraywrt-json update-state "$dir/state" "$UPDATE_MANIFEST" "$(pkg_version luci-app-xraywrt)" "$UPDATE_FAILED" "$op"
+	printf '%s\n' "$1" | atomic_output "$UPDATE_STATE" synced xraywrt-json update-state "$dir/state" "$UPDATE_MANIFEST" "$(pkg_version luci-app-xraywrt)" "$UPDATE_FAILED" "$op"
 }
 
 update_decide() {
@@ -83,10 +76,12 @@ update_decide() {
 	[ -n "$installed" ] || return 0
 	revoked="$(xraywrt-json get "${name}_revoked" "$dir/plan")" || return 1
 	[ "$revoked" != true ] || revoked_any=true
-	# Only unattended installs skip a version that failed here; a manual run retries it.
-	if [ "$op" = nightly ] && [ "$(xraywrt-json get "${name}_failed" "$dir/plan")" = true ]; then
-		skipped="$name $target"
-		return 0
+	# Unattended installs skip a version that failed here; a manual run retries it, unless the offer on the page leaves it out.
+	if [ "$(xraywrt-json get "${name}_failed" "$dir/plan")" = true ]; then
+		case "$op: $(xraywrt-json get offer "$dir/plan") " in
+		"update:  " | "update:"*" $name "*) ;;
+		nightly:* | update:*) skipped="$name $target"; return 0 ;;
+		esac
 	fi
 	cmp="$(apk version -t "$installed" "$target")" || return 1
 	case "$cmp" in
@@ -100,10 +95,10 @@ update_decide() {
 
 update_run() {
 	local installed_app="" installed_core="" app="" order='app core' changes="" revoked_any=false skipped="" no_rollback=false name="" updated=false
-	# Read by app_upgrade/core_pkg_update: a failed rollback download only warns.
+	# Read by app_upgrade/core_update: a failed rollback download only warns.
 	local rollback_optional=false
-	# Set by core_pkg_update when the core goes in without a rollback copy.
-	local core_warning="" warnings=""
+	# Set by them when the package goes in without a rollback copy.
+	local app_warning="" core_warning="" warnings=""
 
 	installed_app="$(pkg_version luci-app-xraywrt)" || return 1
 	is_valid_core_tag "$installed_app" || { err 'Cannot read installed app version'; return 1; }
@@ -118,11 +113,11 @@ update_run() {
 		[ "$op" != core-update ] || { err_code core_arch 'Core unavailable: %s' "$(openwrt_arch)"; return 1; }
 	else
 		update_decide core "$installed_core" "$UPDATE_CORE" || return 1
-		if [ "$installed_core" = "$UPDATE_CORE" ] && [ -x "$XRAY_BIN" ] && [ ! -f "$CORE_JSON_FILE" ]; then
+		if [ "$installed_core" = "$UPDATE_CORE" ] && [ ! -f "$CORE_JSON_FILE" ] && core_version >/dev/null; then
 			core_update || return 1
 		fi
 	fi
-	if [ "$op" = core-update ] && [ -z "$skipped" ] && { [ -z "$installed_core" ] || { [ ! -x "$XRAY_BIN" ] && [ "$installed_core" = "$UPDATE_CORE" ]; }; }; then changes=core; fi
+	if [ "$op" = core-update ] && { [ -z "$installed_core" ] || { [ "$installed_core" = "$UPDATE_CORE" ] && ! core_version >/dev/null; }; }; then changes=core; fi
 	case " $changes " in
 	*' app '*)
 		if [ "$(xraywrt-json get app_rollback "$dir/plan")" != true ]; then
@@ -133,6 +128,9 @@ update_run() {
 			fi
 		fi ;;
 	esac
+	# A failed install stays on offer (package_update).
+	xraywrt-json build object --argjson no_rollback "$no_rollback" --arg installed_app "$installed_app" --arg installed_core "$installed_core" \
+		--arg app "$app" --arg core "$UPDATE_CORE" --arg changes "$changes" --arg skipped "$skipped" --argjson revoked "$revoked_any" >"$dir/offer" || return 1
 	if [ "$op" != update-check ] && [ -n "$changes" ]; then
 		# Commit the replay floor before apk can replace us or interrupt the job.
 		if [ "$(xraywrt-json get published:channel empty "$dir/state")" != "$(xraywrt-json get published "$dir/plan"):$UPDATE_CHANNEL" ]; then
@@ -143,51 +141,107 @@ update_run() {
 			rollback_optional=true
 			if [ "$op" = nightly ] && [ "$(xraywrt-json get "${name}_revoked" "$dir/plan")" != true ]; then rollback_optional=false; fi
 			if [ "$name" = app ]; then
-				app_upgrade "$dir" "$app" "$installed_app" "$no_rollback" >"$dir/app" || return 1
+				# The new app restarts the service, which would build the refused settings.
+				if settings_refused; then
+					err "$(code_message app_waits 'The XrayWRT update waits until the saved settings work.'; printf '\n'; cat "$APPLY_WARNING_FILE")"
+					return 1
+				fi
+				app_upgrade "$dir" "$app" "$installed_app" "$no_rollback" || return 1
 			else
 				core_update "$@" || return 1
+				# The replacement ignored them; an app download can be cancelled.
+				trap - HUP INT TERM
 			fi
 		done
 		updated=true
 	fi
-	if [ "$op" = core-update ] && [ ! -x "$XRAY_BIN" ]; then
+	if [ "$op" = core-update ] && ! core_version >/dev/null; then
 		err_code core_missing 'core missing, run core-update'
 		return 1
 	fi
-	warnings="$(xraywrt-json get warnings "$dir/app" 2>/dev/null || echo '[]')"
-	if [ -n "$core_warning" ]; then
-		core_warning="$(printf '%s\n' "$core_warning" | xraywrt-json lines)" || return 1
-		# Both are compact xraywrt-json string arrays: join their items.
-		if [ "$warnings" = '[]' ]; then warnings="$core_warning"; else warnings="${warnings%]},${core_warning#[}"; fi
+	warnings="$(printf '%s\n' "$app_warning" "$core_warning" | xraywrt-json lines)" || return 1
+	xraywrt-json merge object --argjson updated "$updated" --argjson warnings "$warnings" <"$dir/offer"
+}
+
+package_update_due() {
+	[ "$(date +%H)" = 04 ]
+}
+
+# package_overdue <time> <days>: that old, never recorded, or in the future (the clock was wrong then or is now).
+package_overdue() {
+	local age=""
+	is_uint "$1" || return 0
+	age="$(($(date +%s) - $(uint_norm "$1")))"
+	[ "$age" -ge "$(($2 * 86400))" ] || [ "$age" -lt 0 ]
+}
+
+# package_install_due [factor]: the interval, or that many times the interval, has passed since the last install.
+package_install_due() {
+	local days="" last=""
+	case "${PACKAGE_UPDATE_INTERVAL:-never}" in
+	daily) days=1 ;;
+	3days) days=3 ;;
+	weekly) days=7 ;;
+	*) return 1 ;;
+	esac
+	last="$(xraywrt-json get last_install_check empty "$UPDATE_STATE" 2>/dev/null)" || return 1
+	package_overdue "$last" "$((days * ${1:-1}))"
+}
+
+# The package_update operations the hourly tick has to run now, asked by the cron gate and by its job.
+# The 04 hour always has work; in other hours a router that is off at night catches up.
+packages_due() {
+	local success="" op="" factor=2 due=""
+
+	! package_update_due || factor=1
+	# A failing version call (low memory) does not make a core in use a lost one: that file is not deleted.
+	core_version >/dev/null || [ "/proc/$(service_pid)/exe" -ef "$XRAY_BIN" ] || due="core-update"
+	success="$(xraywrt-json get last_success empty "$UPDATE_STATE" 2>/dev/null)" || success=""
+	# Never checked, or a damaged state: a check before any install.
+	if [ -n "$success" ] && package_install_due "$factor"; then due="$due nightly"
+	elif [ "$factor" = 1 ] || package_overdue "$success" 2; then due="$due update-check"
 	fi
-	xraywrt-json build object --argjson no_rollback "$no_rollback" --arg installed_app "$installed_app" --arg installed_core "$installed_core" \
-		--arg app "$app" --arg core "$UPDATE_CORE" --arg changes "$changes" --arg skipped "$skipped" \
-		--argjson revoked "$revoked_any" --argjson updated "$updated" --argjson warnings "$warnings"
+	for op in $due; do
+		# Outside the 04 hour each operation gets one attempt a day (auto_update writes its time); a boot allows another.
+		[ "$factor" = 1 ] || package_overdue "$(cat "$PKG_STATE_DIR/tried-$op" 2>/dev/null)" 1 || continue
+		echo "$op"
+	done
 }
 
 # The job lock serializes LuCI/cron; core.flock also covers installer/CLI runs.
 package_update() (
-	local op="$1" dir="" result="" error="" unlogged="" rc=0 UPDATE_MANIFEST="" UPDATE_FAILED="" UPDATE_CORE=""
+	local op="$1" dir="" name="" left="" result="" error="" rc=0 UPDATE_MANIFEST="" UPDATE_FAILED="" UPDATE_CORE=""
 	shift
 	core_lock || return 1
 	# A power loss can leave the flash stage; the core lock means no update is using it.
 	rm -rf "$CORE_FLASH_STAGE_DIR"
 	settings_load || return 1
+	# A core.json cut by a power loss counts as missing, so the installed package is recorded again.
+	[ ! -f "$CORE_JSON_FILE" ] || ! xraywrt-json damaged "$CORE_JSON_FILE" || rm -f "$CORE_JSON_FILE"
 	ensure_dir "${UPDATE_STATE%/*}" || return 1
 	dir="$(mktemp -d /tmp/xraywrt-update.XXXXXX)" || return 1
 	trap 'rm -rf "$dir"' EXIT
-	if [ -f "$UPDATE_STATE" ]; then cp "$UPDATE_STATE" "$dir/state" || return 1; else echo '{}' >"$dir/state"; fi
+	if [ -f "$UPDATE_STATE" ]; then cp "$UPDATE_STATE" "$dir/state" || return 1; fi
+	if [ ! -f "$dir/state" ] || xraywrt-json damaged "$dir/state"; then echo '{}' >"$dir/state"; fi
 	if update_run "$@" >"$dir/result" 2>"$dir/error"; then
 		result="$(cat "$dir/result")"
 	else
 		rc=1
 		error="$(error_text "$dir/error")"
-		# "Error: " lines come from err, already in syslog; the rest (rejected manifests, helper errors) are not.
-		unlogged="$(grep -v '^Error: ' "$dir/error" | error_text)"
-		[ -n "$error" ] || unlogged='Update failed'
-		[ -z "$unlogged" ] || logger -p daemon.err -t xraywrt "$unlogged"
+		logger -p daemon.err -t xraywrt "${error:-Update failed}"
 		printf 'Error: %s\n' "${error:-Update failed}" >&2
-		result="$(xraywrt-json build object --arg error "${error:-Update failed}")" || return 1
+		# What is not installed yet stays on offer; a version that failed on this router waits for the next check.
+		# A run that ended before it had an offer (no connection) keeps the stored one.
+		# A failed core-update keeps it too: a missing core is offered on Home.
+		[ "$op" != core-update ] && [ -s "$dir/offer" ] || xraywrt-json get last_result "$dir/state" >"$dir/offer"
+		for name in $(xraywrt-json get changes empty "$dir/offer" 2>/dev/null); do
+			case "$name" in app) set -- luci-app-xraywrt ;; *) set -- "$CORE_PACKAGE" ;; esac
+			[ "$name" = "$UPDATE_FAILED" ] || [ "$(pkg_version "$1")" != "$(xraywrt-json get "installed_$name" "$dir/offer")" ] || left="${left:+$left }$name"
+		done
+		[ -n "$left" ] || echo '{}' >"$dir/offer"
+		set -- --arg error "${error:-Update failed}"
+		[ -z "$left" ] || set -- "$@" --arg changes "$left"
+		result="$(xraywrt-json merge object "$@" <"$dir/offer")" || return 1
 	fi
 	update_save "$result" || { err 'Cannot save update state'; return 1; }
 	printf '%s\n' "$result"

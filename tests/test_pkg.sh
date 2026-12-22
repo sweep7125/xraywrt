@@ -20,6 +20,7 @@ case "$*" in
 'info -e '*) exit 1 ;;
 # apk-tools 3.0.5 (OpenWrt 25.12): `info -v <name>` prints the description, not <name>-<version>.
 'info -v luci-app-xraywrt') printf 'luci-app-xraywrt: LuCI XrayWRT\nluci-app-xraywrt: \nluci-app-xraywrt: 1 MiB\n' ;;
+*--simulate*/tmp/needs-dep.apk) echo 'ERROR: unable to select packages' >&2; exit 2 ;;
 'adbdump /tmp/a.apk') printf 'info:\n  name: xraywrt-core\n  installed-size: 34406524\n  file-size: 1\n' ;;
 esac
 S
@@ -63,15 +64,52 @@ pass "pkg_file_installed_size"
 : >"$PKG_CALLS"
 pkg_run apk-bin pkg_file_extract /tmp/a.apk /tmp/candidate
 pkg_run apk-bin pkg_install_file /tmp/a.apk
+pkg_run apk-bin pkg_install_file /tmp/needs-dep.apk 2>"$tmpdir/err"
+assert_eq '' "$(cat "$tmpdir/err")" 'the dependency check prints nothing'
 pkg_run apk-bin pkg_install jq curl
 pkg_run apk-bin pkg_remove i18n app
 pkg_run apk-bin pkg_update
 assert_eq "apk extract --allow-untrusted --destination /tmp/candidate /tmp/a.apk
-apk add --allow-untrusted /tmp/a.apk
-apk add jq curl
-apk del i18n app
-apk update" "$(cat "$PKG_CALLS")" "manager command lines"
+apk add --simulate --no-network --allow-untrusted /tmp/a.apk
+apk add --wait 60 --no-network --allow-untrusted /tmp/a.apk
+apk add --simulate --no-network --allow-untrusted /tmp/needs-dep.apk
+apk add --wait 60 --allow-untrusted /tmp/needs-dep.apk
+apk add --wait 60 jq curl
+apk del --wait 60 i18n app
+apk update --wait 60" "$(cat "$PKG_CALLS")" "manager command lines"
 pass "pkg_install_file pkg_install pkg_remove pkg_update"
+
+# The real apk in a private root: another process holds the database lock for a moment.
+real_apk="$(PATH=/sbin:/usr/sbin:/bin:/usr/bin command -v apk)" || fail 'apk missing in the test image'
+mkdir -p "$tmpdir/real-bin" "$tmpdir/payload"
+echo x >"$tmpdir/payload/xraywrt-wait-demo"
+printf '#!/bin/sh\nexec %s --root %s --no-network "$@"\n' "$real_apk" "$tmpdir/root" >"$tmpdir/real-bin/apk"
+chmod +x "$tmpdir/real-bin/apk"
+ln -s "$(command -v busybox)" "$tmpdir/real-bin/ash"
+"$real_apk" mkpkg -I name:wait-demo -I version:1-r0 -I arch:noarch -F "$tmpdir/payload" -o "$tmpdir/demo.apk"
+"$real_apk" --root "$tmpdir/root" --no-network add --initdb >/dev/null
+for step in 'pkg_install_file demo.apk' 'pkg_remove wait-demo'; do
+	flock "$tmpdir/root/lib/apk/db/lock" sh -c "touch '$tmpdir/held'; sleep 2" &
+	while [[ ! -e "$tmpdir/held" ]]; do sleep 0.1; done
+	# shellcheck disable=SC2086 # function and argument
+	(cd "$tmpdir" && pkg_run real-bin $step) >/dev/null 2>&1 || fail "$step does not wait for a busy apk database"
+	wait
+	rm "$tmpdir/held"
+done
+pass 'install and removal wait for a busy apk database'
+
+# An unreachable repository: only a missing dependency asks it.
+printf '#!/bin/sh\nexec %s --root %s "$@"\n' "$real_apk" "$tmpdir/root" >"$tmpdir/real-bin/apk"
+mkdir -p "$tmpdir/root/etc/apk"
+echo https://192.0.2.1/packages.adb >"$tmpdir/root/etc/apk/repositories"
+"$real_apk" mkpkg -I name:dep-demo -I version:1-r0 -I arch:noarch -I depends:absent-demo -F "$tmpdir/payload" -o "$tmpdir/dep.apk"
+ip route add blackhole 192.0.2.1 2>/dev/null || :
+(cd "$tmpdir" && pkg_run real-bin pkg_install_file demo.apk) >"$tmpdir/out" 2>&1 || fail "local install without repositories: $(cat "$tmpdir/out")"
+assert_file_not_contains "$tmpdir/out" 'updating and opening' 'installed dependencies: no repository is asked'
+if (cd "$tmpdir" && pkg_run real-bin pkg_install_file dep.apk) >"$tmpdir/out" 2>&1; then fail 'missing dependency accepted'; fi
+assert_file_contains "$tmpdir/out" 'updating and opening' 'missing dependency: the repository is asked'
+assert_file_contains "$tmpdir/out" 'absent-demo (no such package)' 'missing dependency is named'
+pass 'local install asks the repositories only for a missing dependency'
 
 # pkg_installed_names reads the apk database.
 printf 'P:foo\nV:1\n\nP:bar\n' >"$tmpdir/apk-installed"
@@ -83,7 +121,7 @@ pass "pkg_installed_names"
 # runtime has no caller of the installer-only ones.
 for name in pkg_installed pkg_install pkg_update; do
 	[[ -z "$(extract_function "$XRAYWRT_LIB_DIR/pkg.sh" "$name")" ]] || fail "pkg.sh carries the uncalled $name"
-	grep -rqE "\b$name\b" "$ROOT_DIR/rootfs" && fail "runtime calls $name" || :
+	assert_true "runtime calls $name" absent -rqE "\b$name\b" "$ROOT_DIR/rootfs"
 done
 for name in pkg_version pkg_install_file pkg_remove; do
 	module_copy="$(extract_function "$XRAYWRT_LIB_DIR/pkg.sh" "$name")"

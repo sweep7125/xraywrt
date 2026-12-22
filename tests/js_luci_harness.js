@@ -27,8 +27,10 @@ function createContext(globals = {}) {
 		baseclass: { extend: value => value },
 		_: value => value,
 		N_: (n, singular, plural) => n === 1 ? singular : plural,
+		uci: {},
 		L: { url: path => "/cgi-bin/luci/" + path },
-		document: { documentElement: { lang: "en" } }
+		document: { documentElement: { lang: "en" }, addEventListener() {} },
+		window: { addEventListener() {}, removeEventListener() {} }
 	}, globals);
 
 	vm.createContext(context);

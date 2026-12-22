@@ -55,18 +55,25 @@ degraded_reason() {
 	esac
 }
 
-service_state_json() {
-	local running=false policy=false
+# state_build <type> [args...]: a report with the state of the service.
+state_build() {
+	local type="$1" running=false nft=false policy=false
 
+	shift
 	service_running && running=true
-	nft_active && route_active && policy=true
-	xraywrt-json build service --argjson running "$running" --argjson policy "$policy" \
+	nft_active && nft=true
+	[ "$nft" = false ] || ! route_active || policy=true
+	xraywrt-json build "$type" --argjson running "$running" --argjson nft "$nft" --argjson policy "$policy" \
 		--argjson enabled "$(json_bool service_enabled)" \
 		--arg state "$(service_state "$running")" \
 		--arg degraded_reason "$(degraded_reason)" \
 		--argjson dns_ok "$(health_json)" \
 		--arg apply_warning "$(error_text "$APPLY_WARNING_FILE" 2>/dev/null)" \
-		--arg last_error "$(error_text "$LAST_ERROR_FILE" 2>/dev/null)"
+		--arg last_error "$(error_text "$LAST_ERROR_FILE" 2>/dev/null)" "$@"
+}
+
+service_state_json() {
+	state_build service
 }
 
 # Last recorded check of the installed config: true, false or null (unknown).
@@ -146,24 +153,15 @@ status_profile_records() {
 	sed -En '/^(profile|profile-pinned|mode-source|fake-enabled|fake-domains|direct-domains|sniff|geodata-ref) /p; s/^(geodata [^ ]*) .*/\1/p' "$PROFILE_FILE"
 }
 
-# Check the local catalog without waiting for Xray's live API. The generator
-# records the answer; a profile written before that record parses the config.
+# Check the local catalog (recorded by the generator) without waiting for Xray's live API.
 status_has_balancers() {
-	[ "${1:-}" = true ] || return 1
-	case "$(profile_get balancer-choice)" in
-	1) return 0 ;;
-	0) ;;
-	*)
-		if grep -q '"balancers"' "$RUNTIME_CONFIG" 2>/dev/null && xraywrt-json balancers has-choice "$RUNTIME_CONFIG" 2>/dev/null; then
-			return 0
-		fi
-		;;
-	esac
-	[ -n "$(settings_balancer_overrides 2>/dev/null)" ]
+	service_running || return 1
+	[ "$(profile_get balancer-choice)" = 1 ] || [ -n "$(settings_balancer_overrides 2>/dev/null)" ]
 }
 
+# Linux limits one argument to 128 KiB: the warnings get 64 KiB of whole lines.
 status_json() {
-	local running=false policy=false policy6=false config_valid=null config_error="" errors="" installed_core=""
+	local config_valid=null config_error="" errors="" installed_core=""
 
 	settings_load 2>/dev/null || {
 		errors="$(code_message settings_invalid "Invalid XrayWRT settings")"
@@ -172,26 +170,16 @@ status_json() {
 			local PROFILE_FILE=""
 		fi
 	}
-	service_running && running=true
-	nft_active && route_active && policy=true
-	[ "$policy" = false ] || ! route_rule_present 6 || policy6=true
 	config_valid="$(config_valid_json)"
 	[ "$config_valid" = false ] && config_error="$(error_text "$CONFIG_ERR_FILE" 2>/dev/null)"
 	route_state_read 2>/dev/null
 
 	installed_core="$(pkg_version "$CORE_PACKAGE")" || installed_core=""
-	xraywrt-json build status \
+	state_build status \
 		--arg observatory_signal "$(test -f "$OBSERVATORY_FILE" && echo 1)" \
-		--arg has_balancers "$(status_has_balancers "$running" && echo 1)" \
-		--argjson running "$running" \
-		--argjson enabled "$(json_bool service_enabled)" \
-		--argjson dns_ok "$(health_json)" \
-		--arg state "$(service_state "$running")" \
-		--arg degraded_reason "$(degraded_reason)" \
-		--arg apply_warning "$(error_text "$APPLY_WARNING_FILE" 2>/dev/null)" \
-		--arg last_error "$(error_text "$LAST_ERROR_FILE" 2>/dev/null)" \
+		--arg has_balancers "$(status_has_balancers && echo 1)" \
 		--arg subscription_error "$(error_text "$SUBSCRIPTION_ERROR_FILE" 2>/dev/null)" \
-		--argjson policy "$policy" --argjson policy6 "$policy6" \
+		--argjson policy6 "$(json_bool route_rule_present 6)" \
 		--argjson config_valid "$config_valid" \
 		--argjson config_backup "$(json_bool test -f "$XRAY_CONFIG_BACKUP")" \
 		--arg config_error "$config_error" \
@@ -211,11 +199,9 @@ status_json() {
 		--arg table "${ROUTE_TABLE:-}" \
 		--arg priority "${ROUTE_PRIORITY:-}" \
 		--arg interfaces "${SOURCE_INTERFACES:-}" \
-		--arg dst "$(lists_count dst)" --arg src "$(lists_count src)" --arg direct "$(lists_count direct)" \
-		--arg direct_src "$(lists_count direct_src)" \
 		--arg errors "$errors" \
 		--arg profile_name "${PROFILE_NAME:-}" --arg records "$(status_profile_records)" \
-		--arg warnings "$(status_warnings "$installed_core")" \
+		--arg warnings "$(status_warnings "$installed_core" | LC_ALL=C awk 'n + length($0) < 65536 { n += length($0) + 1; print }')" \
 		--arg share_dir "$XRAY_SHARE_DIR"
 }
 
@@ -248,7 +234,7 @@ profile_json() {
 			--arg targets "$(lists_rule_targets)" --arg reserved "$(profile_entries rules-reserved)"
 	fi
 	# Fixed tag names only, so not hidden with the configuration.
-	set -- "$@" --arg site_tag_warnings "$(profile_entries warn | grep -E '\[E:(rules_(direct|proxy)_tags\||direct_missing\])')"
+	set -- "$@" --arg site_tag_warnings "$(profile_entries warn | grep -E '\[E:(rules_(direct|proxy)_tags|direct_missing)\]')"
 	xraywrt-json build profile "$@" \
 		--arg mode "$POLICY_MODE" --arg locked "${PROVIDER_LOCKS:-}" --arg records "$(status_profile_records)" --arg dns "$DNS_MODE" \
 		--arg provider "$(settings_provider_entries)" \
@@ -304,10 +290,6 @@ logs_json() {
 
 	is_uint "$limit" && [ "$limit" -ge 1 ] || limit=200
 	[ "$limit" -le 1000 ] || limit=1000
-	have_command logread || {
-		xraywrt-json build logs --argjson available false
-		return 0
-	}
 	# The report also keeps the system lines that explain our failures (not dnsmasq-dhcp:
 	# leases carry device names); procd lines about the service already match xraywrt.
 	[ "$detail" != full ] ||

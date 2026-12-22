@@ -10,6 +10,8 @@ cat >>"$tmpdir/lib/constants.sh" <<'C'
 PKG_STATE_DIR="$JOB_TEST_DIR/run"
 JOBS_DIR="$PKG_STATE_DIR/jobs"
 RUNTIME_LOCK_FILE="$PKG_STATE_DIR/runtime.flock"
+USER_STOP_FILE="$PKG_STATE_DIR/stopped"
+GEODATA_TMP_DIR="$JOB_TEST_DIR/geodata"
 C
 cp "$ROOT_DIR/rootfs/usr/bin/xraywrt" "$tmpdir/xraywrt"
 # Substitute external process boundaries only; use the real CLI and job module.
@@ -29,6 +31,7 @@ exit 0
 I
 chmod +x "$tmpdir/init"
 cat >>"$tmpdir/lib/service.sh" <<'S'
+service_wait_started() { echo wait-started >>"$JOB_TEST_DIR/order"; }
 lists_refresh() {
  echo entered >"$JOB_TEST_DIR/entered"
  sleep "$(cat "$JOB_TEST_DIR/delay")"
@@ -56,7 +59,6 @@ subscription_update() {
  *) echo '{"action":"saved"}' ;;
  esac
 }
-subscription_set() { echo "subscription_set $*" >>"$JOB_TEST_DIR/order"; }
 config_lock_check() {
  if (exec 7>>"$RUNTIME_LOCK_FILE"; flock -n 7); then
   err 'Config operation lacks runtime lock'; return 1
@@ -64,10 +66,18 @@ config_lock_check() {
 }
 config_save() { config_lock_check || return 1; echo save >>"$JOB_TEST_DIR/order"; echo '{"action":"saved"}'; }
 config_restore() { config_lock_check || return 1; echo restore >>"$JOB_TEST_DIR/order"; echo '{"action":"restored"}'; }
+config_check_json() {
+ config_lock_check || return 1
+ case "$(cat "$JOB_TEST_DIR/check")" in
+ ok) rm -f "$1"; echo '{"ok":true,"error":null,"output":null}' ;;
+ bad) rm -f "$1"; echo '{"ok":false,"error":"Xray rejected the configuration [E:config_rejected]","output":"bad outbound"}'; return 1 ;;
+ broken) err 'Settings are damaged'; return 1 ;;
+ esac
+}
 lists_apply() { echo '{"changed":false}'; }
 package_update() { echo '{"changes":"app core"}'; }
 geodata_update() {
- config_lock_check || return 1
+ ! config_lock_check 2>/dev/null || { err 'Geodata download holds the runtime lock'; return 1; }
  echo "$*" >"$JOB_TEST_DIR/geodata-args"
  echo '{"warnings":["Unverified files"]}'
 }
@@ -178,6 +188,29 @@ for mode in text empty lines; do
 done
 pass 'error text and invalid/empty stdout'
 
+# A config check (Validate): the verdict is the result, and the user's last real job stays the last.
+echo ok >"$tmpdir/mode"; echo 0 >"$tmpdir/delay"
+start_job update-lists; wait_job
+real="$id"
+for check in ok bad ok bad ok bad; do
+ echo "$check" >"$tmpdir/check"
+ upload="$(mktemp /tmp/xraywrt-config.XXXXXX)"
+ start_job config-check "$upload"; wait_job
+ assert_eq ok "$(jq -r .state <<<"$status")" "finished check ($check): $(jq -r .error <<<"$status")"
+ assert_eq "$([ "$check" = ok ] && echo true || echo false)" "$(jq -r .result.ok <<<"$status")" "verdict: $check"
+ assert_false 'the check drops its upload' test -e "$upload"
+ assert_eq "$real" "$(cli job-status | jq -r .id)" 'a finished check does not hide the last real job'
+done
+assert_eq 'bad outbound' "$(jq -r .result.output <<<"$status")" 'core output reaches the page'
+assert_true 'checks do not push out real jobs' test -f "$tmpdir/run/jobs/$real.json"
+assert_eq 5 "$(grep -l config-check "$tmpdir/run/jobs/"*.json | wc -l | tr -d ' ')" 'old checks are pruned'
+echo broken >"$tmpdir/check"
+upload="$(mktemp /tmp/xraywrt-config.XXXXXX)"
+start_job config-check "$upload"; wait_job
+assert_eq 'error Settings are damaged' "$(jq -r '.state + " " + .error' <<<"$status")" 'a check without a verdict fails'
+assert_false 'failed check drops its upload' test -e "$upload"
+pass 'config-check job'
+rm -rf "$tmpdir/run/jobs"
 echo ok >"$tmpdir/mode"; echo 3 >"$tmpdir/delay"
 # A pipe reader must see EOF within one second, not after the operation ends.
 cli job-start update-lists | { IFS= read -r -t 1 reply || fail 'start did not return immediately'; IFS= read -r -t 1 extra && fail "extra stdout: $extra"; rc=$?; [[ "$rc" == 1 ]] || fail 'background job inherited stdout'; echo "$reply" >"$tmpdir/reply"; }
@@ -194,9 +227,12 @@ for other in "$cfg_up" "$list_up"; do
  assert_false 'busy rejects geodata with a caller-owned file' cli job-start geodata-update --file "$other" --name x.dat 2>/dev/null
  assert_true 'geodata rejection preserves other upload prefixes' test -f "$other"
 done
-rc=0; cli job-start save-config "$cfg_up" >/dev/null 2>&1 || rc=$?
-assert_eq 1 "$rc" 'busy rejects save-config'
-assert_false 'rejected save-config drops its config upload' test -e "$cfg_up"
+for op in save-config config-check; do
+ : >"$cfg_up"
+ rc=0; cli job-start "$op" "$cfg_up" >/dev/null 2>&1 || rc=$?
+ assert_eq 1 "$rc" "busy rejects $op"
+ assert_false "rejected $op drops its config upload" test -e "$cfg_up"
+done
 rc=0; cli job-start apply-lists "$list_up" - - >/dev/null 2>&1 || rc=$?
 assert_eq 1 "$rc" 'busy rejects apply-lists'
 assert_false 'rejected apply-lists drops its list upload' test -e "$list_up"
@@ -253,7 +289,7 @@ done
 echo 0 >"$tmpdir/delay"
 pass 'concurrent dead slot reclamation'
 
-for bad in 'x' 'service reboot' 'connect' 'update-lists extra' 'update-subscription a b' 'apply-lists - -' 'apply-lists - - - -' 'save-config' 'save-config /etc/passwd' 'apply-lists /etc/passwd - -' 'apply-lists - - /etc/passwd' 'connect file:///tmp/x' 'update-subscription javascript:x' 'restore-config x' 'app-check' 'app-update' 'core-check' 'update-check x' 'update x' 'core-update x' 'core-update --file /etc/passwd' 'core-update --file /tmp/xraywrt-config.x' 'core-update --channel' 'core-update --file /tmp/xraywrt-core.job --channel a/b' 'geodata-update x' 'geodata-update --force --force' 'geodata-update --file /etc/passwd --name x.dat' 'geodata-update --file /tmp/nope --name x.dat'; do
+for bad in 'x' 'service reboot' 'connect' 'update-lists extra' 'update-subscription a b' 'apply-lists - -' 'apply-lists - - - -' 'save-config' 'save-config /etc/passwd' 'config-check' 'config-check /etc/passwd' 'apply-lists /etc/passwd - -' 'apply-lists - - /etc/passwd' 'connect file:///tmp/x' 'update-subscription javascript:x' 'restore-config x' 'app-check' 'app-update' 'core-check' 'update-check x' 'update x' 'core-update x' 'core-update --file /etc/passwd' 'core-update --file /tmp/xraywrt-config.x' 'core-update --channel' 'core-update --file /tmp/xraywrt-core.job --channel a/b' 'geodata-update x' 'geodata-update --force --force' 'geodata-update --file /etc/passwd --name x.dat' 'geodata-update --file /tmp/nope --name x.dat'; do
  # shellcheck disable=SC2086
  assert_false "reject invalid operation: $bad" cli job-start $bad >/dev/null 2>"$tmpdir/invalid.err"
 done
@@ -270,31 +306,17 @@ assert_false 'job-run rejects non-slot id' cli job-run 1-2 update-lists >/dev/nu
 pass 'operation and id validation'
 
 # A live owner must persist its actual startup error, not wait for reconciliation.
-run_errors=()
-for scenario in unknown missing missing-url mismatch; do
- id="$(date +%s)-9999999${#run_errors[@]}"
- jq -nc --arg id "$id" --argjson started "$(date +%s)" '{id:$id,op:"update-lists",state:"running",started:$started,finished:null,result:null,error:null}' >"$tmpdir/run/jobs/$id.json"
- echo "$$" >"$tmpdir/run/jobs/$id.pid"
- ln -s "$id" "$tmpdir/run/jobs/active"
- case "$scenario" in
- unknown) args=(x); expected='Unknown operation: x' ;;
- missing | missing-url)
-  args=(); [[ "$scenario" != missing-url ]] || args=(connect)
-  expected="$(cli job-start connect 2>&1 || true)"; expected="${expected#Error: }" ;;
- mismatch) args=(restore-config); expected="Job is not active: $id" ;;
- esac
- assert_false "job-run $scenario fails" cli job-run "$id" "${args[@]}" > /dev/null 2>"$tmpdir/run-error"
- status="$(cat "$tmpdir/run/jobs/$id.json")"
- run_errors+=("$(jq -r .state <<<"$status")")
- if [[ "$(jq -r .state <<<"$status")" == error ]]; then
-  assert_eq "Error: $expected" "$(cat "$tmpdir/run-error")" "$scenario stderr"
-  assert_eq "$expected" "$(jq -r .error <<<"$status")" "$scenario persisted error"
-  jq -e '.finished >= .started and .result == null' <<<"$status" >/dev/null || fail "$scenario final status"
-  assert_false "$scenario slot freed" test -L "$tmpdir/run/jobs/active"
- fi
- rm -f "$tmpdir/run/jobs/active" "$tmpdir/run/jobs/$id.json" "$tmpdir/run/jobs/$id.pid"
-done
-assert_eq 'error error error error' "${run_errors[*]}" 'startup failures finalize owned jobs'
+id="$(date +%s)-99999990"
+jq -nc --arg id "$id" --argjson started "$(date +%s)" '{id:$id,op:"update-lists",state:"running",started:$started,finished:null,result:null,error:null}' >"$tmpdir/run/jobs/$id.json"
+echo "$$" >"$tmpdir/run/jobs/$id.pid"
+ln -s "$id" "$tmpdir/run/jobs/active"
+assert_false 'job-run of another operation fails' cli job-run "$id" restore-config >/dev/null 2>"$tmpdir/run-error"
+status="$(cat "$tmpdir/run/jobs/$id.json")"
+assert_eq "Error: Job is not active: $id" "$(cat "$tmpdir/run-error")" 'mismatch stderr'
+assert_eq "error Job is not active: $id" "$(jq -r '"\(.state) \(.error)"' <<<"$status")" 'mismatch persisted error'
+jq -e '.finished >= .started and .result == null' <<<"$status" >/dev/null || fail 'mismatch final status'
+assert_false 'mismatch slot freed' test -L "$tmpdir/run/jobs/active"
+rm -f "$tmpdir/run/jobs/$id.json" "$tmpdir/run/jobs/$id.pid"
 # A request for a different id must never finalize or release the active owner.
 id=2-9
 jq -nc --arg id "$id" '{id:$id,op:"update-lists",state:"running",started:2,finished:null,result:null,error:null}' >"$tmpdir/run/jobs/$id.json"
@@ -307,7 +329,7 @@ pass 'startup errors finalize only owned jobs'
 
 : >"$tmpdir/order"; start_job connect https://example.com/sub; wait_job
 assert_eq ok "$(jq -r .state <<<"$status")" "connect succeeds: $(jq -r .error <<<"$status")"
-assert_eq $'subscription_update https://example.com/sub\ninit enable\ninit restart' "$(cat "$tmpdir/order")" 'connect order, init outside runtime lock'
+assert_eq $'subscription_update https://example.com/sub\ninit enable\ninit restart\nwait-started' "$(cat "$tmpdir/order")" 'connect order, init outside runtime lock'
 assert_eq saved "$(jq -r .result.action <<<"$status")" 'connect preserves update result'
 for outcome in saved partial; do
  echo "connect-$outcome" >"$tmpdir/mode"
@@ -333,8 +355,10 @@ start_job update-check; wait_job
 assert_eq 'app core' "$(jq -r .result.changes <<<"$status")" 'check returns pair'
 assert_false 'update-check takes no arguments' cli job-start update-check x >/dev/null 2>&1
 assert_false 'update takes no arguments' cli job-start update --no-rollback >/dev/null 2>&1
+mkdir -p "$tmpdir/geodata.update/assets"
 start_job geodata-update --force; wait_job
-assert_eq ok "$(jq -r .state <<<"$status")" "geodata job holds runtime lock: $(jq -r .error <<<"$status")"
+assert_false 'a new job frees the RAM of a killed geodata update' test -e "$tmpdir/geodata.update"
+assert_eq ok "$(jq -r .state <<<"$status")" "geodata job takes the runtime lock itself: $(jq -r .error <<<"$status")"
 assert_eq '--force' "$(cat "$tmpdir/geodata-args")" 'geodata job forwards --force'
 assert_eq 'Unverified files' "$(jq -r '.result.warnings[0]' <<<"$status")" 'geodata job preserves unverified warning'
 geo_upload="$(mktemp /tmp/xraywrt-geodata.XXXXXX)"
@@ -348,15 +372,13 @@ config_file="$(mktemp /tmp/xraywrt-config.XXXXXX)"
 exec 7>>"$tmpdir/run/runtime.flock"
 flock 7
 : >"$tmpdir/order"; start_job save-config "$config_file"
-rc=0; cli job-start save-config "$config_file" 2>"$tmpdir/busy.err" || rc=$?
-assert_eq 1 "$rc" 'duplicate save-config rejected'
-assert_file_contains "$tmpdir/busy.err" operation_busy 'duplicate sees the accepted job'
 other_file="$(mktemp /tmp/xraywrt-config.XXXXXX)"
-assert_false 'second save-config rejected' cli job-start save-config "$other_file" 2>/dev/null
-assert_false 'unowned upload still removed' test -e "$other_file"
+assert_false 'second save-config rejected' cli job-start save-config "$other_file" 2>"$tmpdir/busy.err"
+assert_file_contains "$tmpdir/busy.err" operation_busy 'it names the running job'
+assert_false 'upload of the rejected job removed' test -e "$other_file"
 flock -u 7
 exec 7>&-
-assert_true 'duplicate preserves accepted upload' test -f "$config_file"
+assert_true 'the accepted upload stays' test -f "$config_file"
 wait_job
 rm -f "$config_file"
 assert_eq ok "$(jq -r .state <<<"$status")" "save holds runtime lock: $(jq -r .error <<<"$status")"

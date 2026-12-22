@@ -48,11 +48,8 @@ runtime_config_json() {
 	settings_load || return 1
 	ensure_dir "$PKG_TMP_DIR" || return 1
 	scratch="$(mktemp "$PKG_TMP_DIR/runtime-preview.XXXXXX")" || return 1
-	if xray_config_generate "$XRAY_CONFIG" "$scratch"; then
-		xraywrt-json build runtime --argjson generated true <"$scratch" || rc=1
-	else
-		rc=1
-	fi
+	{ xray_config_generate "$XRAY_CONFIG" "$scratch" &&
+		xraywrt-json build runtime --argjson generated true <"$scratch"; } || rc=1
 	rm -f "$scratch" "$scratch.profile"
 	return "$rc"
 }
@@ -87,7 +84,9 @@ config_check_json() {
 	rm -f "$scratch" "$scratch.profile" "$scratch.err"
 	# A checked upload is not needed again (save-config uploads anew).
 	[ "$path" = "$XRAY_CONFIG" ] || rm -f "$path"
-	xraywrt-json build config-check --arg ok "$((1 - rc))" --arg e "$error" --arg out "$CONFIG_TEST_OUTPUT"
+	# Bounded like the stored error: one argument holds at most 128 KiB.
+	xraywrt-json build config-check --arg ok "$((1 - rc))" --arg e "$error" \
+		--arg out "$(printf '%s\n' "$CONFIG_TEST_OUTPUT" | tail -n 20 | error_text)" || return 1
 	return "$rc"
 }
 
@@ -97,7 +96,7 @@ config_check_json() {
 config_profile_apply() {
 	local old="$1" old_dns=""
 
-	if [ -f "$old" ] && [ ! -s "$APPLY_WARNING_FILE" ] &&
+	if [ -f "$old" ] && ! apply_warning_pending &&
 		(set -o pipefail; config_profile_content "$PROFILE_FILE" | cmp -s "$old" -); then
 		return 0
 	fi
@@ -123,11 +122,11 @@ config_profile_apply() {
 config_install() {
 	local candidate="$1" runtime_candidate="$PKG_TMP_DIR/runtime.candidate.json"
 	local old_profile="$PKG_TMP_DIR/profile.old" old_config="$XRAY_CONFIG.previous.$$"
-	local action=saved guard="" inputs="" warning="" params="" XRAY_RULE_REMOTE="" previous="$PROFILE_FILE"
+	local action=saved refused="" guard="" inputs="" warning="" params="" XRAY_RULE_REMOTE="" previous="$PROFILE_FILE"
 
 	# Same bytes: spare the flash and the restart.
 	if [ -f "$XRAY_CONFIG" ] && cmp -s "$candidate" "$XRAY_CONFIG"; then
-		if [ -s "$APPLY_WARNING_FILE" ] || { [ -n "${SUBSCRIPTION_INSTALLING:-}" ] && [ -z "$(uci_get subscription)" ]; }; then
+		if apply_warning_pending || { [ -n "${SUBSCRIPTION_INSTALLING:-}" ] && [ -z "$(uci_get subscription)" ]; }; then
 			service_reload || warning="$(cat "$APPLY_WARNING_FILE" 2>/dev/null)"
 		fi
 		apply_result '{"action":"unchanged"}' "$warning"
@@ -146,16 +145,10 @@ config_install() {
 	fi
 	# Also what a power cut during an earlier install left on the flash.
 	rm -f "$old_profile" "$XRAY_CONFIG".previous.*
-	if ! {
-		{ [ ! -f "$PROFILE_FILE" ] || config_profile_content "$PROFILE_FILE" >"$old_profile"; } &&
-			{ [ ! -f "$XRAY_CONFIG" ] || ln -f "$XRAY_CONFIG" "$old_config" 2>/dev/null || cp -p "$XRAY_CONFIG" "$old_config"; }
-	}; then
-		rm -f "$old_profile" "$old_config" "$runtime_candidate" "$runtime_candidate.profile"
-		geodata_install_rollback
-		err "Cannot back up $XRAY_CONFIG"
-		return 1
-	fi
-	if ! { cp "$candidate" "$XRAY_CONFIG.tmp" && chmod 600 "$XRAY_CONFIG.tmp" && mv -f "$XRAY_CONFIG.tmp" "$XRAY_CONFIG"; }; then
+	# sync: after a power loss the new name must not point to data that never reached the flash.
+	if ! { { [ ! -f "$PROFILE_FILE" ] || config_profile_content "$PROFILE_FILE" >"$old_profile"; } &&
+		{ [ ! -f "$XRAY_CONFIG" ] || ln -f "$XRAY_CONFIG" "$old_config" 2>/dev/null || cp -p "$XRAY_CONFIG" "$old_config"; } &&
+		cp "$candidate" "$XRAY_CONFIG.tmp" && chmod 600 "$XRAY_CONFIG.tmp" && sync && mv -f "$XRAY_CONFIG.tmp" "$XRAY_CONFIG"; }; then
 		rm -f "$XRAY_CONFIG.tmp" "$runtime_candidate" "$runtime_candidate.profile" "$old_profile" "$old_config"
 		geodata_install_rollback
 		err "Cannot write $XRAY_CONFIG"
@@ -180,18 +173,20 @@ config_install() {
 		fi
 		# After config.json: a power cut must not leave the new config on the old files.
 		geodata_install_rollback
+		# The previous settings are still refused; an applied policy drops that warning.
+		! settings_refused || refused="$(cat "$APPLY_WARNING_FILE")"
 		config_profile_apply "$old_profile" >/dev/null 2>&1 || :
+		[ -z "$refused" ] || atomic_write "$APPLY_WARNING_FILE" "$refused"
 		rm -f "$old_profile"
 		return 1
 	fi
-	# The core runs on the new files; a failed cleanup is finished by the next geodata_recover.
-	geodata_settle ok || :
+	geodata_settle ok
 	if [ -n "$warning" ]; then
 		runtime_config_key_store ""
 	elif ! config_profile_apply "$old_profile"; then
 		warning="$(apply_partial_message)"
 		warn "$warning"
-	elif service_ready; then
+	elif service_live; then
 		rm -f "$APPLY_WARNING_FILE"
 	fi
 	[ -n "$warning" ] || runtime_config_key_store "$inputs"
@@ -216,18 +211,17 @@ config_save() {
 		err "Config path not allowed: $tmp"
 		return 1
 	}
-	config_access_check source || { rm -f "$tmp"; return 1; }
-	if [ "$(wc -c <"$tmp")" -gt "$SUBSCRIPTION_MAX_BYTES" ]; then
+	if ! config_access_check source; then
+		rc=1
+	elif [ "$(wc -c <"$tmp")" -gt "$SUBSCRIPTION_MAX_BYTES" ]; then
 		err_code config_large "The config is larger than 8 MiB."
-		rm -f "$tmp"
-		return 1
-	fi
-	if ! config_has_keys "$tmp"; then
+		rc=1
+	elif ! config_has_keys "$tmp"; then
 		err_code config_empty "The config is empty: nothing was changed."
-		rm -f "$tmp"
-		return 1
+		rc=1
+	else
+		config_install "$tmp" || rc=$?
 	fi
-	config_install "$tmp" || rc=$?
 	rm -f "$tmp"
 	return "$rc"
 }
@@ -242,11 +236,7 @@ config_restore() {
 	}
 	ensure_dir "$PKG_TMP_DIR" || return 1
 	candidate="$(mktemp "$PKG_TMP_DIR/restore.XXXXXX")" || return 1
-	if cp "$XRAY_CONFIG_BACKUP" "$candidate"; then
-		config_install "$candidate" || rc=$?
-	else
-		rc=1
-	fi
+	{ cp "$XRAY_CONFIG_BACKUP" "$candidate" && config_install "$candidate"; } || rc=$?
 	rm -f "$candidate"
 	return "$rc"
 }

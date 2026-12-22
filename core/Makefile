@@ -57,7 +57,8 @@ endef
 # still executes the replaced file. A restart by luci-app-xraywrt's postinst
 # after this hook leaves a core on the new file: nothing is repeated. The app's
 # own core update holds core.flock and restarts by itself. The job is detached
-# with every fd closed so that apk does not wait for it.
+# with every fd closed so that apk does not wait for it. UPDATE_CONTROL: a Stop
+# pressed meanwhile wins.
 define Package/$(PKG_NAME)/postinst
 #!/bin/sh
 [ -n "$$IPKG_INSTROOT" ] || {
@@ -68,7 +69,7 @@ define Package/$(PKG_NAME)/postinst
 		*"/xray (deleted)") ;;
 		*) exit 0 ;;
 		esac
-		flock -n /var/run/xraywrt/core.flock true 2>/dev/null && /etc/init.d/xraywrt restart
+		flock -n /var/run/xraywrt/core.flock true 2>/dev/null && XRAYWRT_UPDATE_CONTROL=1 /etc/init.d/xraywrt restart
 	) </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- &
 }
 exit 0

@@ -4,12 +4,14 @@ SUPERVISOR_CMD="/usr/bin/xraywrt run-service"
 # Anchored: a shell that merely mentions the command must not look like the supervisor.
 SUPERVISOR_PATTERN="^(/bin/a?sh )?$SUPERVISOR_CMD\$"
 PKG_CONFIG="xraywrt"
+PKG_CONFIG_FILE="/etc/config/$PKG_CONFIG"
 CONFLICT_PACKAGES="luci-app-mihowrt xray-core luci-app-xray podkop luci-app-podkop luci-app-passwall luci-app-passwall2 luci-app-openclash luci-app-homeproxy luci-app-nikki nikki luci-app-ssclash luci-app-v2raya luci-app-mihomo https-dns-proxy adguardhome"
 PKG_TMP_DIR="/tmp/xraywrt"
 # OpenWrt's time zone as a POSIX TZ string (system.@system[0].timezone).
 SYSTEM_TZ_FILE="/etc/TZ"
 PKG_STATE_DIR="/var/run/xraywrt"
 SKIP_START_FILE="/tmp/xraywrt.skip-start"
+WAS_RUNNING_FILE="/tmp/luci-app-xraywrt.was-running"
 JOBS_DIR="$PKG_STATE_DIR/jobs"
 JOB_LOG_MAX="65536"
 PKG_PERSIST_DIR="/etc/xraywrt"
@@ -28,7 +30,13 @@ OBSERVATORY_FILE="$PKG_STATE_DIR/observatory"
 LAST_ERROR_FILE="$PKG_STATE_DIR/last_error"
 # Why the last scheduled subscription update failed (Home, Help report).
 SUBSCRIPTION_ERROR_FILE="$PKG_STATE_DIR/subscription.error"
+# The usage counters (upload, download) change at every fetch. They live in
+# tmpfs so that flash is rewritten only when other metadata changes; after a
+# reboot the last flash copy is the fallback.
+SUBSCRIPTION_USAGE_FILE="$PKG_STATE_DIR/subscription-usage.json"
 APPLY_WARNING_FILE="$PKG_STATE_DIR/apply_warning"
+# Its lines about remote lists that failed to load; every other line means unapplied work.
+LISTS_WARNING_PATTERN='\[E:((apply|subscription)_lists\]|lists_[a-z_]+\|)'
 CONFIG_INVALID_FILE="$PKG_STATE_DIR/config.invalid"
 CORE_VERSION_CACHE="$PKG_STATE_DIR/core.version"
 CONFIG_TESTED_FILE="$PKG_STATE_DIR/config.tested"
@@ -61,7 +69,7 @@ CORE_ASSET_MAX_BYTES="67108864"
 
 XRAY_DIR="/opt/xraywrt"
 XRAY_BIN="$XRAY_DIR/bin/xray"
-# Core update staging on flash when RAM is short (core_pkg_update): the unpacked
+# Core update staging on flash when RAM is short (core_update): the unpacked
 # candidate and the rollback copy old.apk, as in $CORE_TMP_DIR.
 CORE_FLASH_STAGE_DIR="$XRAY_DIR/.stage"
 XRAY_CONFIG="$XRAY_DIR/config.json"
@@ -126,6 +134,8 @@ NFT_INTERCEPT_MARK="0x08000000"
 NFT_DIRECT_MARK="0x04000000"
 # Conntrack mark, separate from packet marks; reserved for Discord Voice flows.
 NFT_DISCORD_VOICE_CT_MARK="0x01000000"
+# Conntrack mark of an entry the core opened towards a client (directions swapped).
+NFT_SWAPPED_CT_MARK="0x02000000"
 ZAPRET_DESYNC_MARK="0x40000000"
 ZAPRET_DESYNC_MARK_POSTNAT="0x20000000"
 

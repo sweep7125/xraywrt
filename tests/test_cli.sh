@@ -196,7 +196,6 @@ assert_false 'list has no arguments' sh "$tmpdir/balancer-cli.sh" balancers extr
 pass 'balancer CLI boundary'
 
 sh "$tmpdir/offline-cli.sh" core-update --channel a/b >"$tmpdir/channel.out" 2>&1 && fail 'removed channel accepted'
-assert_file_not_contains "$ROOT_DIR/rootfs/usr/lib/xraywrt/core.sh" 'alternate channels' 'no dead channel branch'
 
 # Exercise the real auto-update dispatcher with controlled discovery outcomes.
 xraywrt_cli_copy >"$tmpdir/auto-cli.sh"
@@ -204,11 +203,15 @@ sed -i '/^case "$cmd" in/i\
 settings_load() { LISTS_INTERVAL="$TEST_INTERVAL"; }\
 subscription_due() { [ "$TEST_SUB_DUE" = 1 ]; }\
 lists_urls() { echo called >>"$TEST_CALLS"; printf "%s\\n" "$TEST_URLS"; return "$TEST_URL_RC"; }\
+packages_due() { printf "%s" "$TEST_PACKAGES"; }\
 job_start() { echo "$1" >>"$TEST_JOBS"; }' "$tmpdir/auto-cli.sh"
 export TEST_CALLS="$tmpdir/auto-calls" TEST_JOBS="$tmpdir/auto-jobs"
-export TEST_INTERVAL=1 TEST_SUB_DUE=0 TEST_URLS='https://partial.example/list' TEST_URL_RC=1
+export TEST_PACKAGES='' TEST_INTERVAL=1 TEST_SUB_DUE=0 TEST_URLS='https://partial.example/list' TEST_URL_RC=1
 assert_false 'auto-update reports failed URL discovery' sh "$tmpdir/auto-cli.sh" auto-update
 assert_false 'failed discovery does not start a job' test -e "$TEST_JOBS"
+TEST_PACKAGES=update-check sh "$tmpdir/auto-cli.sh" auto-update
+assert_eq auto-update "$(cat "$TEST_JOBS")" 'failed discovery does not hold back due package work'
+rm -f "$TEST_JOBS"
 export TEST_URLS='' TEST_URL_RC=0
 sh "$tmpdir/auto-cli.sh" auto-update
 assert_false 'empty URL set does not start a job' test -e "$TEST_JOBS"

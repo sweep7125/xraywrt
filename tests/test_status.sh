@@ -54,10 +54,20 @@ echo ok >"$HEALTH_FILE"
 json="$(status_json)"
 assert_eq "true|true|true|null" "$(jq -r '"\(.running)|\(.dns_ok)|\(.policy_active)|\(.config_valid)"' <<<"$json")" "checklist flags"
 assert_eq false "$(jq .ipv6_policy_active <<<"$json")" 'IPv6 interception off without the IPv6 rule'
+# The nft table without its route still rejects traffic when the core is down: Home must tell it from "direct".
+for endpoint in status_json service_state_json; do
+ (
+  assert_eq 'true|true' "$("$endpoint" | jq -r '"\(.nft_active)|\(.policy_active)"')" "$endpoint: table and route"
+  route_active() { false; }
+  assert_eq 'true|false' "$("$endpoint" | jq -r '"\(.nft_active)|\(.policy_active)"')" "$endpoint: table without its route"
+  nft_active() { false; }
+  assert_eq 'false|false' "$("$endpoint" | jq -r '"\(.nft_active)|\(.policy_active)"')" "$endpoint: no table"
+ )
+done
 assert_eq true "$(STATUS_IPV6_RULE=1 status_json | jq .ipv6_policy_active)" 'IPv6 interception on with the IPv6 rule'
 assert_eq 'true|true|true' "$(jq -r '"\(.flags.dns_hijack)|\(.flags.disable_quic)|\(.flags.enabled)"' <<<"$json")" 'support summary allowlisted flags'
 assert_eq '["9.9.9.9"]' "$(jq -c .custom_dns_servers <<<"$json")" "only global custom servers reported"
-assert_eq 2 "$(jq .lists.dst <<<"$json")" "list count ignores comments"
+assert_eq false "$(jq 'has("lists")' <<<"$json")" "status does not count list rows"
 assert_eq "v1.19.32" "$(jq -r .core <<<"$json")" "core version"
 # UX task 9: count only effective provider overrides, plus the explicit mode choice.
 (
@@ -236,6 +246,7 @@ pass 'compact profile omits previews and credentials'
  set_active_subscription 'bad-secret-url'
  if profile_json >"$tmpdir/invalid-full.out" 2>"$tmpdir/invalid-full.err"; then fail 'full profile rejects malformed URL'; fi
  assert_file_contains "$tmpdir/invalid-full.err" 'Invalid subscription_url' 'full profile reaches URL validation'
+ assert_false 'the refused link stays out of the log' grep -q bad-secret-url "$tmpdir/invalid-full.err"
  compact="$(profile_json --compact 2>"$tmpdir/compact-invalid-url.err")" || fail 'compact profile survives malformed subscription'
  jq -e '.subscription.configured == true' <<<"$compact" >/dev/null || fail 'configured flag retained for malformed URL'
  [[ "$compact" != *bad-secret-url* && ! -s "$tmpdir/compact-invalid-url.err" ]] || fail 'compact profile leaked malformed URL'
@@ -265,14 +276,24 @@ status_json | jq -e '.sniff == "tls" and .direct_domains == 2' >/dev/null || fai
 printf 'rules-target proxy\nrules-target pool\nrules-reserved direct\n' >>"$PROFILE_FILE"
 profile_json | jq -e '.targets == ["proxy","pool"] and .reserved == ["direct"] and (has("lists") | not)' >/dev/null || fail 'profile targets and reserved tags'
 # The Rules page repeats the Home warnings about skipped site lines, and only those.
-printf 'warn Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]\nwarn other [E:rules_limit|10000]\n' >>"$PROFILE_FILE"
-profile_json | jq -e '.site_tag_warnings == ["Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]"]' >/dev/null || fail 'profile site tag warnings'
+printf 'warn Sites [E:rules_proxy_tags]\nwarn other [E:rules_limit|10000]\n' >>"$PROFILE_FILE"
+profile_json | jq -e '.site_tag_warnings == ["Sites [E:rules_proxy_tags]"]' >/dev/null || fail 'profile site tag warnings'
 printf 'warn No direct [E:direct_missing]\n' >>"$PROFILE_FILE"
-profile_json | jq -e '.site_tag_warnings == ["Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]", "No direct [E:direct_missing]"]' >/dev/null || fail 'profile site tag warnings include direct_missing'
+profile_json | jq -e '.site_tag_warnings == ["Sites [E:rules_proxy_tags]", "No direct [E:direct_missing]"]' >/dev/null || fail 'profile site tag warnings include direct_missing'
 printf 'set hide_config 1\nrules-sniff-skipped-target secret\nwarn outbound "secret" [E:outbound_mark|secret|1|2]\n' >>"$PROFILE_FILE"
-profile_json | jq -e '.subscription.hide_config and (has("targets") or has("reserved") or has("sniff_skipped_targets") | not) and .site_tag_warnings == ["Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]", "No direct [E:direct_missing]"]' >/dev/null || fail 'hidden profile omits rule tags but keeps site tag warnings'
+profile_json | jq -e '.subscription.hide_config and (has("targets") or has("reserved") or has("sniff_skipped_targets") | not) and .site_tag_warnings == ["Sites [E:rules_proxy_tags]", "No direct [E:direct_missing]"]' >/dev/null || fail 'hidden profile omits rule tags but keeps site tag warnings'
 status_json | jq -e 'tostring | contains("secret") | not' >/dev/null || fail 'hidden status omits outbound tags'
 pass "status check state, core not called and profile-json"
+
+cp "$PROFILE_FILE" "$tmpdir/profile.keep"
+{
+ printf 'profile-schema 1\nfake-enabled 0\nmode core\ndns redir-host\nwarn first\n'
+ awk 'BEGIN { for (i = 0; i < 3000; i++) printf "warn Предупреждение номер %d о подписке\n", i }'
+} >"$PROFILE_FILE"
+status_json >"$tmpdir/big.json" || fail 'status works with many warnings'
+jq -e '(.warnings | index("first") != null) and (.warnings | length > 500) and (.warnings | map(utf8bytelength + 1) | add <= 65536) and (.warnings[1:] | all(endswith("о подписке") or (startswith("Предупреждение") | not)))' "$tmpdir/big.json" >/dev/null || fail 'warnings are capped at 64 KiB of whole lines'
+mv "$tmpdir/profile.keep" "$PROFILE_FILE"
+pass 'status warnings are capped'
 
 printf 'profile-schema 1\nfake-enabled 0\nmode core\ndns redir-host\nset block_client_ipv6 1\n' >"$PROFILE_FILE"
 fake_uci_set xraywrt.settings.block_client_ipv6 0
@@ -286,11 +307,6 @@ uci delete xraywrt.settings.provider_override
 uci delete xraywrt.settings.block_client_ipv6
 pass "profile-json client IPv6 provider key"
 
-printf '# Devices\naa:bb:cc:dd:ee:ff\n10.2.3.4\n' >"$SRC_LIST_FILE"
-printf 'aa:bb:cc:dd:ee:ff\n' >"$DIRECT_SRC_LIST_FILE"
-assert_eq '2:1' "$(status_json | jq -r '"\(.lists.src):\(.lists.direct_src)"')" 'status counts MAC and IP devices'
-pass 'status MAC device counts'
-
 XRAY_CONFIG_BACKUP="$tmpdir/config.json.bak"
 assert_eq false "$(status_json | jq .config_backup)" 'no backup flag'
 touch "$XRAY_CONFIG_BACKUP"
@@ -300,28 +316,23 @@ pass 'status backup flag'
 
 # Home fetches balancers only when opened; the status says whether there is anything to show.
 (
- cp "$RUNTIME_CONFIG" "$tmpdir/runtime.keep"
+ cp "$PROFILE_FILE" "$tmpdir/profile.keep"
  service_running() { true; }
- printf '{"routing":{"balancers":[{"tag":"b","selector":["a"]}]},"outbounds":[{"tag":"a"}]}\n' >"$RUNTIME_CONFIG"
- assert_eq false "$(status_json | jq .has_balancers)" 'one server is not a choice'
- printf '{"routing":{"balancers":[{"tag":"b=c","selector":["a"]}]},"outbounds":[{"tag":"a"},{"tag":"ab"}]}\n' >"$RUNTIME_CONFIG"
- assert_eq false "$(status_json | jq .has_balancers)" 'unsettable groups are hidden'
- sed -i 's/b=c/b/' "$RUNTIME_CONFIG"
+ echo 'balancer-choice 1' >"$PROFILE_FILE"
  assert_eq true "$(status_json | jq .has_balancers)" 'selectable servers are reported'
  service_running() { false; }
  assert_eq false "$(status_json | jq .has_balancers)" 'a stopped core has no balancers block'
  service_running() { true; }
- printf '{"routing":{},"outbounds":[]}\n' >"$RUNTIME_CONFIG"
+ echo 'balancer-choice 0' >"$PROFILE_FILE"
  assert_eq false "$(status_json | jq .has_balancers)" 'no balancers, no saved override'
  fake_uci_set xraywrt.settings.balancer_override "'gone=node-a'"
  assert_eq true "$(status_json | jq .has_balancers)" 'a stale saved override still surfaces the block'
  uci delete xraywrt.settings.balancer_override
- cp "$tmpdir/runtime.keep" "$RUNTIME_CONFIG"
+ cp "$tmpdir/profile.keep" "$PROFILE_FILE"
 )
 pass 'status balancers flag'
 
-# The generator records the answer, so a poll does not parse a big runtime config;
-# a profile written before the record still parses it.
+# The generator records the answer, so a poll does not parse a big runtime config.
 (
  cp "$RUNTIME_CONFIG" "$tmpdir/runtime.keep"
  cp "$PROFILE_FILE" "$tmpdir/profile.keep"
@@ -335,9 +346,6 @@ pass 'status balancers flag'
   assert_eq "$expected" "$(status_json | jq .has_balancers)" "${pair%%:*}: recorded balancer choice"
   echo '{}' >"$RUNTIME_CONFIG"
   assert_eq "$expected" "$(status_json | jq .has_balancers)" "${pair%%:*}: the record answers without the runtime config"
-  cp "$tmpdir/gen.json" "$RUNTIME_CONFIG"
-  sed -i '/^balancer-choice /d' "$PROFILE_FILE"
-  assert_eq "$expected" "$(status_json | jq .has_balancers)" "${pair%%:*}: a profile without the record parses the runtime config"
  done
  cp "$tmpdir/runtime.keep" "$RUNTIME_CONFIG"
  cp "$tmpdir/profile.keep" "$PROFILE_FILE"
@@ -390,7 +398,7 @@ for health in ok fail missing; do
   uci() { fail 'cheap status must not call uci'; }
   json="$(service_state_json)"
   assert_eq "$expected" "$(jq .dns_ok <<<"$json")" 'cheap health snapshot'
-  jq -e '.running == false and (.enabled | type) == "boolean" and .state == "failed" and .last_error == "failure \"quoted\"" and (keys | length) == 8 and .degraded_reason == null and .policy_active == true' <<<"$json" >/dev/null || fail 'cheap JSON contract'
+  jq -e '.running == false and (.enabled | type) == "boolean" and .state == "failed" and .last_error == "failure \"quoted\"" and (keys | length) == 9 and .degraded_reason == null and .policy_active == true' <<<"$json" >/dev/null || fail 'cheap JSON contract'
   # Home polls this: a CLI stop or failed start must not keep a stale "traffic is blocked".
   nft_active() { false; }
   assert_eq false "$(service_state_json | jq .policy_active)" 'cheap status reads interception'
@@ -590,3 +598,15 @@ for endpoint in status_json service_state_json; do
 done
 rm "$APPLY_WARNING_FILE"
 pass 'full and cheap status expose application warning independently of process state'
+
+# After a channel switch the result of the other channel is no answer; an error stays.
+UPDATE_STATE="$tmpdir/update-state.json"
+shown_check() { status_json | jq -c '[.updates.last_check, .updates.last_result]'; }
+echo '{"channel":"stable","last_check":5,"last_result":{"changes":""}}' >"$UPDATE_STATE"
+fake_uci_set xraywrt.settings.update_channel stable
+assert_eq '[5,{"changes":""}]' "$(shown_check)" 'the result of the same channel is shown'
+fake_uci_set xraywrt.settings.update_channel beta
+assert_eq '[null,null]' "$(shown_check)" 'the result of the other channel is not shown'
+echo '{"channel":"stable","last_check":5,"last_result":{"error":"x"}}' >"$UPDATE_STATE"
+assert_eq '[5,{"error":"x"}]' "$(shown_check)" 'a failed first check on the new channel is shown'
+pass 'update result of the other channel'

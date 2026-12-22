@@ -8,79 +8,49 @@ cleanup() {
  rm -rf "$tmpdir"
 }
 trap cleanup EXIT
-export RECOVERY_TEST_DIR="$tmpdir"
+export RECOVERY_TEST_DIR="$tmpdir" ROOT_DIR RECOVERY_ROOT="$ROOT_DIR"
+declare -f setup_runtime_paths >"$tmpdir/paths.sh"
 ash <<'ASH'
 set -eu
 for m in constants helpers validate service; do . "$XRAYWRT_LIB_DIR/$m.sh"; done
-PKG_STATE_DIR="$RECOVERY_TEST_DIR"
-SUPERVISOR_PID_FILE="$PKG_STATE_DIR/supervisor.pid"
-USER_STOP_FILE="$PKG_STATE_DIR/stopped"
-DEGRADED_FILE="$PKG_STATE_DIR/degraded"
-RUNNING_MARKER="$PKG_STATE_DIR/running"
-LAST_ERROR_FILE="$PKG_STATE_DIR/error"
-APPLY_WARNING_FILE="$PKG_STATE_DIR/apply-warning"
+. "$RECOVERY_TEST_DIR/paths.sh"; setup_runtime_paths "$RECOVERY_TEST_DIR"
 echo $$ >"$SUPERVISOR_PID_FILE"
-echo dns >"$DEGRADED_FILE"
 settings_load() { :; }
+cron_update() { :; }
 service_running() { return 0; }
-runtime_refresh() { echo beta >"$PKG_STATE_DIR/runtime"; }
-policy_reapply() { grep -qx beta "$PKG_STATE_DIR/runtime"; touch "$PKG_STATE_DIR/policy"; }
 policy_cleanup() { rm -f "$PKG_STATE_DIR/policy"; }
-service_recovery_reload $$
-[ -f "$RUNNING_MARKER" ]
+# degraded <refresh rc> <reload argument> [1: Stop during the refresh] [1: Stop during the apply]
+degraded() {
+ refresh_rc="$1"; stop_refresh="${3:-}"; stop_apply="${4:-}"
+ rm -f "$RUNNING_MARKER" "$USER_STOP_FILE" "$PKG_STATE_DIR/policy" "$APPLY_WARNING_FILE"
+ echo dns >"$DEGRADED_FILE"
+ rc=0; service_reload $2 2>/dev/null || rc=$?
+}
+runtime_refresh() { [ -z "$stop_refresh" ] || : >"$USER_STOP_FILE"; return "$refresh_rc"; }
+policy_apply() { touch "$PKG_STATE_DIR/policy"; [ -z "$stop_apply" ] || : >"$USER_STOP_FILE"; }
+degraded 0 recovered
+[ "$rc" = 0 ]
+[ "$(cat "$RUNNING_MARKER")" = $$ ]
 [ ! -e "$DEGRADED_FILE" ]
-rm "$RUNNING_MARKER"
-echo dns >"$DEGRADED_FILE"
-atomic_write() { return 1; }
-if service_recovery_reload $$; then exit 1; fi
-[ ! -e "$RUNNING_MARKER" ]
-[ -e "$DEGRADED_FILE" ]
 [ -e "$PKG_STATE_DIR/policy" ]
-. "$XRAYWRT_LIB_DIR/helpers.sh"
-policy_reapply() { touch "$PKG_STATE_DIR/policy" "$USER_STOP_FILE"; }
-service_recovery_reload $$
-[ ! -e "$RUNNING_MARKER" ]
-[ -e "$DEGRADED_FILE" ]
-[ ! -e "$PKG_STATE_DIR/policy" ]
-rm "$USER_STOP_FILE"
-policy_reapply() { grep -qx beta "$PKG_STATE_DIR/runtime"; touch "$PKG_STATE_DIR/policy"; }
-atomic_write() { printf '%s\n' "$2" >"$1"; touch "$USER_STOP_FILE"; }
-service_recovery_reload $$
-[ ! -e "$RUNNING_MARKER" ]
-[ -e "$DEGRADED_FILE" ]
-[ ! -e "$PKG_STATE_DIR/policy" ]
-rm "$USER_STOP_FILE"
-atomic_write() { printf 'other-owner\n' >"$1"; touch "$USER_STOP_FILE"; }
-service_recovery_reload $$
-[ "$(cat "$RUNNING_MARKER")" = other-owner ]
-[ -e "$DEGRADED_FILE" ]
-[ ! -e "$PKG_STATE_DIR/policy" ]
-rm "$USER_STOP_FILE" "$RUNNING_MARKER"
-. "$XRAYWRT_LIB_DIR/helpers.sh"
-runtime_refresh() { touch "$USER_STOP_FILE"; }
-service_recovery_reload $$
-[ ! -e "$RUNNING_MARKER" ]
-[ -e "$DEGRADED_FILE" ]
-rm "$USER_STOP_FILE"
-runtime_refresh() { return 1; }
-service_recovery_reload $$
+# Refused settings: the policy comes back on the previous config, with the reason.
+degraded 1 recovered
 [ -e "$RUNNING_MARKER" ]
 [ ! -e "$DEGRADED_FILE" ]
-[ "$(cat "$RUNNING_MARKER")" = "$$" ]
-grep -q '\[E:recovery_inputs' "$APPLY_WARNING_FILE"
-rm "$RUNNING_MARKER"
-echo dns >"$DEGRADED_FILE"
-runtime_refresh() { return 2; }
-service_recovery_reload $$
-[ -e "$RUNNING_MARKER" ]
-[ ! -e "$DEGRADED_FILE" ]
-rm "$RUNNING_MARKER"
-# A stale recovery from an older supervisor cannot apply to a new instance.
-echo 999999 >"$SUPERVISOR_PID_FILE"
-service_recovery_reload $$
+[ -e "$PKG_STATE_DIR/policy" ]
+grep -qF '[E:apply_rejected]' "$APPLY_WARNING_FILE"
+# An ordinary reload leaves the degraded state to the watchdog.
+degraded 0 ''
 [ ! -e "$RUNNING_MARKER" ]
+[ -e "$DEGRADED_FILE" ]
+[ ! -e "$PKG_STATE_DIR/policy" ]
+for stop in '1' "'' 1"; do
+ eval "degraded 0 recovered $stop"
+ [ ! -e "$RUNNING_MARKER" ]
+ [ ! -e "$PKG_STATE_DIR/policy" ]
+done
 ASH
-pass 'recovery validates current runtime, rejects candidates, and respects Stop and supervisor identity'
+pass 'recovery restores the policy, also on refused settings, and respects Stop'
 
 # Exercise the real external scheduler: only one worker, no inherited locks.
 ash <<'ASH'
@@ -104,28 +74,20 @@ service_recovery_schedule
 service_recovery_schedule
 wait "$recovery_pid"
 [ "$(wc -l <"$PKG_STATE_DIR/calls")" -eq 1 ]
-grep -q '^recover-runtime ' "$PKG_STATE_DIR/calls"
+grep -qx 'reload recovered' "$PKG_STATE_DIR/calls"
 ASH
 pass 'external recovery coalesces and closes inherited descriptors'
 
 # Real ash supervisor + CLI dispatch + runtime_refresh/publish/core_restart.
 # Only the core and router policy primitives are fixtures.
-export RECOVERY_ROOT="$ROOT_DIR"
+module_function service_reload service_reload_real >"$tmpdir/real.sh"
 ash <<'ASH'
 set -eu
 root="$RECOVERY_TEST_DIR/live"
 mkdir -p "$root"
 export RECOVERY_LIVE="$root"
 cat >"$root/setup" <<'SETUP'
-PKG_TMP_DIR="$RECOVERY_LIVE/tmp"
-PKG_STATE_DIR="$RECOVERY_LIVE/run"
-mkdir -p "$PKG_TMP_DIR" "$PKG_STATE_DIR"
-set_paths() {
-for entry in 'SERVICE_PID_FILE core.pid' 'SUPERVISOR_PID_FILE supervisor.pid' 'RESTART_RESULT_FILE restart' 'RUNNING_MARKER running' 'USER_STOP_FILE stopped' 'HEALTH_FILE health' 'DEGRADED_FILE degraded' 'LAST_ERROR_FILE error' 'RUNTIME_LOCK_FILE lock' 'OBSERVATORY_FILE observatory' 'CONFIG_OK_FILE config.ok' 'CONFIG_ERR_FILE config.err'; do
- set -- $entry; eval "$1=\"$PKG_STATE_DIR/$2\""
-done
-}
-set_paths
+. "$RECOVERY_TEST_DIR/paths.sh"; setup_runtime_paths "$RECOVERY_LIVE"
 XRAY_CONFIG="$RECOVERY_LIVE/source"
 RUNTIME_CONFIG="$PKG_TMP_DIR/config.json"
 PROFILE_FILE="$RUNTIME_CONFIG.profile"
@@ -157,8 +119,8 @@ SETUP
  echo 'for fd in 6 8 9; do [ ! -e "/proc/$$/fd/$fd" ] || touch "$RECOVERY_LIVE/leaked"; done'
  echo '. "$XRAYWRT_LIB_DIR/constants.sh"; . "$XRAYWRT_LIB_DIR/helpers.sh"; xraywrt_load_modules'
  echo '. "$RECOVERY_LIVE/setup"'
- sed -n '/^service_reload() {/,/^}/p' "$XRAYWRT_LIB_DIR/service.sh" | sed '1s/service_reload/service_reload_real/'
- echo 'service_reload() { service_reload_real; rc=$?; touch "$RECOVERY_LIVE/reload-done"; return "$rc"; }'
+ cat "$RECOVERY_TEST_DIR/real.sh"
+ echo 'service_reload() { service_reload_real "$@"; rc=$?; touch "$RECOVERY_LIVE/reload-done"; return "$rc"; }'
  sed '1,/^usage() {/d' "$RECOVERY_ROOT/rootfs/usr/bin/xraywrt" | sed '1i usage() {'
 } >"$root/cli"
 cat >"$root/core" <<'CORE'
@@ -198,7 +160,7 @@ exec 9>>"$RUNTIME_LOCK_FILE"
 flock 9
 rm "$RUNNING_MARKER"
 echo dns >"$DEGRADED_FILE"
-"$root/cli" recover-runtime "$sup" 9>&- &
+"$root/cli" reload recovered 9>&- &
 worker=$!
 sleep 0.1
 touch "$USER_STOP_FILE"
@@ -216,7 +178,7 @@ ASH
 pass 'live degraded CLI reload and external recovery publish latest inputs without self-USR1 wait'
 
 (
- load_modules constants.sh helpers.sh validate.sh lists.sh dns.sh nft.sh service.sh
+ load_modules constants.sh helpers.sh validate.sh xray-config.sh lists.sh dns.sh nft.sh service.sh
  setup_runtime_paths "$tmpdir/callers"
  service_running() { return 0; }
  service_ready() { return 1; }
@@ -256,6 +218,7 @@ pass 'degraded domain-list and WAN-DNS callers update runtime and policy'
 (
  load_modules constants.sh helpers.sh validate.sh lists.sh service.sh
  setup_runtime_paths "$tmpdir/list-outcomes"
+ profile_entries() { :; }
  lists_install() { echo 1; }
  settings_load() { :; }
  lists_update_remote() { echo changed; }

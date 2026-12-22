@@ -129,7 +129,7 @@ function encode(v, pretty, depth) {
 		let l = t == 'array' ? '[' : '{', r = t == 'array' ? ']' : '}';
 		return !length(out) ? l + r : l + (pretty ? '\n' + indent : '') + join(pretty ? ',\n' + indent : ',', out) + (pretty ? '\n' + padding(depth) : '') + r;
 	}
-	return sprintf('%J', t == 'string' ? utf8(v) : v);
+	return sprintf('%J', v);
 }
 function emit_rawfile(path) {
 	let file = open(path, 'r');
@@ -231,21 +231,26 @@ function asset_valid(a) {
 		type(a.urls) == 'array' && length(a.urls) && !length(filter(a.urls, (url) => type(url) != 'string' || has_control(url) ||
 			!match(url, /^https:\/\/[^[:space:]\/?#]+\/([^[:space:]?#]*\/)?[a-zA-Z0-9._+-]+\.apk$/)));
 }
+// The object in a state file; null when it was cut or is not an object.
+function parse_object(text) {
+	try {
+		let obj = parse(text);
+		if (type(obj) == 'object') return obj;
+	} catch (e) {}
+	return null;
+}
+// A missing or damaged snapshot must not break the page.
+function snapshot(path) {
+	return parse_object(readfile(path) ?? '') ?? {};
+}
 function update_status(a) {
-	let state = {};
-	try { state = json(readfile(a.update_state) ?? '{}'); } catch (e) {}
+	let state = snapshot(a.update_state);
+	// Another channel's result says nothing about this one; the error of a first check has no channel yet.
+	if (state.channel != null && a.update_channel && state.channel != a.update_channel && state.last_result?.error == null) state = {};
 	return { last_check: state.last_check, last_result: state.last_result, interval: a.package_update_interval,
 		lists_override: a.lists_override == '1', geodata_interval: a.geodata_interval, lists_interval: num(a.lists_interval ?? ''), lists_updated: num(a.lists_updated ?? ''), geodata_cron: a.geodata_cron,
 		// Stable is the default and shows nothing.
 		...(a.update_channel == 'beta' ? { channel: 'beta' } : {}) };
-}
-// A missing or damaged subscription snapshot must not break the page.
-function subscription_snapshot(path) {
-	try {
-		let obj = parse(read(path));
-		if (type(obj) == 'object') return obj;
-	} catch (e) {}
-	return {};
 }
 function profile_records(a) {
 	let records = {}, files = {};
@@ -275,31 +280,28 @@ function build(shape, a) {
 	case 'config': return {path: a.p, content: read()};
 	case 'runtime': return {content: encode(redact(parse(read())), true) + '\n', generated: a.generated};
 	case 'connected': {
-		if (a.result.apply_status != 'saved') return a.result;
 		let result = {};
 		for (let key, value in a.result)
-			if (key != 'apply_status' && key != 'pending_reason') result[key] = value;
+			if (key != 'pending_reason' && (key != 'apply_status' || value != 'saved')) result[key] = value;
 		return result;
 	}
 	case 'changed': return {changed: a.c == '1' || a.r == 'changed'};
-	case 'version': return {version: a.v, installed: a.v != ''};
 	case 'job': return {id: a.id, op: a.op, state: 'running', started: a.started, finished: null, result: null, error: null};
 	case 'finish': return {state: a.state, finished: a.finished, result: a.result, error: a.state == 'ok' ? null : a.error};
 	case 'config-check': return {ok: a.ok == '1', error: a.e == '' ? null : a.e, output: a.out == '' ? null : a.out};
-	case 'service': return {apply_warning: opt(a.apply_warning), degraded_reason: opt(a.degraded_reason), running: a.running, enabled: a.enabled, state: a.state, dns_ok: a.dns_ok, last_error: a.last_error, policy_active: a.policy};
+	case 'service': return {apply_warning: opt(a.apply_warning), degraded_reason: opt(a.degraded_reason), running: a.running, enabled: a.enabled, state: a.state, dns_ok: a.dns_ok, last_error: a.last_error, policy_active: a.policy, nft_active: a.nft};
 	case 'status': return {
 		updates: update_status(a),
 		apply_warning: opt(a.apply_warning), observatory_signal: a.observatory_signal == '1', has_balancers: a.has_balancers == '1', degraded_reason: opt(a.degraded_reason), overrides: override_count(a),
 		running: a.running, enabled: a.enabled, state: a.state, last_error: a.last_error, version: a.version, core: a.core, core_package: opt(a.core_package),
 		core_installed: a.core != '', subscription_configured: a.url != '',
 		subscription_insecure: index(lc(a.url), 'http://') == 0, subscription_error: opt(a.subscription_error),
-		config_valid: a.config_valid, config_backup: a.config_backup, config_error: a.config_error, dns_mode: a.dns_mode, dns_ok: a.dns_ok, policy_active: a.policy, ipv6_policy_active: a.policy6 ?? false,
+		config_valid: a.config_valid, config_backup: a.config_backup, config_error: a.config_error, dns_mode: a.dns_mode, dns_ok: a.dns_ok, policy_active: a.policy, nft_active: a.nft, ipv6_policy_active: a.policy && (a.policy6 ?? false),
 		flags: {
 			dns_hijack: flag(a.dns_hijack), disable_quic: flag(a.disable_quic),
 			block_client_ipv6: flag(a.block_client_ipv6), enabled: a.enabled
 		},
 		mode: a.mode, block_client_ipv6: a.block_client_ipv6 == '1', interfaces: lines(a.interfaces, ' '), custom_dns_servers: lines(a.custom, ' '),
-		lists: {dst: num(a.dst), src: num(a.src), direct: num(a.direct), direct_src: num(a.direct_src)},
 		route: {table: a.table, priority: a.priority}, errors: length(a.errors) ? [a.errors] : [],
 		profile: {name: opt(a.profile_name), selected: opt(a.profile_selected), pinned: a.profile_pinned == '1'},
 		warnings: lines(a.warnings), fake_enabled: a.fake_enabled == '1', fake_domains: num(a.fake_domains ?? ''), direct_domains: num(a.direct_domains ?? ''), sniff: a.sniff ?? '0',
@@ -333,10 +335,10 @@ function build(shape, a) {
 		refill_date: num(a.refill ?? '')
 	};
 	case 'subscription': {
-		let meta = subscription_snapshot(a.meta), usage = subscription_snapshot(a.usage);
+		let meta = snapshot(a.meta), usage = snapshot(a.usage);
 		let subscriptions = map(lines(a.ids), (id) => {
 			let active = id == a.active;
-			let item = active ? meta : subscription_snapshot(a.dir + '/' + id + '/subscription.json');
+			let item = active ? meta : snapshot(a.dir + '/' + id + '/subscription.json');
 			let title = join('', split(raw(fallback(item.profile_title, '')), '\x00'));
 			title = replace(title, /\n+$/, '');
 			return {id, name: length(title) ? title : a['host_' + id], updated: num(active ? a.updated : a['updated_' + id]),
@@ -402,36 +404,32 @@ try {
 		print(join(':', map(fields, (k) => raw(empty ? fallback(obj[k], '') : obj[k]))), '\n');
 		break;
 	}
-	case 'object': {
-		let obj = parse(read(shift(ARGV)));
-		if (type(obj) == 'object') emit(obj);
-		break;
-	}
 	case 'history': {
 		let action = shift(ARGV), jobs = [];
-		if (!(action in ['sort', 'sort-last', 'sort-prune'])) die('Unknown history operation');
+		if (!(action in ['sort-last', 'sort-prune'])) die('Unknown history operation');
 		for (let path in ARGV) push(jobs, parse(read(path)));
 		sort(jobs, (a, b) => {
 			let av = [a.started, ...map(split(a.id, '-'), num)], bv = [b.started, ...map(split(b.id, '-'), num)];
 			for (let i = 0; i < length(av); i++) if (numeric(av[i]) != numeric(bv[i])) return numeric(av[i]) < numeric(bv[i]) ? -1 : 1;
 			return 0;
 		});
-		if (action == 'sort') emit(jobs, true);
-		else if (action == 'sort-last') print(raw(fallback(jobs[-1]?.id, '')), '\n');
-		else for (let j in slice(filter(jobs, (j) => j.state != 'running'), 0, -5)) print(raw(j.id), '\n');
-		break;
-	}
-	case 'outbound-delta': {
-		let gen = generator();
-		let delta = gen.outbound_delta(parse(read(shift(ARGV))), parse(read(shift(ARGV))));
-		let dst = shift(ARGV), removed = shift(ARGV);
-		if (length(delta.add) && writefile(dst, encode({outbounds: delta.add}) + '\n') == null) die('Cannot write ' + dst);
-		if (length(delta.remove) && writefile(removed, encode({outbounds: map(delta.remove, (tag) => ({tag}))}) + '\n') == null) die('Cannot write ' + removed);
+		// A config check changes nothing: it must not displace the result of a real operation.
+		let checks = filter(jobs, (j) => j.op == 'config-check'), real = filter(jobs, (j) => j.op != 'config-check');
+		if (action == 'sort-last') print(raw(fallback(real[-1]?.id, '')), '\n');
+		else for (let group in [real, checks])
+			for (let j in slice(filter(group, (j) => j.state != 'running'), 0, -5)) print(raw(j.id), '\n');
 		break;
 	}
 	case 'diff': {
-		let gen = generator();
-		print(gen.diff_sections(parse(read(shift(ARGV))), parse(read(shift(ARGV)))), '\n');
+		// diff <old> <new> [<removed> <added>]: hot or restart; hot writes both files, each with a list that may be empty.
+		let gen = generator(), old = parse(read(shift(ARGV))), next = parse(read(shift(ARGV)));
+		let removed = shift(ARGV), added = shift(ARGV), result = gen.diff_sections(old, next);
+		if (added && result == 'hot') {
+			let delta = gen.outbound_delta(old, next);
+			if (writefile(removed, encode({outbounds: map(delta.remove, (tag) => ({tag}))}) + '\n') == null ||
+				writefile(added, encode({outbounds: delta.add}) + '\n') == null) die('Cannot write the outbound changes');
+		}
+		print(result, '\n');
 		break;
 	}
 	case 'geodata-refs': {
@@ -443,12 +441,11 @@ try {
 		// gen <src> <dst> <params.json>: runtime config and <dst>.profile (spec 6.1).
 		let src = shift(ARGV), dst = shift(ARGV), params = parse(read(shift(ARGV)));
 		let gen = generator();
-		let text = source_text(gen, src);
-		let result = gen.generate(text, params, {parse, readfile});
+		let result = gen.generate(source_text(gen, src), params, {parse, readfile});
 		let out = encode(result.config, true) + '\n', choice = false;
 		// Status reads this instead of parsing the runtime config on every poll;
-		// read as balancers has-choice reads the file (a malformed catalog is no choice).
-		try { choice = balancer_choice(balancer_catalog(json(out))); } catch (e) {}
+		// a malformed catalog is no choice.
+		try { choice = balancer_choice(balancer_catalog(result.config)); } catch (e) {}
 		push(result.profile, 'balancer-choice ' + (choice ? 1 : 0));
 		if (writefile(dst + '.profile', join('', map(result.profile, (l) => l + '\n'))) == null ||
 			writefile(dst, out) == null) die('Cannot write ' + dst);
@@ -491,8 +488,6 @@ try {
 		}
 		// Tags and selectors are strings: the plain parser is enough and much faster on big configs.
 		let catalog = balancer_catalog(json(read(shift(ARGV))));
-		if (op == 'has-choice')
-			exit(balancer_choice(catalog) ? 0 : 1);
 		if (op == 'list') {
 			// NUL-separated tag/reply pairs then visibility on stdin, saved tag=target overrides on argv.
 			let saved = {}, stale = [];
@@ -556,11 +551,13 @@ try {
 		break;
 	}
 	case 'refusal': {
-		// refusal <src> [extra]: "-<reason>" when no profile has a real server, else nothing.
+		// refusal <src> [extra]: "-<reason>" when no profile has a real server,
+		// "+<protocols>\t<names>" when XrayWRT does not know their protocols, else nothing.
 		let src = shift(ARGV), extra = shift(ARGV);
 		let gen = generator();
 		let reason = gen.refusal(source_text(gen, src), extra, {parse});
-		if (reason != null) print('-', reason, '\n');
+		if (type(reason) == 'object') print('+', reason.protocols, '\t', reason.names, '\n');
+		else if (reason != null) print('-', reason, '\n');
 		break;
 	}
 	case 'direct-lists': {
@@ -587,7 +584,8 @@ try {
 		}
 		let tags = op == 'urls' ? [] : lines(read());
 		if (op == 'check') {
-			for (let e in gen.check_rules(text, tags)) print(e.line, '\t', e.code, '\t', e.target || '-', '\t', e.text, '\n');
+			let files = shift(ARGV);
+			for (let e in gen.check_rules(text, tags, files != null ? lines(files) : null)) print(e.line, '\t', e.code, '\t', e.target || '-', '\t', e.text, '\n');
 		} else if (op == 'entries') {
 			for (let v in gen.rule_addresses(text, tags, shift(ARGV) == 'direct')) print(v, '\n');
 		} else if (op == 'packet-addresses') {
@@ -617,6 +615,11 @@ try {
 	case 'lines': {
 		// stdin lines -> JSON array of the non-empty ones.
 		print(encode(lines(read())), '\n');
+		break;
+	}
+	case 'warnings': {
+		// The warnings of a result on stdin, one per line.
+		for (let w in parse(read()).warnings ?? []) print(w, '\n');
 		break;
 	}
 	case 'result': {
@@ -658,8 +661,14 @@ try {
 			plan[name + '_failed'] = c.version == state.failed?.[name];
 		}
 		if (!asset_valid(m.app.assets?.['luci-app-xraywrt']) || (ru && !asset_valid(m.app.assets?.['luci-i18n-xraywrt-ru']))) die('Invalid app assets');
+		plan.offer = state.last_result?.updated ? '' : state.last_result?.changes ?? '';
 		plan.core_unavailable = !!core && !asset_valid(m.core.assets?.[arch]);
 		emit(plan);
+		break;
+	}
+	case 'damaged': {
+		// damaged <file>: success when it was read and holds no object; a failed read is not damage.
+		if (parse_object(read(shift(ARGV))) != null) exit(1);
 		break;
 	}
 	case 'update-state': {

@@ -13,15 +13,6 @@ xray_api_bi_raw() {
 	xray_api bi "$XRAY_API_TIMEOUT" -json -- "$1"
 }
 
-xray_api_bi() {
-	local result=""
-
-	result="$(xray_api_bi_raw "$1")" || return 1
-	result="$(printf '%s\n' "$result" | xraywrt-json object)" || return 1
-	[ -n "$result" ] || return 1
-	printf '%s\n' "$result"
-}
-
 xray_api_bo() {
 	if [ -n "$2" ]; then
 		xray_api bo "$XRAY_API_TIMEOUT" -b "$1" -- "$2"
@@ -30,24 +21,29 @@ xray_api_bo() {
 	fi
 }
 
+# xray_api_plan <old> <candidate> <geodata snapshot>: can the core take the change without a
+# restart? Then <candidate>.rmo and .ado hold the outbound changes for xray_api_apply.
+xray_api_plan() {
+	[ "$(xraywrt-json diff "$1" "$2" "$2.rmo" "$2.ado" 2>/dev/null)" = hot ] && geodata_snapshot "$3" && return
+	rm -f "$2.rmo" "$2.ado"
+	return 1
+}
+
 # Caller holds the runtime lock; on any partial failure restart the candidate.
 # rmo loads any argument it can open (file, stdin:, URL) as a config, so the
 # removed tags go in a file of tag-only outbounds, never on argv.
 xray_api_apply() {
-	local old="$1" candidate="$2" added="$2.outbounds" removed="$2.removed" rc=0
+	local candidate="$1" cmd="" rc=0
 
-	rm -f "$added" "$removed"
-	xraywrt-json outbound-delta "$old" "$candidate" "$added" "$removed" || rc=1
-	if [ "$rc" -eq 0 ] && [ -f "$removed" ]; then
-		xray_api rmo "$XRAY_API_APPLY_TIMEOUT" "$removed" >/dev/null || rc=1
-	fi
-	if [ "$rc" -eq 0 ] && [ -f "$added" ]; then
-		xray_api ado "$XRAY_API_APPLY_TIMEOUT" "$added" >/dev/null || rc=1
-	fi
-	rm -f "$added" "$removed"
-	[ "$rc" -eq 0 ] || return 1
+	for cmd in rmo ado; do
+		# A missing or empty file is a failed write (full tmpfs), not "no change".
+		[ -s "$candidate.$cmd" ] || { rc=1; break; }
+		grep -qxF '{"outbounds":[]}' "$candidate.$cmd" && continue
+		xray_api "$cmd" "$XRAY_API_APPLY_TIMEOUT" "$candidate.$cmd" >/dev/null || { rc=1; break; }
+	done
+	rm -f "$candidate.rmo" "$candidate.ado"
 	# No -append: the CLI defaults to shouldAppend=false (rules + balancers).
-	xray_api adrules "$XRAY_API_APPLY_TIMEOUT" "$candidate" >/dev/null
+	[ "$rc" -eq 0 ] && xray_api adrules "$XRAY_API_APPLY_TIMEOUT" "$candidate" >/dev/null
 }
 
 # Spec 16: one bi per balancer; a failing one is marked, the rest stay
@@ -91,15 +87,16 @@ balancers_json() {
 }
 
 # Replace the saved override of <tag> with <target> ("" = none).
+# A failure prints its reason last: the page maps only a code at the end.
 balancer_uci_set() {
 	local tag="$1" target="$2" entry=""
 
 	while IFS= read -r entry; do
-		[ "${entry%%=*}" != "$tag" ] || uci -q del_list "$PKG_CONFIG.settings.balancer_override=$entry" || return 1
+		[ "${entry%%=*}" != "$tag" ] || uci -q del_list "$PKG_CONFIG.settings.balancer_override=$entry" || { err "Cannot save balancer override"; return 1; }
 	done <<EOF_OVERRIDES
 $3
 EOF_OVERRIDES
-	[ -z "$target" ] || uci -q add_list "$PKG_CONFIG.settings.balancer_override=$tag=$target" || return 1
+	[ -z "$target" ] || uci -q add_list "$PKG_CONFIG.settings.balancer_override=$tag=$target" || { err "Cannot save balancer override"; return 1; }
 	uci_commit
 }
 
@@ -114,17 +111,15 @@ balancer_set() {
 		# Spec 16: a balancer gone from the runtime only loses its saved entry.
 		balancer_uci_set "$tag" "" "$entries" || {
 			uci -q revert "$PKG_CONFIG.settings.balancer_override"
-			err "Cannot save balancer override"
 			return 1
 		}
 	else
 		xraywrt-json balancers check "$RUNTIME_CONFIG" "$tag" "$target" || return 1
-		previous="$(xray_api_bi "$tag" | xraywrt-json balancers override)" || return 1
+		previous="$(xray_api_bi_raw "$tag" | xraywrt-json balancers override)" || return 1
 		xray_api_bo "$tag" "$target" >/dev/null || return 1
 		balancer_uci_set "$tag" "$target" "$entries" || {
 			uci -q revert "$PKG_CONFIG.settings.balancer_override"
-			xray_api_bo "$tag" "$previous" >/dev/null || warn "Cannot restore the override of balancer $tag"
-			err "Cannot save balancer override"
+			xray_api_bo "$tag" "$previous" >/dev/null 2>&1 || warn "Cannot restore the override of balancer $tag"
 			return 1
 		}
 	fi
@@ -162,7 +157,7 @@ watchdog_observatory_ok() {
 	[ -n "$tags" ] || { rm -f "$OBSERVATORY_FILE"; return 0; }
 	while IFS= read -r tag; do
 		if info="$(xray_api_bi_raw "$tag" 2>/dev/null)" && target="$(printf '%s\n' "$info" | xraywrt-json observatory-target 2>/dev/null)"; then
-			[ "$target" != live ] || live=1
+			[ "$target" != live ] || { live=1; break; }
 		else
 			unknown=1
 		fi

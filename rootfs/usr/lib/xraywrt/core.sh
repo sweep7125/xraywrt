@@ -58,13 +58,6 @@ core_pkg_version() {
 	printf '%s\n' "$version"
 }
 
-core_version_json() {
-	local version=""
-
-	core_package_installed && version="$(core_version)"
-	xraywrt-json build version --arg v "$version"
-}
-
 # core_fetch_verified <url> <out> <limit> <sha256> [size] [label]: <url> over
 # github_routes (spec 4.1); every body must match sha256 (and size), a
 # rejected one is removed. CORE_FETCH_ERROR: the first route's error, a
@@ -114,13 +107,7 @@ core_asset_fetch() {
 	core_fetch_verified "$CORE_URL" "$out" "$limit" "$CORE_SHA256" && return 0
 	case "$CORE_FETCH_ERROR" in
 	sha256) CORE_ERROR="$(code_message core_damaged "sha256 mismatch")" ;;
-	too_large)
-		if [ "$limit" -lt "$CORE_ASSET_MAX_BYTES" ]; then
-			CORE_ERROR="not enough RAM for $CORE_ASSET"
-		else
-			CORE_ERROR="asset $CORE_ASSET is too large (limit $CORE_ASSET_MAX_BYTES)"
-		fi
-		;;
+	too_large) CORE_ERROR="$CORE_ASSET does not fit into the free RAM or the size limit ($limit bytes)" ;;
 	*) CORE_ERROR="$(code_message core_download "%s" "download failed ($CORE_FETCH_ERROR)")" ;;
 	esac
 	return 1
@@ -160,19 +147,10 @@ core_wait_ready() {
 		[ ! -f "$USER_STOP_FILE" ] || return 0
 		[ ! -s "$LAST_ERROR_FILE" ] && [ "$i" -lt "$CORE_READY_WAIT" ] || return 1
 		sleep 1
+		# A preparation may download for minutes; it ends by itself.
+		! supervisor_alive || service_running || continue
 		i=$((i + 1))
 	done
-}
-
-# Field list ($1, e.g. source:channel:tag) of core.json, ':'-joined; empty
-# fields without the file.
-core_json_get() {
-	if [ -f "$CORE_JSON_FILE" ]; then
-		xraywrt-json get "$1" empty "$CORE_JSON_FILE" 2>/dev/null
-	else
-		printf '%s\n' "$1" | tr -cd :
-		echo
-	fi
 }
 
 # Router-only base config for `run -test` while there is no config.json.
@@ -182,52 +160,45 @@ core_base_config_write() {
 	printf '{"api":{"tag":"api","listen":"%s,0600","services":["StatsService"]},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"tunnel","settings":{"network":"tcp,udp"}}],"outbounds":[{"protocol":"freedom"}]}\n' "$XRAY_API_SOCKET" "$XRAY_DNS_PORT" >"$1"
 }
 
+# The last line of a command's output, without the "Error: " prefix and the message code.
+core_last_line() {
+	awk 'NF { l = $0 } END { sub(/^Error: /, "", l); sub(/ \[E:[^]]*\]$/, "", l); print l }'
+}
+
 # A package candidate must accept the current runtime before publication.
 core_candidate_test() {
-	local test_config="$CORE_TMP_DIR/test.json" out="" ref="" rc=2
+	local test_config="$CORE_TMP_DIR/test.json" out="" ref="" base="" rc=2
 
-	# A config the generator rejects (exit 2) says nothing about the candidate and
-	# runs with neither core: it falls to the base config below.
-	if [ -f "$XRAY_CONFIG" ] && settings_require && { xray_config_generate "$XRAY_CONFIG" "$test_config" 2>"$test_config.err" || { rc=$?; false; }; }; then
-		# Geodata missing from share/ (reinstall after uninstall) is fetched at
-		# service start; it must not block the core: test the base config then.
-		while read -r ref; do
-			[ -z "$ref" ] || [ -f "$XRAY_SHARE_DIR/$ref" ] && continue
-			core_base_config_write "$test_config" || { CORE_ERROR="cannot write test config"; return 1; }
-			break
+	if [ -f "$XRAY_CONFIG" ]; then
+		! settings_require || { rc=0; xray_config_generate "$XRAY_CONFIG" "$test_config" 2>"$test_config.err" || rc=$?; }
+		case "$rc" in
+		# Geodata missing from share/ (reinstall after uninstall) is fetched at service start.
+		0) while read -r ref; do
+			[ -z "$ref" ] || [ -f "$XRAY_SHARE_DIR/$ref" ] || base="$ref"
 		done <<EOF
 $(sed -n 's/^geodata-ref //p' "$test_config.profile")
 EOF
-	elif [ "$rc" != 2 ]; then
+			;;
+		# The generator rejects the settings: that says nothing about the candidate.
+		2) base="$(core_last_line 2>/dev/null <"$test_config.err")"; base="${base:-settings}" ;;
 		# Any other failure (killed, /tmp full, no WAN DNS yet) is temporary: refuse.
-		CORE_ERROR="cannot generate the runtime config: $(awk 'NF { l = $0 } END { sub(/^Error: /, "", l); print l }' "$test_config.err")"
-		return 1
-	else
+		*) CORE_ERROR="cannot generate the runtime config: $(core_last_line <"$test_config.err")"; return 1 ;;
+		esac
+		# A service that still runs on older settings keeps its core: the restart would build the broken ones.
+		if [ -n "$base" ] && service_running; then
+			CORE_ERROR="$(code_message core_waits 'the saved settings do not work yet: %s' "$base")"
+			return 1
+		fi
+	fi
+	if [ ! -f "$XRAY_CONFIG" ] || [ -n "$base" ]; then
 		core_base_config_write "$test_config" || { CORE_ERROR="cannot write test config"; return 1; }
 	fi
 	out="$(XRAY_LOCATION_ASSET="$XRAY_SHARE_DIR" "$1" run -test -c "$test_config" 2>&1)" || {
+		# Killed (OOM), not rejected: the same message as for the installed core's own check.
+		[ $? != 137 ] || { CORE_ERROR="$(code_message config_test_oom "Not enough memory to check the configuration")"; return 1; }
 		CORE_ERROR="$(code_message core_config "new core rejects the current config: %s" "$(printf '%s\n' "$out" | awk 'NF { l = $0 } END { print l }')")"
 		return 1
 	}
-}
-
-# core_update [--no-rollback]: validate the package before replacing the core.
-core_update() {
-	local rollback=1
-
-	CORE_ERROR=""
-	while [ $# -ge 1 ]; do
-		case "$1" in
-		--no-rollback) rollback=0 ;;
-		*) break ;;
-		esac
-		shift
-	done
-	[ $# -eq 0 ] ||
-		core_fail "usage: core-update [--no-rollback]" || return 1
-	rm -rf "$CORE_TMP_DIR" "$CORE_FLASH_STAGE_DIR" "$XRAY_BIN.new" "$XRAY_BIN.old"
-	ensure_dir "$CORE_TMP_DIR" || core_fail "cannot create $CORE_TMP_DIR" || return 1
-	core_pkg_update "$rollback"
 }
 
 core_pkg_resolve() {
@@ -246,34 +217,19 @@ core_pkg_resolve() {
 # rollback). RAM first (MemAvailable > size + 16 MiB), else $CORE_FLASH_STAGE_DIR
 # when <flash-spare> bytes exceed the size. Sets CORE_OLD_ERROR on failure.
 core_pkg_old_fetch() {
-	local fields="" urls="" source="" tag="" asset="" sha="" size="" repo="" recorded="" installed="" limit="" spare="${1:-0}" need="${2:-0}" room=0
+	local source="" tag="" asset="" sha="" size="" recorded="" urls="" repo="" spare="${1:-0}" need="${2:-0}" room=0
 
-	CORE_OLD_ERROR="" CORE_OLD_APK="$CORE_TMP_DIR/old.apk"
-	fields="$(core_json_get source:tag:asset:sha256:size:version)"
-	source="${fields%%:*}" fields="${fields#*:}"
-	tag="${fields%%:*}" fields="${fields#*:}"
-	asset="${fields%%:*}" fields="${fields#*:}"
-	sha="${fields%%:*}" fields="${fields#*:}"
-	size="${fields%%:*}" recorded="${fields#*:}"
-	if [ -f "$CORE_JSON_FILE" ]; then
-		urls="$(xraywrt-json get urls empty "$CORE_JSON_FILE")" || return 1
-	fi
-	if [ -z "$urls" ]; then
-		case "$asset" in "${CORE_PACKAGE}_"*.apk) ;; *) asset="" ;; esac
-	fi
-	case "$asset" in *[!A-Za-z0-9._+-]*) asset="" ;; esac
-	if ! { [ "$source" = package ] && is_valid_core_tag "$tag" && [ -n "$asset" ] && is_sha256_hex "$sha" && { [ -z "$size" ] || is_uint "$size"; }; }; then
-		CORE_OLD_ERROR="core.json does not name the installed package for a rollback"
-		return 1
-	fi
-	if ! installed="$(pkg_version "$CORE_PACKAGE")" || [ -z "$installed" ] || [ "$installed" != "$recorded" ]; then
-		CORE_OLD_ERROR="core.json does not match the installed package for a rollback"
-		return 1
-	fi
-	repo="$(xraywrt-json core-repo "$CORE_JSON_FILE" 2>/dev/null)" || repo=""
-	case "$repo" in "$XRAYWRT_RELEASE_REPO" | "$XRAYWRT_CORE_RELEASE_REPO") ;; *)
-		CORE_OLD_ERROR="core.json has an invalid rollback repository"
-		return 1 ;; esac
+	CORE_OLD_ERROR="core.json does not name the installed package for a rollback" CORE_OLD_APK="$CORE_TMP_DIR/old.apk"
+	[ -f "$CORE_JSON_FILE" ] || return 1
+	IFS=: read -r source tag asset sha size recorded <<EOF
+$(xraywrt-json get source:tag:asset:sha256:size:version empty "$CORE_JSON_FILE" 2>/dev/null)
+EOF
+	[ "$source" = package ] && [ -n "$recorded" ] && [ "$recorded" = "$(pkg_version "$CORE_PACKAGE")" ] &&
+		is_valid_core_tag "$tag" && is_sha256_hex "$sha" && { [ -z "$size" ] || is_uint "$size"; } || return 1
+	urls="$(xraywrt-json get urls empty "$CORE_JSON_FILE")" && repo="$(xraywrt-json core-repo "$CORE_JSON_FILE" 2>/dev/null)" || return 1
+	case "$repo" in "$XRAYWRT_RELEASE_REPO" | "$XRAYWRT_CORE_RELEASE_REPO") ;; *) return 1 ;; esac
+	case "$asset" in '' | *[!A-Za-z0-9._+-]*) return 1 ;; esac
+	[ -n "$urls" ] || case "$asset" in "${CORE_PACKAGE}_"*.apk) ;; *) return 1 ;; esac
 	# An adopted package has no recorded size: <estimate> (the new package's size) chooses RAM or flash.
 	[ -z "$size" ] || size="$(uint_norm "$size")" need="$size"
 	mem_avail && room=$((MEM_AVAIL - RAM_RESERVE_BYTES))
@@ -283,41 +239,37 @@ core_pkg_old_fetch() {
 			return 1
 		}
 		room="$spare" CORE_OLD_APK="$CORE_FLASH_STAGE_DIR/old.apk"
-		ensure_dir "$CORE_FLASH_STAGE_DIR" || {
-			CORE_OLD_ERROR="cannot create $CORE_FLASH_STAGE_DIR"
-			return 1
-		}
+		CORE_OLD_ERROR="cannot create $CORE_FLASH_STAGE_DIR"
+		ensure_dir "$CORE_FLASH_STAGE_DIR" || return 1
 	fi
 	# Without a recorded size the copy is capped like core_asset_fetch.
 	[ "$room" -le "$CORE_ASSET_MAX_BYTES" ] || room="$CORE_ASSET_MAX_BYTES"
-	limit="$room"
-	[ -z "$size" ] || limit="$size"
-	core_fetch_verified "${urls:-https://github.com/$repo/releases/download/$tag/$asset}" "$CORE_OLD_APK" "$limit" "$sha" "$size" || {
-		case "$CORE_FETCH_ERROR" in
-		sha256 | size) CORE_OLD_ERROR="the downloaded rollback package $asset does not match core.json" ;;
-		*) CORE_OLD_ERROR="cannot download the installed package $asset for a rollback ($CORE_FETCH_ERROR)" ;;
-		esac
+	core_fetch_verified "${urls:-https://github.com/$repo/releases/download/$tag/$asset}" "$CORE_OLD_APK" "${size:-$room}" "$sha" "$size" || {
+		CORE_OLD_ERROR="cannot download the installed package $asset for a rollback ($CORE_FETCH_ERROR)"
 		return 1
 	}
 }
 
-# core_pkg_restore <start>: remove the new package, put the previous core
-# back from the old .apk and start it when
-# <start>=1. Appends the outcome to CORE_ERROR.
-core_pkg_restore() {
-	local start="$1"
-
-	! core_package_installed || pkg_remove "$CORE_PACKAGE" >/dev/null 2>&1
-	pkg_install_file "$CORE_OLD_APK" >/dev/null 2>&1 || {
-		CORE_ERROR="$(code_message core_restore_failed "%s; the previous core could not be restored, run core-update again" "${CORE_ERROR% \[E:*}")"
-		return 1
-	}
+# core_pkg_runs <package version>: the database names it and a fresh run of the binary confirms it.
+core_pkg_runs() {
 	rm -f "$CORE_VERSION_CACHE"
-	if [ "$start" = 1 ] && ! core_service_start; then
-		CORE_ERROR="$(code_message core_restore_unready "%s; previous core restored, but it did not start either" "${CORE_ERROR% \[E:*}")"
-		return 1
+	[ -n "$1" ] && [ "$(pkg_version "$CORE_PACKAGE")" = "$1" ] && [ "$(core_version)" = "${1%-r*}" ]
+}
+
+# core_put <package file>: apk add; with tight=1 the installed package goes first.
+# Uses core_update's locals: out is apk's error output, stopped=1 a service that needs a start.
+core_put() {
+	# apk can wait for its database: the service runs on from the open binary until the removal is done.
+	if [ "$tight" = 1 ] && core_package_installed; then
+		out="$(pkg_remove "$CORE_PACKAGE" 2>&1 >/dev/null)" || return 1
 	fi
-	CORE_ERROR="$(code_message core_restored "%s, previous core restored" "${CORE_ERROR% \[E:*}")"
+	! service_running || was_running=1
+	# The flash of the old binary is free once it exits.
+	if [ "$tight" = 1 ] && [ "$was_running" = 1 ]; then
+		core_service_stop
+		stopped=1
+	fi
+	out="$(pkg_install_file "$1" 2>&1 >/dev/null)"
 }
 
 # One line of a package-manager error output.
@@ -333,26 +285,32 @@ core_json_record() {
 	record="$(xraywrt-json build object --arg tag "$CORE_TAG" \
 		--arg urls "$CORE_URL" --arg asset "$CORE_ASSET" --arg sha256 "$CORE_SHA256" --argjson size "$1" \
 		--arg version "$CORE_PKG_VERSION" --arg repo "$XRAYWRT_CORE_RELEASE_REPO" --arg source package --argjson installed_at "$(date +%s)")" || return 1
-	ensure_dir "${CORE_JSON_FILE%/*}" && atomic_write "$CORE_JSON_FILE" "$record"
+	ensure_dir "${CORE_JSON_FILE%/*}" && atomic_output "$CORE_JSON_FILE" synced printf '%s\n' "$record"
 }
 
-# core_pkg_update <rollback>: install or update the xraywrt-core package
+# core_update [--no-rollback]: install or update the xraywrt-core package
 # (spec 4.5). Normal path: apk add over the old package. Tight flash (room
-# only without the old package, or with the rollback copy on flash): the old
-# .apk is the rollback, apk del first. The service restarts here and must become ready.
-core_pkg_update() {
-	local rollback="$1" candidate_version="" new="$CORE_TMP_DIR/new.apk" size="" free="" old_size=0 tight=0 had_pkg=0 installed="" same=0 was_running=0 out=""
+# only without the old package, or with the rollback copy on flash): apk del first.
+# After a failure the core that is listed and runs stays; without one the copy of the old package goes back.
+core_update() {
+	local new="$CORE_TMP_DIR/new.apk" size="" free="" old_size=0 tight=0 installed="" was_running=0 stopped=0 out=""
 
+	CORE_ERROR="" CORE_OLD_APK=""
+	rm -rf "$CORE_TMP_DIR" "$CORE_FLASH_STAGE_DIR" "$XRAY_BIN.new" "$XRAY_BIN.old"
+	core_args_valid "$@" || core_fail "usage: core-update [--no-rollback]" || return 1
+	ensure_dir "$CORE_TMP_DIR" || core_fail "cannot create $CORE_TMP_DIR" || return 1
 	core_pkg_resolve || core_fail "$CORE_ERROR" || return 1
-	core_package_installed && had_pkg=1
 	installed="$(pkg_version "$CORE_PACKAGE")" || core_fail "cannot read installed core version" || return 1
-	[ "$installed" = "$CORE_PKG_VERSION" ] && same=1
-	if [ "$same" = 1 ] && [ -x "$XRAY_BIN" ]; then
-		# Adopting the installed package downloads nothing, so its size stays unknown.
-		[ -f "$CORE_JSON_FILE" ] || core_json_record null ||
-			core_fail "cannot write $CORE_JSON_FILE" || return 1
-		rm -rf "$CORE_TMP_DIR"
-		return 0
+	if [ "$installed" = "$CORE_PKG_VERSION" ]; then
+		if core_version >/dev/null; then
+			# Adopting the installed package downloads nothing, so its size stays unknown.
+			[ -f "$CORE_JSON_FILE" ] || core_json_record null ||
+				core_fail "cannot write $CORE_JSON_FILE" || return 1
+			rm -rf "$CORE_TMP_DIR"
+			return 0
+		fi
+		# apk add of an installed version does not repair missing files.
+		tight=1
 	fi
 	core_asset_fetch new.apk || core_fail "$CORE_ERROR" || return 1
 	pkg_file_matches "$new" "$CORE_PACKAGE" "$CORE_PKG_VERSION" || core_fail "core package does not match $CORE_PACKAGE $CORE_PKG_VERSION" || return 1
@@ -375,8 +333,8 @@ core_pkg_update() {
 	mkdir -p "$stage" &&
 		pkg_file_extract "$new" "$stage" >/dev/null 2>&1 ||
 		core_fail "cannot extract the core candidate package" || return 1
-	candidate_version="$(core_pkg_version "$candidate")" || core_fail "$(code_message core_binary "new binary is not a runnable XrayWRT core")" || return 1
-	[ "$candidate_version" = "${CORE_PKG_VERSION%-r*}" ] || core_fail "core candidate version does not match the release package version" || return 1
+	out="$(core_pkg_version "$candidate")" || core_fail "$(code_message core_binary "new binary is not a runnable XrayWRT core")" || return 1
+	[ "$out" = "${CORE_PKG_VERSION%-r*}" ] || core_fail "core candidate version does not match the release package version" || return 1
 	core_candidate_test "$candidate" || core_fail "$CORE_ERROR" || return 1
 	rm -rf "$stage"
 	ensure_dir "${XRAY_BIN%/*}" || core_fail "cannot create ${XRAY_BIN%/*}" || return 1
@@ -389,86 +347,59 @@ core_pkg_update() {
 			core_fail "$(code_message core_flash "not enough flash: need %s MiB, free %s MiB" "$(((size + 4194304 + 1048575) / 1048576))" "$((free / 1024))")" || return 1
 		tight=1
 	fi
-	# apk add of an installed version does not repair missing files.
-	[ "$same" = 0 ] || tight=1
-	if [ "$rollback" = 1 ] && [ "$had_pkg" = 1 ]; then
-		if [ "$same" = 1 ]; then
-			CORE_OLD_APK="$CORE_TMP_DIR/old.apk"
-			ln "$new" "$CORE_OLD_APK" || core_fail "cannot stage the repair rollback package" || return 1
+	if [ "${1:-}" != --no-rollback ] && [ -n "$installed" ] && [ "$installed" != "$CORE_PKG_VERSION" ]; then
+		# Flash for a copy: what a tight install leaves; a copy that leaves less than a normal install needs makes it tight.
+		if core_pkg_old_fetch $((free * 1024 + old_size - size - 4194304)) "$(wc -c <"$new" | tr -d ' ')"; then
+			[ "$CORE_OLD_APK" = "$CORE_TMP_DIR/old.apk" ] ||
+				[ $((free * 1024 - $(wc -c <"$CORE_OLD_APK"))) -ge $((size + 4194304)) ] || tight=1
 		else
-			# Flash for a copy: what a tight install leaves; a copy that leaves less than a normal install needs makes it tight.
-			if core_pkg_old_fetch $((free * 1024 + old_size - size - 4194304)) "$(wc -c <"$new" | tr -d ' ')"; then
-				[ "$CORE_OLD_APK" = "$CORE_TMP_DIR/old.apk" ] ||
-					[ $((free * 1024 - $(wc -c <"$CORE_OLD_APK"))) -ge $((size + 4194304)) ] || tight=1
-			else
-				[ "${rollback_optional:-false}" = true ] ||
-					core_fail "$CORE_OLD_ERROR; --no-rollback installs without it" || return 1
-				warn "Core update: $CORE_OLD_ERROR; installing without a rollback copy"
-				core_warning="$(code_message core_no_backup 'The core was updated without a backup copy of the previous one.')"
-				rollback=0
-			fi
+			[ "${rollback_optional:-false}" = true ] ||
+				core_fail "$CORE_OLD_ERROR; --no-rollback installs without it" || return 1
+			CORE_OLD_APK=""
+			warn "Core update: $CORE_OLD_ERROR; installing without a rollback copy"
+			core_warning="$(code_message core_no_backup 'The core was updated without a backup copy of the previous one.')"
 		fi
 	fi
-	service_running && was_running=1
-	if [ "$tight" = 1 ]; then
-		warn "Core update: the service stops while the package is replaced"
-		[ "$was_running" = 0 ] || core_service_stop
-		if [ "$had_pkg" = 1 ] && ! pkg_remove "$CORE_PACKAGE" >/dev/null 2>&1; then
-			CORE_ERROR="cannot remove the old $CORE_PACKAGE package"
-			if [ "$was_running" = 1 ] && ! core_service_start; then
-				CORE_ERROR="$(code_message core_restart_failed "%s; could not restart the current core" "$CORE_ERROR")"
-			fi
-			core_fail "$CORE_ERROR"
-			return 1
+	# Ctrl+C or a lost SSH session must not end the update between the stop and the start.
+	trap '' HUP INT TERM
+	core_put "$new" || warn "Core update: $(core_apk_text "$out")"
+	# From here on a core is put in place of a broken one: remove that first.
+	tight=1
+	# Without a copy the new package is the only way back to a core: try it once more.
+	core_pkg_runs "$CORE_PKG_VERSION" || core_pkg_runs "$installed" || [ -n "$CORE_OLD_APK" ] || core_put "$new" || :
+	if core_pkg_runs "$CORE_PKG_VERSION"; then
+		# These errors came from the replaced core; the supervisor's next try tests the config again.
+		rm -f "$LAST_ERROR_FILE" "$CONFIG_ERR_FILE" "$CONFIG_REJECTED_FILE"
+		# A service started during installation may still be using the old binary.
+		! service_running || was_running=1
+		if [ "$was_running" = 1 ]; then
+			[ "$stopped" = 1 ] || core_service_stop
+			stopped=0
+			core_service_start || {
+				UPDATE_FAILED=core CORE_ERROR="$(code_message core_start 'new core failed to start')"
+				[ -z "$CORE_OLD_APK" ] || core_put "$CORE_OLD_APK" || :
+			}
 		fi
-	fi
-	rm -f "$CORE_VERSION_CACHE"
-	local install_failed=0 actual=""
-	out="$(pkg_install_file "$new" 2>&1 >/dev/null)" || install_failed=1
-	actual="$(pkg_version "$CORE_PACKAGE")" || actual=""
-	if [ "$install_failed" = 1 ]; then
-		# apk can report a post-install failure after replacing the package.
-		[ "$actual" != "$CORE_PKG_VERSION" ] || pkg_space_error "$out" || UPDATE_FAILED=core
-	elif [ "$actual" != "$CORE_PKG_VERSION" ] || [ "$(core_pkg_version "$XRAY_BIN")" != "$candidate_version" ]; then
-		UPDATE_FAILED=core
-		install_failed=1
-		out="installed core version does not match the validated candidate"
-	fi
-	if [ "$install_failed" = 1 ]; then
+	else
 		CORE_ERROR="cannot install $CORE_ASSET: $(core_apk_text "$out")"
-		if [ "$rollback" = 1 ] && [ "$had_pkg" = 1 ]; then
-			[ "$was_running" = 0 ] || core_service_stop
-			core_pkg_restore "$was_running"
-		elif [ "$had_pkg" = 1 ] && [ "$tight" = 1 ]; then
-			CORE_ERROR="$(code_message core_removed "%s; the old core was removed (--no-rollback), install a core again" "${CORE_ERROR% \[E:*}")"
-		fi
-		core_fail "$CORE_ERROR"
-		return 1
+		# The package was replaced: the new version is bad unless apk only lacked its lock or space.
+		[ "$(pkg_version "$CORE_PACKAGE")" = "$installed" ] || pkg_busy_error "$out" || pkg_space_error "$out" || UPDATE_FAILED=core
+		core_pkg_runs "$installed" || [ -z "$CORE_OLD_APK" ] || core_put "$CORE_OLD_APK" || :
 	fi
-	# A service started during installation may still be using the old binary.
-	service_running && was_running=1
-	# Stop pressed during the install: the user's Stop wins over the restart.
-	[ ! -f "$USER_STOP_FILE" ] || was_running=0
-	if [ "$was_running" = 1 ]; then
-		[ "$tight" = 1 ] || core_service_stop
-		if ! core_service_start; then
-			UPDATE_FAILED=core
-			CORE_ERROR="new core failed to start"
-			if [ "$rollback" = 1 ] && [ "$had_pkg" = 1 ]; then
-				core_service_stop
-				core_pkg_restore 1
-				core_fail "$CORE_ERROR"
-				return 1
-			fi
-			CORE_ERROR="$(code_message core_no_rollback "%s; no rollback copy (--no-rollback)" "${CORE_ERROR% \[E:*}")"
-		fi
-	fi
-	core_json_record "$(wc -c <"$new" | tr -d ' ')" || warn "Core update: cannot write $CORE_JSON_FILE"
-	rm -rf "$CORE_TMP_DIR" "$CORE_FLASH_STAGE_DIR"
+	# Even without a core: the supervisor keeps retrying and picks up a later repair.
+	[ "$stopped" = 0 ] || core_service_start || :
 	if [ -n "$CORE_ERROR" ]; then
-		err "Core update: $CORE_ERROR"
-		return 1
+		if pkg_busy_error "$out" && [ "$(pkg_version "$CORE_PACKAGE")" = "$installed" ]; then
+			CORE_ERROR="$(code_message pkg_busy 'another installation is running, nothing was installed')"
+		elif core_pkg_runs "$installed"; then
+			CORE_ERROR="$(code_message core_kept "%s; the current core is kept" "$CORE_ERROR")"
+		else
+			CORE_ERROR="$(code_message core_restore_failed "%s; no previous core to return to, run core-update again" "$CORE_ERROR")"
+		fi
 	fi
+	! core_pkg_runs "$CORE_PKG_VERSION" || core_json_record "$(wc -c <"$new" | tr -d ' ')" || warn "Core update: cannot write $CORE_JSON_FILE"
+	[ -z "$CORE_ERROR" ] || core_fail "$CORE_ERROR" || return 1
+	rm -rf "$CORE_TMP_DIR" "$CORE_FLASH_STAGE_DIR"
 	log "Core updated: package $CORE_PACKAGE $CORE_PKG_VERSION from $XRAYWRT_CORE_RELEASE_REPO@$CORE_TAG"
 }
 

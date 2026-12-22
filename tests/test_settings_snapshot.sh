@@ -20,14 +20,14 @@ cat >"$tmpdir/snapshot.sh" <<'ASH'
 #!/bin/ash
 for module in constants helpers validate settings; do . "$XRAYWRT_LIB_DIR/$module.sh"; done
 profile_ensure() { return 0; }
-profile_get() { case "$1" in mode) echo fake-ip ;; fake-domains) echo 2 ;; fake-enabled) echo 1 ;; 'set disable_quic') echo 0 ;; 'set dns_hijack') echo 0 ;; esac; }
-profile_entries() { [ "$1" = set ] || return 0; printf 'disable_quic 0\ndns_hijack 0\n'; }
+PROFILE_FILE="$SNAPSHOT_TMP/profile"
+printf '%s\n' 'mode fake-ip' 'fake-enabled 1' 'set disable_quic 0' 'set dns_hijack 0' >"$PROFILE_FILE"
 RULES_FILE="$SNAPSHOT_TMP/rules.txt"
 SUBSCRIPTION_META_FILE="$SNAPSHOT_TMP/meta"
 PKG_STATE_DIR="$SNAPSHOT_TMP/state"
 CONFIG_INVALID_FILE="$PKG_STATE_DIR/config.invalid"
 settings_load || exit 1
-for key in POLICY_MODE DNS_MODE DIRECT_LISTENER PROVIDER_KEYS PROVIDER_OVERRIDES SOURCE_INTERFACES DNS_HIJACK DISABLE_QUIC BLOCK_CLIENT_IPV6 SUBSCRIPTION_URL SUBSCRIPTION_INTERVAL LISTS_INTERVAL CRON_MINUTE SETTINGS_LOADED; do
+for key in POLICY_MODE DNS_MODE DIRECT_LISTENER PROVIDER_OVERRIDES SOURCE_INTERFACES DNS_HIJACK DISABLE_QUIC BLOCK_CLIENT_IPV6 SUBSCRIPTION_URL LISTS_INTERVAL CRON_MINUTE SETTINGS_LOADED; do
  eval 'value="${'"$key"'}"'
  printf '%s=%s\n' "$key" "$value"
 done

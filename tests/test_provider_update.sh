@@ -6,11 +6,15 @@ tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"; rm -f /tmp/xraywrt-policy-list.test-provider-"$$".*' EXIT
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh fetch.sh subscription.sh lists.sh dns.sh nft.sh route.sh config.sh service.sh
+service_wait_started() { :; }
+# update.sh is not loaded here.
+packages_due() { :; }
 FX="$ROOT_DIR/tests/fixtures/xray"
 # download <jq filter>: the provider's next subscription body (fakedns.json based).
 download() { jq "$1" "$FX/src/fakedns.json" >"$tmpdir/download"; }
 PKG_TMP_DIR="$tmpdir/tmp"
 PKG_STATE_DIR="$tmpdir/run"
+SUBSCRIPTION_ERROR_FILE="$PKG_STATE_DIR/subscription.error"
 XRAY_DIR="$tmpdir/xray"
 XRAY_CONFIG="$XRAY_DIR/config.json"
 XRAY_CONFIG_BACKUP="$XRAY_CONFIG.bak"
@@ -45,7 +49,7 @@ policy_apply() { echo "policy:$POLICY_MODE" >>"$tmpdir/events"; nft_apply; }
 dns_restart_dnsmasq() { echo dns-restart >>"$tmpdir/events"; }
 http_fetch() {
  FETCH_HDR="$6"
- assert_eq 0 "${LOCK_DEPTH:-0}" "download outside lock"
+ assert_eq 0 "${LOCK_HELD:-0}" "download outside lock"
  assert_false "download leaves runtime lock free" lock_busy
  cp "$tmpdir/download" "$2"
  printf 'HTTP/1.1 200 OK\r\n%s\r\n' "$headers" >"$FETCH_HDR"
@@ -84,13 +88,13 @@ assert_eq 1 "$(grep -c '^restart$' "$tmpdir/events")" "cron restarts the core on
 # New provider URL is fetched unlocked, then nft is applied under the lock.
 download '.xraywrt."proxy-ips" = ["https://p.example/list.txt"]'
 lists_update_remote() {
- assert_eq 0 "${LOCK_DEPTH:-0}" "remote list fetch outside lock"
+ assert_eq 0 "${LOCK_HELD:-0}" "remote list fetch outside lock"
  assert_false "remote list fetch leaves runtime lock free" lock_busy
  echo fetched >>"$tmpdir/events"
  echo changed
 }
 nft_apply() {
- assert_true "nft apply owns runtime lock" test "${LOCK_DEPTH:-0}" -gt 0
+ assert_true "nft apply owns runtime lock" test "${LOCK_HELD:-0}" -gt 0
  assert_eq "$$" "$(cat "$RUNTIME_LOCK_FILE.owner")" "nft apply owner metadata"
  echo nft-ready >>"$tmpdir/events"
 }
@@ -119,7 +123,7 @@ rm -f "$PKG_STATE_DIR/subscription.stamp"
 touch -d '1 hour ago' "$SUBSCRIPTION_META_FILE"
 meta_mtime="$(date -r "$SUBSCRIPTION_META_FILE" +%s)"
 assert_eq "$meta_mtime" "$(subscription_json | jq -r '.last_update')" "json uses meta mtime"
-SUBSCRIPTION_INTERVAL=24
+settings_subscription_interval() { echo 24; }
 assert_false "due uses meta: one hour old is not due" subscription_due
 touch -d '25 hours ago' "$SUBSCRIPTION_META_FILE"
 assert_true "due uses meta: 25 hours old is due" subscription_due

@@ -46,4 +46,13 @@ assert_false 'checked upload removed' test -e /tmp/xraywrt-config.check$$
 assert_true 'installed config kept' test -f "$XRAY_CONFIG"
 rm -f /tmp/xraywrt-config.check$$
 if config_check_json "$tmpdir/other.json" 2>/dev/null; then fail 'other paths refused'; fi
+# More warnings than one argument can hold (128 KiB): still a verdict.
+cat >"$tmpdir/noisy" <<'S'
+#!/bin/sh
+awk 'BEGIN { for (i = 0; i < 3000; i++) printf "2026/12/22 10:00:00 [Warning] %060d\n", i }'
+S
+chmod +x "$tmpdir/noisy"
+out="$(XRAY_BIN="$tmpdir/noisy"; config_check_json)" || fail "noisy valid config: $out"
+assert_eq true "$(jq -r .ok <<<"$out")" 'many warnings do not lose the verdict'
+if (xraywrt-json() { [ "${2:-}" != config-check ] && command xraywrt-json "$@"; }; config_check_json); then fail 'a verdict that cannot be printed is a failure'; fi
 pass 'config-check'

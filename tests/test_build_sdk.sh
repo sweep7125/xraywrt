@@ -138,13 +138,19 @@ cp "$SCRIPT" "$sdk_fixture/tools/build-sdk.sh"
 : >"$sdk_fixture/.sdk/openwrt-sdk-25.12.6-x86-64.tar.zst"
 : >"$sdk_fixture/dist/luci-app-xraywrt-0.1.0-r1.apk"
 : >"$sdk_fixture/dist/luci-i18n-xraywrt-ru-0.1.0-r1.apk"
+: >"$sdk_fixture/Dockerfile.test"
 cat >"$sdk_fixture/bin/sha256sum" <<'SHA'
 #!/bin/sh
 printf '%s  %s\n' 1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc "$1"
 SHA
+# With FAKE_SDK the stub runs the container script against that directory.
 cat >"$sdk_fixture/bin/docker" <<'DOCKER'
 #!/bin/sh
 printf '%s\n' "$*" >>"$DOCKER_CALLS"
+if [ -n "${FAKE_SDK:-}" ] && [ "$1" = run ]; then
+	for last; do :; done
+	CONTAINER_SDK_DIR="$FAKE_SDK" bash -c "$last"
+fi
 DOCKER
 chmod +x "$sdk_fixture/bin/sha256sum" "$sdk_fixture/bin/docker"
 for sdk_command in build prepare test clean; do
@@ -155,6 +161,21 @@ for sdk_command in build prepare test clean; do
  assert_eq "$sdk_command succeeds through Docker" 0 "$sdk_rc"
  assert_contains "$sdk_command invokes a Docker container" 'run --rm' "$(cat "$sdk_fixture/docker.calls")"
 done
+: >"$sdk_fixture/docker.calls"
+PATH="$sdk_fixture/bin:$PATH" DOCKER_CALLS="$sdk_fixture/docker.calls" \
+ bash "$sdk_fixture/tools/build-sdk.sh" test >"$sdk_fixture/output" 2>&1 || true
+test_calls="$(cat "$sdk_fixture/docker.calls")"
+assert_contains 'test rebuilds the test image even when one exists' 'build -f ' "$test_calls"
+assert_contains 'test forwards the runner variables into the container' ' -e TEST_JOBS -e XRAY_TEST_REQUIRED ' "$test_calls"
+mkdir -p "$sdk_fixture/sdk/bin/packages/x86_64/base"
+: >"$sdk_fixture/sdk/bin/packages/x86_64/base/luci-app-xraywrt-0.1.0-r1.apk"
+: >"$sdk_fixture/sdk/bin/packages/x86_64/base/luci-i18n-xraywrt-ru-0.1.0-r1.apk"
+: >"$sdk_fixture/sdk/bin/packages/x86_64/base/luci-app-other-1.0-r1.apk"
+: >"$sdk_fixture/dist/SHA256SUMS-core"
+PATH="$sdk_fixture/bin:$PATH" DOCKER_CALLS="$sdk_fixture/docker.calls" FAKE_SDK="$sdk_fixture/sdk" \
+ bash "$sdk_fixture/tools/build-sdk.sh" clean >"$sdk_fixture/output" 2>&1 || true
+assert_eq 'clean removes SHA256SUMS-core' 0 "$(find "$sdk_fixture/dist" -name SHA256SUMS-core | wc -l | tr -d ' ')"
+assert_eq 'clean removes only the built packages in the SDK' luci-app-other-1.0-r1.apk "$(find "$sdk_fixture/sdk/bin" -name '*.apk' -exec basename {} \;)"
 native_rc=0
 native_err="$(bash "$sdk_fixture/tools/build-sdk.sh" --native build 2>&1)" || native_rc=$?
 assert_eq '--native is rejected on every host' 1 "$native_rc"
@@ -243,8 +264,7 @@ if [[ -f "$archive" ]]; then
 	fi
 	assert_eq "SDK archive sha256 matches expected official hash" "1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc" "$sha"
 else
-	printf 'ok - SDK archive download helper will trigger on missing file\n'
-	passed=$((passed + 1))
+	printf 'skip - SDK archive sha256 (%s missing)\n' "${archive#"$ROOT_DIR"/}"
 fi
 
 # Test 14: CI and release workflows (static checks; first real run is on push)
@@ -268,6 +288,12 @@ assert_contains "release.yml top-level permissions are empty" $'\npermissions: {
 assert_contains "release.yml build job has read-only access to source and CI results" $'  build:\n    runs-on: ubuntu-26.04\n    permissions:\n      contents: read\n      actions: read' "$release_yml"
 assert_contains 'release.yml waits for branch CI on a tag push' $'      - name: Require passing CI\n        if: github.event_name == \'push\'\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' "$release_yml"
 assert_contains 'release.yml runs the full suite only on manual dispatch' $'      - name: Run tests\n        if: github.event_name == \'workflow_dispatch\'\n        run: docker run' "$release_yml"
+
+assert_contains 'test.yml runs the suite with nft rights, required tools and 4 jobs' '--cap-add NET_ADMIN -e XRAY_TEST_REQUIRED=1 -e TEST_JOBS=4' \
+	"$(grep -E 'run: docker run .*tests/run[.]sh' "$TEST_YML")"
+assert_eq 'release.yml runs the suite like test.yml' \
+	"$(grep -E 'run: docker run .*tests/run[.]sh' "$TEST_YML" | sed 's/^ *//')" \
+	"$(grep -E 'run: docker run .*tests/run[.]sh' "$RELEASE_YML" | sed 's/^ *//')"
 
 # Exercise the release gate with synthetic Actions responses; never call GitHub.
 gate_script="$(awk '/- name: Require passing CI/{f=1;next} f&&/run: \|/{r=1;next} r&&/^      - name:/{exit} r{sub(/^          /, "");print}' "$RELEASE_YML")"
@@ -329,7 +355,7 @@ assert_contains "release.yml has concurrency group" "concurrency:" "$release_yml
 assert_contains "release.yml does not cancel in progress" "cancel-in-progress: false" "$release_yml"
 assert_contains "release.yml build job has 45 min timeout" "timeout-minutes: 45" "$release_yml"
 assert_eq "release.yml has no SDK matrix" 0 "$(grep -c 'matrix' <<<"$release_yml" || true)"
-assert_contains "release.yml cache key names the 25.12 SDK" "key: sdk-25.12" "$release_yml"
+assert_contains "release.yml cache key follows the SDK pin in build-sdk.sh" "key: sdk-\${{ hashFiles('tools/build-sdk.sh') }}" "$release_yml"
 assert_eq "release.yml has no 24.10 or IPK leftovers" 0 "$(grep -ciE 'ipk|24\.10' <<<"$release_yml" || true)"
 assert_eq "release.yml does not set XRAYWRT_SDK" 0 "$(grep -c 'XRAYWRT_SDK' <<<"$release_yml" || true)"
 assert_contains "release.yml caches SDK archive with pinned cache v6" "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6" "$release_yml"
@@ -381,6 +407,7 @@ trap 'rm -rf "$workflow_dir"' EXIT
 cp "$ROOT_DIR/Makefile" "$workflow_dir/Makefile"
 assert_contains 'version-check block extracted from release.yml' 'PKG_VERSION' "$version_script"
 package_version="$(awk -F ':=' '/^PKG_VERSION:=/{print $2}' "$workflow_dir/Makefile")"
+printf '# Changelog\n\n## %s\n\n- entry\n' "$package_version" >"$workflow_dir/CHANGELOG.md"
 for tag_case in "v$package_version:0:0" "v$package_version-rc1:0:1" "v$package_version-rc:1:-" v0.0.0:1:- "v$package_version-beta1:1:-"; do
  IFS=: read -r tag expected_rc expected_prerelease <<<"$tag_case"
  : >"$workflow_dir/env"; : >"$workflow_dir/output"
@@ -392,6 +419,12 @@ for tag_case in "v$package_version:0:0" "v$package_version-rc1:0:1" "v$package_v
   assert_eq "$tag prerelease flag" "$expected_prerelease" "$actual_prerelease"
  fi
 done
+
+printf '# Changelog\n\n## %s0\n\n- another version\n' "$package_version" >"$workflow_dir/CHANGELOG.md"
+tag_rc=0
+(cd "$workflow_dir" && GITHUB_REF_NAME="v$package_version" GITHUB_ENV="$workflow_dir/env" GITHUB_OUTPUT="$workflow_dir/output" bash -c "$version_script") >"$workflow_dir/tag.stdout" 2>"$workflow_dir/tag.stderr" || tag_rc=$?
+assert_eq 'version check rejects a CHANGELOG without the version section' 1 "$tag_rc"
+assert_contains 'version check names the missing section' "no '## $package_version' section" "$(cat "$workflow_dir/tag.stderr")"
 
 # Check cross-job transport without prescribing the step/output identifier.
 build_job="$(awk '/^  build:/{f=1;next} f&&/^  [^ ]/{exit} f{print}' "$RELEASE_YML")"

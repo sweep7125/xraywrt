@@ -4,9 +4,6 @@ msgstr ""
 "Language: ru\n"
 "Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
 
-msgid "Unknown error"
-msgstr "Неизвестная ошибка"
-
 msgid "Unexpected response from the router: %s"
 msgstr "Неожиданный ответ роутера: %s"
 
@@ -19,11 +16,11 @@ msgstr "Служба XrayWRT работает"
 msgid "Traffic rules are active"
 msgstr "Правила трафика активны"
 
-msgid "Restart the service; if it persists, see the log."
-msgstr "Перезапустите службу; если не поможет, посмотрите журнал."
+msgid "Press Restart on Home. If that does not help, download the detailed report and contact support."
+msgstr "Нажмите «Перезапустить» на странице «Главная». Если не поможет, скачайте подробный отчёт и обратитесь в поддержку."
 
-msgid "dnsmasq has its own upstream servers: %s"
-msgstr "У dnsmasq заданы собственные DNS-серверы: %s"
+msgid "The router has its own DNS servers set: %s"
+msgstr "В настройках роутера указаны свои DNS-серверы: %s"
 
 msgid "OK:"
 msgstr "Норма:"
@@ -109,8 +106,8 @@ msgstr "Перезапустить"
 msgid "Stopped"
 msgstr "Остановлен"
 
-msgid "Running, but DNS does not answer — see Help"
-msgstr "Работает, но DNS не отвечает — см. «Помощь»"
+msgid "XrayWRT is running, but sites may not open: DNS does not answer"
+msgstr "XrayWRT работает, но сайты могут не открываться: DNS не отвечает"
 
 msgid "Update subscription"
 msgstr "Обновить подписку"
@@ -169,8 +166,8 @@ msgstr "Примеры и формат правил"
 msgid "Devices via VPN"
 msgstr "Устройства через VPN"
 
-msgid "Traffic from these interfaces is handled. Usually br-lan."
-msgstr "Обрабатывается трафик с этих интерфейсов. Обычно br-lan."
+msgid "Devices on these networks go through XrayWRT. Usually br-lan. If you remove a network, its devices lose the VPN."
+msgstr "Устройства из этих сетей идут через XrayWRT. Обычно br-lan. Если убрать нужную сеть, её устройства останутся без VPN."
 
 msgid "Block external IPv6 from clients"
 msgstr "Блокировать внешний IPv6 клиентов"
@@ -196,8 +193,8 @@ msgstr "В поле «%s» неверные строки: %s"
 msgid "Configuration is unchanged."
 msgstr "Конфигурация не изменилась."
 
-msgid "Config will be checked at startup"
-msgstr "Конфиг проверится при запуске"
+msgid "The configuration will be checked at startup"
+msgstr "Конфигурация проверится при запуске"
 
 msgid "DNS mode"
 msgstr "Режим DNS"
@@ -232,8 +229,8 @@ msgstr "%s (приоритет %s)"
 msgid "(could not read the configuration)"
 msgstr "(не удалось прочитать конфигурацию)"
 
-msgid "Config has errors"
-msgstr "В конфиге есть ошибки"
+msgid "The configuration has errors"
+msgstr "В конфигурации есть ошибки"
 
 msgid "Hide details"
 msgstr "Скрыть подробности"
@@ -250,11 +247,8 @@ msgstr "Израсходовано больше 90% трафика подпис�
 msgid "The last subscription update failed: %s"
 msgstr "Последнее обновление подписки не удалось: %s"
 
-msgid "Stopped because of an error."
-msgstr "Остановлен из-за ошибки."
-
-msgid "What to do: update the subscription or fix the configuration."
-msgstr "Что делать: обновите подписку или исправьте конфигурацию."
+msgid "What to do: update the subscription, correct your rules on the Rules page or fix the configuration."
+msgstr "Что делать: обновите подписку, исправьте свои правила на странице «Правила» или исправьте конфигурацию."
 
 msgid "Details: %s"
 msgstr "Подробности: %s"
@@ -292,11 +286,11 @@ msgstr "Доступ запрещён. Войдите в LuCI снова или 
 msgid "Another operation is running: \"%s\". Wait until it finishes."
 msgstr "Уже выполняется другая операция: «%s». Дождитесь её завершения."
 
+msgid "Another operation is running. Wait until it finishes."
+msgstr "Уже выполняется другая операция. Дождитесь её завершения."
+
 msgid "The operation was interrupted (for example, by a router reboot). You can run it again."
 msgstr "Операция прервана (например, перезагрузкой роутера). Её можно запустить снова."
-
-msgid "The provider returned an empty response."
-msgstr "Сервис вернул пустой ответ."
 
 msgid "The provider returned no servers."
 msgstr "Сервис не выдал ни одного сервера."
@@ -309,9 +303,6 @@ msgstr "Сервис не принял идентификатор устройс
 
 msgid "%s"
 msgstr "%s"
-
-msgid "The remote lists are larger than 8 MiB in total. Remove some list links or use smaller lists."
-msgstr "Списки по ссылкам занимают больше 8 МБ суммарно. Уберите часть ссылок на списки или используйте меньшие списки."
 
 msgid "Connecting the subscription"
 msgstr "Подключение подписки"
@@ -451,8 +442,8 @@ msgstr "Автоматическое обновление"
 msgid "Cancel"
 msgstr "Отмена"
 
-msgid "Without a subscription XrayWRT starts with the current configuration; by default all traffic goes direct."
-msgstr "Без подписки XrayWRT запустится с текущей конфигурацией: по умолчанию весь трафик идёт напрямую."
+msgid "There is no subscription. If you start XrayWRT now, the VPN will not work: all traffic goes direct, unless you have set your own configuration."
+msgstr "Подписки нет. Если запустить XrayWRT сейчас, VPN не заработает: весь трафик пойдёт напрямую. Исключение — если вы задали свою конфигурацию."
 
 msgid "The upload failed. Check your LuCI permissions and try again."
 msgstr "Не удалось загрузить файл. Проверьте права доступа в LuCI и попробуйте снова."
@@ -484,8 +475,8 @@ msgstr "Нажмите «Запустить» на странице «Главн
 msgid "XrayWRT is not running"
 msgstr "Служба XrayWRT не работает"
 
-msgid "Traffic rules are not active"
-msgstr "Правила трафика не применены"
+msgid "Traffic rules are not active: the VPN may not work"
+msgstr "Правила трафика не применены: VPN может не работать"
 
 msgid "No problems found."
 msgstr "Проблем не найдено."
@@ -526,14 +517,11 @@ msgstr "Xray не принял конфигурацию."
 msgid "Not enough memory to check the configuration. Try again in a minute."
 msgstr "Не хватает памяти, чтобы проверить конфигурацию. Повторите через минуту."
 
-msgid "This link returns vless://, vmess://… links. Ask the service for an Xray JSON subscription link."
-msgstr "Получены ссылки vless://, vmess://… Попросите у сервиса подписку Xray JSON."
-
-msgid "This is Clash/Mihomo (YAML). Ask the service for an Xray JSON subscription link."
-msgstr "Это Clash/Mihomo (YAML). Попросите у сервиса ссылку на подписку Xray JSON."
-
 msgid "The configuration is not valid JSON."
 msgstr "Ошибка в формате JSON."
+
+msgid "This is an ordinary web page, not a configuration. Nothing was changed. Check the link: copy the subscription link from your service account again, or ask the service for an Xray JSON subscription link."
+msgstr "Это обычная веб-страница, а не конфигурация. Ничего не изменено. Проверьте ссылку: скопируйте ссылку подписки из личного кабинета сервиса ещё раз или попросите у сервиса ссылку на подписку Xray JSON."
 
 msgid "The configuration has no outbounds."
 msgstr "В конфигурации нет outbounds."
@@ -544,8 +532,14 @@ msgstr "Для режима Fake-IP в конфигурации нужны и Fa
 msgid "The configuration is invalid: %s"
 msgstr "Конфигурация некорректна: %s"
 
-msgid "The configuration needs %s, but the subscription does not supply it. Upload the file on the Updates page."
-msgstr "Конфигурации нужен файл %s, но подписка его не даёт. Загрузите файл на странице «Обновления»."
+msgid "The configuration needs %s, but the subscription does not supply it. Upload the file on the Updates page. If one of your lines in “Sites and IP addresses” uses this file, you can remove the line instead."
+msgstr "Конфигурации нужен файл %s, но подписка его не даёт. Загрузите файл на странице «Обновления». Если этот файл нужен вашей строке в разделе «Сайты и IP-адреса», можно вместо этого удалить строку."
+
+msgid "Line %s in “Sites and IP addresses” (%s) needs the rule database %s, which is not on the router. Upload this file on the Updates page and save again, or remove the line."
+msgstr "Строке %s в разделе «Сайты и IP-адреса» (%s) нужна база правил %s, которой нет на роутере. Загрузите этот файл на странице «Обновления» и сохраните ещё раз или удалите строку."
+
+msgid "The changes are saved but not in use yet. First fix the cause, then press Restart on the Home page. If you restart earlier, VPN traffic will be blocked. Cause:"
+msgstr "Изменения сохранены, но пока не действуют. Сначала устраните причину, затем нажмите «Перезапустить» на странице «Главная». Если перезапустить раньше, VPN-трафик будет заблокирован. Причина:"
 
 msgid "The Xray core is not installed. Install it on the Home page."
 msgstr "Ядро Xray не установлено. Установите его на странице «Главная»."
@@ -562,8 +556,8 @@ msgstr "Не хватает оперативной памяти для пров�
 msgid "Not enough free memory and flash to check the Xray core: %s MiB of memory or %s MiB of flash needed."
 msgstr "Не хватает памяти для проверки ядра Xray: нужно %s МБ оперативной памяти или %s МБ флеш-памяти."
 
-msgid "The core file does not run on this router. The current core is kept."
-msgstr "Файл ядра не запускается на этом роутере. Текущее ядро оставлено."
+msgid "The downloaded core file does not run on this router. Nothing was changed."
+msgstr "Скачанный файл ядра не запускается на этом роутере. Ничего не изменено."
 
 msgid "The configuration is empty: nothing was changed."
 msgstr "Конфигурация пустая: ничего не изменено."
@@ -583,8 +577,8 @@ msgstr "Подписка обновлена; XrayWRT перезапущен."
 msgid "Configuration checked and applied; Xray restarted."
 msgstr "Конфигурация проверена и применена; Xray перезапущен."
 
-msgid "Save config"
-msgstr "Сохранить конфиг"
+msgid "Save configuration"
+msgstr "Сохранить конфигурацию"
 
 msgid "Validate"
 msgstr "Проверить"
@@ -601,11 +595,11 @@ msgstr "Конфигурация корректна: Xray её принимае�
 msgid "The configuration is invalid."
 msgstr "Конфигурация некорректна."
 
-msgid "Restore previous config"
-msgstr "Восстановить прошлый конфиг"
+msgid "Restore previous configuration"
+msgstr "Восстановить прошлую конфигурацию"
 
-msgid "Restore the previous config?"
-msgstr "Восстановить прошлый конфиг?"
+msgid "Restore the previous configuration?"
+msgstr "Восстановить прошлую конфигурацию?"
 
 msgid "Cannot load the configuration: %s"
 msgstr "Не удалось загрузить конфигурацию: %s"
@@ -619,8 +613,8 @@ msgstr "Конфигурация, которую получает Xray"
 msgid "Config passed to Xray, with router rules added. Secrets are masked with ***."
 msgstr "Конфиг, который получает Xray, с правилами роутера. Секреты скрыты знаками ***."
 
-msgid "Subscription link. Not needed if you use your own configuration."
-msgstr "Ссылка на подписку. Не нужна, если вы используете свою конфигурацию."
+msgid "Paste the subscription link from your VPN provider. It starts with https://. vless:// links do not work: ask the provider for an Xray subscription in JSON format. The VPN turns on by itself. The link is not needed if you use your own configuration."
+msgstr "Вставьте ссылку на подписку от провайдера VPN. Она начинается с https://. Ссылки vless:// не подходят: попросите у провайдера подписку для Xray в формате JSON. VPN включится сам. Ссылка не нужна, если вы используете свою конфигурацию."
 
 msgid "Hide config editor"
 msgstr "Скрыть редактор конфига"
@@ -661,6 +655,9 @@ msgstr "Конфигурация не использует базы правил
 msgid "Update rule databases"
 msgstr "Обновить базы правил"
 
+msgid "The new link is saved, but the router still uses the old file: %s. Press “Update rule databases” to download the new one."
+msgstr "Новая ссылка сохранена, но на роутере пока старый файл: %s. Чтобы скачать новый, нажмите «Обновить базы правил»."
+
 msgid "Rule databases updated."
 msgstr "Базы правил обновлены."
 
@@ -700,8 +697,8 @@ msgstr "Ядро Xray не установлено"
 msgid "Open the Home page and install the core."
 msgstr "Откройте страницу «Главная» и установите ядро."
 
-msgid "Update the subscription or fix the config in Advanced."
-msgstr "Обновите подписку или исправьте конфиг на странице «Расширенные»."
+msgid "If you use a subscription, update it. If you changed the rules, correct them on the Rules page. If you edited the configuration by hand, fix it on the Advanced page."
+msgstr "Если вы пользуетесь подпиской, обновите её. Если вы меняли правила, исправьте их на странице «Правила». Если вы меняли конфигурацию вручную, исправьте её на странице «Расширенные»."
 
 msgid "Xray says: %s"
 msgstr "Сообщение Xray: %s"
@@ -736,11 +733,11 @@ msgstr "Xray проверит конфиг при запуске."
 msgid "Xray rejected the config:"
 msgstr "Xray отклонил конфиг:"
 
-msgid "Paste your subscription link. Settings are applied automatically."
-msgstr "Вставьте ссылку на подписку — настройки применятся автоматически."
+msgid "Paste the subscription link from your VPN provider. It starts with https://. vless:// links do not work: ask the provider for an Xray subscription in JSON format. The VPN turns on by itself."
+msgstr "Вставьте ссылку на подписку от провайдера VPN. Она начинается с https://. Ссылки vless:// не подходят: попросите у провайдера подписку для Xray в формате JSON. VPN включится сам."
 
-msgid "No subscription: XrayWRT uses the configuration entered on the Advanced page."
-msgstr "Подписки нет: XrayWRT использует конфигурацию со страницы «Расширенные»."
+msgid "There is no subscription. Unless you set your own configuration on the Advanced page, traffic goes without the VPN."
+msgstr "Подписки нет. Если вы не задавали свою конфигурацию на странице «Расширенные», трафик идёт без VPN."
 
 msgid "Install Xray core"
 msgstr "Установить ядро Xray"
@@ -751,20 +748,14 @@ msgstr "Ядро Xray %s установлено."
 msgid "XrayWRT needs the Xray core. Download it once from GitHub: about 17 MB on the router with the default core."
 msgstr "Для работы нужно ядро Xray. Оно скачивается один раз с GitHub: около 17 МБ на роутере с ядром по умолчанию."
 
-msgid "Stopped: Xray did not accept the configuration."
-msgstr "Остановлено: Xray не принял конфигурацию."
-
-msgid "Mode: %s"
-msgstr "Режим: %s"
-
 msgid "The subscription setting \"%s\" is unknown or invalid and was ignored."
 msgstr "Настройка подписки «%s» неизвестна или неверна и пропущена."
 
 msgid "Server \"%s\" is not in the configuration; \"%s\" is used."
 msgstr "Сервера «%s» нет в конфигурации; используется «%s»."
 
-msgid "Configuration warnings"
-msgstr "Предупреждения конфигурации"
+msgid "Notes on the subscription settings"
+msgstr "Замечания к настройкам подписки"
 
 msgid "Change the server"
 msgstr "Сменить сервер"
@@ -778,11 +769,11 @@ msgstr "Сервер"
 msgid "Hijack DNS"
 msgstr "Перехват DNS"
 
-msgid "Send DNS queries over UDP port 53 to the router. TCP and encrypted DNS (DoH/DoT) are not redirected."
-msgstr "Запросы DNS по UDP на порт 53 идут на роутер. DNS по TCP и шифрованный DNS (DoH/DoT) не перенаправляются."
+msgid "Best left on: otherwise some sites may bypass the VPN. Send DNS queries over UDP port 53 to the router. TCP and encrypted DNS (DoH/DoT) are not redirected."
+msgstr "Лучше не выключать: иначе часть сайтов может идти мимо VPN. Запросы DNS по UDP на порт 53 идут на роутер. DNS по TCP и шифрованный DNS (DoH/DoT) не перенаправляются."
 
-msgid "The outbound \"%s\" had the mark %s; XrayWRT replaced it with %s."
-msgstr "У исходящего подключения «%s» была метка %s; XrayWRT заменил её на %s."
+msgid "Outbounds with their own mark: %s (the first is \"%s\"). XrayWRT replaced the mark with %s."
+msgstr "Исходящих подключений со своей меткой: %s (первое — «%s»). XrayWRT заменил метку на %s."
 
 msgid "Errors"
 msgstr "Ошибки"
@@ -850,8 +841,44 @@ msgstr "В dnsmasq заданы серверы перенаправления (%
 msgid "The router is busy with another task (process %s). Try again in a minute."
 msgstr "Роутер занят другой задачей (процесс %s). Повторите через минуту."
 
-msgid "Could not update %s of %s remote lists: %s"
-msgstr "Не удалось обновить списки по ссылкам (%s из %s): %s"
+msgid "Could not update %s of %s remote lists. The list from %s contains rules that only the Xray core can check, and the core is not installed. An earlier copy, if there is one, stays in use. Install the core on the Home page, then press Update now under URL lists on the Updates page."
+msgstr "Не удалось обновить списки по ссылкам (%s из %s). В списке с %s есть правила, которые может проверить только ядро Xray, а оно не установлено. Прежняя копия, если она есть, остаётся в работе. Установите ядро на странице «Главная», затем на странице «Обновления» в разделе «Списки по ссылкам» нажмите «Обновить сейчас»."
+
+msgid "Could not update %s of %s remote lists. The list from %s could not be downloaded. An earlier copy, if there is one, stays in use. Check the link and the router's internet connection, then press Update now under URL lists on the Updates page. (%s)"
+msgstr "Не удалось обновить списки по ссылкам (%s из %s). Список с %s не скачался. Прежняя копия, если она есть, остаётся в работе. Проверьте ссылку и доступ роутера в интернет, затем на странице «Обновления» в разделе «Списки по ссылкам» нажмите «Обновить сейчас». (%s)"
+
+msgid "Could not update %s of %s remote lists: together they are larger than 8 MiB. Earlier copies, if there are any, stay in use. Remove some list links or use smaller lists."
+msgstr "Не удалось обновить списки по ссылкам (%s из %s): вместе они больше 8 МБ. Прежние копии, если они есть, остаются в работе. Удалите часть ссылок или возьмите списки поменьше."
+
+msgid "Could not update %s of %s remote lists. The Xray core does not accept a rule in the list from %s, so the new file is not used. An earlier copy, if there is one, stays in use. Use another list or tell its author about the error."
+msgstr "Не удалось обновить списки по ссылкам (%s из %s). Ядро Xray не принимает одно из правил в списке с %s, поэтому новый файл не используется. Прежняя копия, если она есть, остаётся в работе. Возьмите другой список или сообщите об ошибке его автору."
+
+msgid "Could not update %s of %s remote lists. The list from %s could not be saved on the router. An earlier copy, if there is one, stays in use. Free some storage on the router, then press Update now under URL lists on the Updates page."
+msgstr "Не удалось обновить списки по ссылкам (%s из %s). Список с %s не удалось сохранить на роутере. Прежняя копия, если она есть, остаётся в работе. Освободите место на роутере, затем на странице «Обновления» в разделе «Списки по ссылкам» нажмите «Обновить сейчас»."
+
+msgid "Could not update %s of %s remote lists. The router could not process the list from %s; it may be short of memory. An earlier copy, if there is one, stays in use. Wait a minute, then press Update now under URL lists on the Updates page. If this repeats, restart the router."
+msgstr "Не удалось обновить списки по ссылкам (%s из %s). Роутер не смог обработать список с %s; возможно, не хватило памяти. Прежняя копия, если она есть, остаётся в работе. Подождите минуту, затем на странице «Обновления» в разделе «Списки по ссылкам» нажмите «Обновить сейчас». Если ошибка повторится, перезагрузите роутер."
+
+msgid "Could not update %s of %s remote lists. The file from %s has no valid entries (it may be an error page), so it is not used. An earlier copy, if there is one, stays in use. Check the link."
+msgstr "Не удалось обновить списки по ссылкам (%s из %s). В файле с %s нет ни одной подходящей записи (возможно, это страница с ошибкой), поэтому он не используется. Прежняя копия, если она есть, остаётся в работе. Проверьте ссылку."
+
+msgid "The subscription is saved, but some remote lists could not be loaded. Until they load, some sites and addresses may take the wrong route."
+msgstr "Подписка сохранена, но загрузить часть списков не удалось. Пока они не загружены, часть сайтов и адресов может идти не тем путём."
+
+msgid "This subscription has no server that XrayWRT can use: it does not support their protocol (%s). Servers: %s. Nothing was changed. Ask the service for a subscription for Xray with another protocol, for example VLESS."
+msgstr "В этой подписке нет серверов, с которыми умеет работать XrayWRT: их протокол не поддерживается (%s). Серверы: %s. Ничего не изменено. Попросите у сервиса подписку для Xray с другим протоколом, например VLESS."
+
+msgid "the server answered with error %s"
+msgstr "сервер ответил ошибкой %s"
+
+msgid "no connection"
+msgstr "нет связи"
+
+msgid "the file is too large"
+msgstr "файл слишком большой"
+
+msgid "the link does not lead to an https:// address"
+msgstr "ссылка ведёт не на адрес https://"
 
 msgid "The router cannot reach the subscription server. Check the internet connection and the link. (%s)"
 msgstr "Роутер не может связаться с сервером подписки. Проверьте интернет и ссылку. (%s)"
@@ -859,20 +886,8 @@ msgstr "Роутер не может связаться с сервером по
 msgid "Could not download the geodata file %s (%s). Check the router's internet connection or upload the file on the Updates page."
 msgstr "Не удалось скачать базу правил %s (%s). Проверьте доступ роутера в интернет или загрузите файл на странице «Обновления»."
 
-msgid "Inbound %s (tun) was removed: the router uses TPROXY."
-msgstr "Вход %s (tun) удалён: роутер использует TPROXY."
-
-msgid "Inbound %s was removed: a subscription must not listen on a file."
-msgstr "Вход %s удалён: подписка не должна слушать файл."
-
-msgid "The subscription asked Xray to write TLS keys to a file; this was removed."
-msgstr "Подписка просила Xray записывать TLS-ключи в файл; это убрано."
-
 msgid "Outbound %s asked for a reverse tunnel into the router; it was removed."
 msgstr "Исходящее подключение %s просило обратный туннель в роутер; он убран."
-
-msgid "The subscription chose where Xray writes logs; this was removed."
-msgstr "Подписка указывала, куда Xray пишет журнал; это убрано."
 
 msgid "The configuration has no site recognition: domain rules see only IP addresses."
 msgstr "В конфигурации не включено распознавание сайтов: доменные правила видят только IP-адреса."
@@ -880,23 +895,29 @@ msgstr "В конфигурации не включено распознаван
 msgid "The new core does not accept your current configuration; the core was not updated. %s"
 msgstr "Новое ядро не принимает текущую конфигурацию, поэтому ядро не обновлено. %s"
 
-msgid "The previous core is restored. Details: %s"
-msgstr "Прежнее ядро возвращено. Подробности: %s"
+msgid "XrayWRT was not updated, because your saved settings are not in use yet. Once they work, you can install the update."
+msgstr "XrayWRT не обновлён: сохранённые настройки пока не действуют. Когда они заработают, обновление можно будет установить."
+
+msgid "The core was not updated, because XrayWRT cannot safely restart with your saved settings now. Fix the settings or update the rule databases on the Updates page, then try again. Details: %s"
+msgstr "Ядро не обновлено: сейчас XrayWRT нельзя безопасно перезапустить с сохранёнными настройками. Исправьте настройки или обновите базы правил на странице «Обновления», затем повторите. Подробности: %s"
+
+msgid "The new configuration did not start, so the previous one was put back. The log on the Help page has the reason."
+msgstr "Новая конфигурация не запустилась, поэтому возвращена прежняя. Причина — в журнале на странице «Помощь»."
+
+msgid "The router's storage is full. Free some space and try again."
+msgstr "Память роутера заполнена. Освободите место и повторите попытку."
+
+msgid "There is a problem with your settings or lists"
+msgstr "Есть проблема с настройками или списками"
+
+msgid "The new core did not start."
+msgstr "Новое ядро не запустилось."
+
+msgid "The core was not updated; the current core is kept. Details: %s"
+msgstr "Ядро не обновлено, продолжает использоваться текущее. Подробности: %s"
 
 msgid "The core was updated without a backup copy of the previous one."
 msgstr "Ядро обновлено без резервной копии предыдущей версии."
-
-msgid "The new core did not start, and there was no backup copy of the previous one. Install a core again on the Home page. Details: %s"
-msgstr "Новое ядро не запустилось, а резервной копии прежнего не было. Установите ядро заново на странице «Главная». Подробности: %s"
-
-msgid "Core update failed: %s. The previous core could not be restored. Install a core again on the Home page."
-msgstr "Ошибка обновления ядра: %s. Не удалось вернуть прежнее ядро. Установите ядро заново на странице «Главная»."
-
-msgid "Core update failed: %s. The previous core is restored, but did not start either."
-msgstr "Ошибка обновления ядра: %s. Прежнее ядро возвращено, но оно тоже не запустилось."
-
-msgid "Core update failed: %s. The old core was removed without a backup. Install a core again on the Home page."
-msgstr "Ошибка обновления ядра: %s. Старое ядро удалено без резервной копии. Установите ядро заново на странице «Главная»."
 
 msgid "Advanced"
 msgstr "Расширенные"
@@ -913,23 +934,23 @@ msgstr "Сбросить"
 msgid "Your override."
 msgstr "Ваше значение."
 
-msgid "VPN traffic may be unavailable until the VPN recovers. Stop XrayWRT to go direct."
-msgstr "До восстановления VPN часть трафика может быть недоступна. Чтобы интернет работал напрямую, остановите XrayWRT."
+msgid "Some sites may not open. Update the subscription or choose another server. If that does not help, press Stop: the internet will work without the VPN."
+msgstr "Часть сайтов может не открываться. Обновите подписку или выберите другой сервер. Если не помогло, нажмите «Остановить»: интернет будет работать без VPN."
 
 msgid "Use subscription setting"
 msgstr "Взять из подписки"
 
-msgid "The VPN server is not responding (provider check)"
-msgstr "VPN-сервер не отвечает (проверка по подписке)"
+msgid "The VPN server is not responding"
+msgstr "VPN-сервер не отвечает"
 
-msgid "VPN DNS is not responding"
-msgstr "DNS не отвечает"
+msgid "VPN is not responding: site addresses cannot be resolved (DNS)"
+msgstr "VPN не отвечает: не удаётся определить адреса сайтов (DNS)"
 
 msgid "The configuration has no server check, so XrayWRT notices a failed server only when DNS stops answering."
 msgstr "В конфигурации нет проверки серверов, поэтому XrayWRT замечает отказ сервера, только когда перестаёт отвечать DNS."
 
-msgid "Provider settings you changed: %d."
-msgstr "Изменено настроек подписки: %d."
+msgid "You changed settings that come from the subscription: %d. View"
+msgstr "Вы изменили настройки, заданные подпиской: %d. Посмотреть"
 
 msgid "Server: %s (from subscription)"
 msgstr "Сервер: %s (из подписки)"
@@ -943,8 +964,8 @@ msgstr "Сводка скопирована."
 msgid "Download detailed report"
 msgstr "Скачать подробный отчёт"
 
-msgid "Server keys and passwords are masked, but the file still holds server addresses, your rules, device addresses and log lines. Share it only with someone you trust. It is not sent automatically."
-msgstr "Ключи и пароли серверов скрыты, но в файле остаются адреса серверов, ваши правила, адреса устройств и строки журнала. Отправляйте его только тем, кому доверяете. Сам файл никуда не отправляется."
+msgid "Server keys and passwords in the configuration are masked. Server addresses, your rules, device addresses, log lines and Xray error messages are not masked. The file is saved on your device and is not sent anywhere. Give it to your VPN provider’s support if they ask for it. Do not post it publicly."
+msgstr "Ключи и пароли серверов в конфигурации скрыты. Адреса серверов, ваши правила, адреса устройств, строки журнала и сообщения об ошибках Xray не скрыты. Файл сохранится на вашем устройстве и сам никуда не отправится. Передайте его поддержке провайдера VPN, если она попросит. Не публикуйте его в открытом доступе."
 
 msgid "Download"
 msgstr "Скачать"
@@ -967,11 +988,11 @@ msgstr "Журнал (до 1000 последних строк)"
 msgid "Could not copy the report. Allow clipboard access and try again."
 msgstr "Не удалось скопировать отчёт. Разрешите доступ к буферу обмена и повторите попытку."
 
-msgid "The core is not available for this router (%s); the current core is kept."
-msgstr "Ядро недоступно для этого роутера (%s); текущее ядро сохранено."
+msgid "The core is not available for this router (%s)."
+msgstr "Ядро недоступно для этого роутера (%s)."
 
-msgid "Core update failed: %s. Could not restart the current core."
-msgstr "Не удалось обновить ядро: %s. Не удалось перезапустить текущее ядро."
+msgid "Another installation is running on the router. Try again in a few minutes."
+msgstr "На роутере уже идёт другая установка. Повторите попытку через несколько минут."
 
 msgid "The subscription contains invalid data and was not applied; the previous settings are kept."
 msgstr "Подписка содержит некорректные данные и не применена; предыдущие настройки сохранены."
@@ -988,14 +1009,8 @@ msgstr "Настройки сохранены. XrayWRT применит их а�
 msgid "Settings saved. Start XrayWRT to apply them."
 msgstr "Настройки сохранены. Запустите XrayWRT, чтобы применить их."
 
-msgid "Operation finished."
-msgstr "Операция завершена."
-
-msgid "Lists were saved, but some remote lists could not be fetched. Press Update now under URL lists on the Updates page."
-msgstr "Списки сохранены, но загрузить часть списков не удалось. На странице «Обновления» в разделе «Списки по ссылкам» нажмите «Обновить сейчас»."
-
-msgid "The latest changes could not be applied. XrayWRT is using the previous working configuration. Review the settings or update the subscription."
-msgstr "Применить последние изменения не удалось. XrayWRT использует предыдущую рабочую конфигурацию. Проверьте настройки или обновите подписку."
+msgid "Lists were saved, but some remote lists could not be fetched."
+msgstr "Списки сохранены, но загрузить часть списков не удалось."
 
 msgid "Settings saved. XrayWRT is still starting."
 msgstr "Настройки сохранены. XrayWRT ещё запускается."
@@ -1009,9 +1024,6 @@ msgstr "Файл базы правил пуст или слишком велик
 msgid "Not enough router storage for the geodata update and backup. No files were replaced."
 msgstr "На роутере недостаточно места для обновления баз правил и резервной копии. Файлы не заменены."
 
-msgid "The previous geodata could not be restored. Backup files were kept. Do not delete them; free router storage and restart XrayWRT."
-msgstr "Не удалось восстановить прежние базы правил. Резервные копии сохранены. Не удаляйте их; освободите место на роутере и перезапустите XrayWRT."
-
 msgid "These files are not used by the current settings, so they cannot be checked now. They will be checked when settings start using them."
 msgstr "Эти файлы не используются текущими настройками, поэтому проверить их сейчас нельзя. Они будут проверены, когда настройки начнут их использовать."
 
@@ -1020,9 +1032,6 @@ msgstr "Ядро роутера отклонило базы правил с ва
 
 msgid "The geodata update could not be saved. The previous files were kept."
 msgstr "Не удалось сохранить обновлённые базы правил. Прежние файлы сохранены."
-
-msgid "The previous geodata was restored, but XrayWRT could not restart. VPN traffic may be unavailable. Restart XrayWRT and check the system log."
-msgstr "Прежние базы правил восстановлены, но XrayWRT не удалось перезапустить. Трафик через VPN может быть недоступен. Перезапустите XrayWRT и проверьте журнал."
 
 msgid "The new geodata could not be applied. The previous files were restored."
 msgstr "Не удалось применить новые базы правил. Прежние файлы восстановлены."
@@ -1033,11 +1042,11 @@ msgstr "Файлы, которые используют ваши настрой�
 msgid "Not enough router memory to check the geodata files. No files were replaced."
 msgstr "На роутере недостаточно памяти для проверки баз правил. Файлы не заменены."
 
+msgid "The settings changed during the download. No rule database was changed. Press “Update rule databases” again."
+msgstr "Во время загрузки изменились настройки. Базы правил остались прежними. Нажмите «Обновить базы правил» ещё раз."
+
 msgid "%s saved. %s is still missing; upload it to finish."
 msgstr "%s сохранён. Всё ещё не хватает файла %s; загрузите его, чтобы завершить настройку."
-
-msgid "The geodata update could not be finalized. Restart XrayWRT to finish recovery; this may restore the previous files. Do not delete backup files."
-msgstr "Не удалось завершить обновление баз правил. Перезапустите XrayWRT, чтобы завершить восстановление; при этом могут вернуться прежние файлы. Не удаляйте резервные копии."
 
 msgid "Service"
 msgstr "Служба"
@@ -1135,6 +1144,57 @@ msgstr "Эта ссылка уже сохранена как другая под
 msgid "Cannot finish an interrupted subscription switch. Free some space on the router (delete a subscription you do not use) and try again."
 msgstr "Не удалось завершить прерванное переключение подписки. Освободите место на роутере (удалите ненужную подписку) и повторите."
 
+msgid "All traffic goes without the VPN."
+msgstr "Весь трафик идёт без VPN."
+
+msgid "Traffic goes through the VPN according to your rules."
+msgstr "Трафик идёт через VPN по вашим правилам."
+
+msgid "Until XrayWRT starts, all traffic goes without the VPN."
+msgstr "Пока XrayWRT не запустится, весь трафик идёт без VPN."
+
+msgid "VPN traffic is blocked until XrayWRT starts. If you need the internet now, press Stop: it will work without the VPN."
+msgstr "VPN-трафик заблокирован, пока XrayWRT не запустится. Если интернет нужен сейчас, нажмите «Остановить»: он будет работать без VPN."
+
+msgid "XrayWRT is running, but all traffic goes without the VPN."
+msgstr "XrayWRT работает, но весь трафик идёт без VPN."
+
+msgid "Wait until the operation finishes, or press Stop: the internet will work without the VPN."
+msgstr "Дождитесь окончания операции или нажмите «Остановить»: интернет будет работать без VPN."
+
+msgid "The Xray core is not installed, so VPN traffic is blocked."
+msgstr "Ядро Xray не установлено, поэтому VPN-трафик заблокирован."
+
+msgid "Install the core, or press Stop: the internet will work without the VPN."
+msgstr "Установите ядро или нажмите «Остановить»: интернет будет работать без VPN."
+
+msgid "Stopping…"
+msgstr "Останавливается…"
+
+msgid "VPN traffic is blocked until XrayWRT stops. After that the internet will work without the VPN."
+msgstr "VPN-трафик заблокирован, пока XrayWRT не остановится. После этого интернет будет работать без VPN."
+
+msgid "Reload the page. If sites do not open, press Stop: the internet will work without the VPN."
+msgstr "Обновите страницу. Если сайты не открываются, нажмите «Остановить»: интернет будет работать без VPN."
+
+msgid "Restarting…"
+msgstr "Перезапускается…"
+
+msgid "VPN traffic may be blocked until the restart finishes. If you need the internet now, press Stop: it will work without the VPN."
+msgstr "VPN-трафик может быть заблокирован, пока перезапуск не закончится. Если интернет нужен сейчас, нажмите «Остановить»: он будет работать без VPN."
+
+msgid "XrayWRT is running, but VPN traffic is blocked."
+msgstr "XrayWRT работает, но VPN-трафик заблокирован."
+
+msgid "Press Restart. If that does not help, press Stop: the internet will work without the VPN."
+msgstr "Нажмите «Перезапустить». Если не помогло, нажмите «Остановить»: интернет будет работать без VPN."
+
+msgid "The current state is unknown"
+msgstr "Текущее состояние неизвестно"
+
+msgid "No connection to the router. If it is restarting, wait a minute and reload the page."
+msgstr "Нет связи с роутером. Если он перезагружается, подождите минуту и обновите страницу."
+
 msgid "XrayWRT did not stop. Try again."
 msgstr "XrayWRT не остановился. Повторите."
 
@@ -1144,11 +1204,11 @@ msgstr "Сайты и IP-адреса"
 msgid "The configuration has no xwrt-direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists."
 msgstr "В конфигурации нет выхода xwrt-direct: правила direct не применяются, прямые устройства идут через VPN для сайтов из списков."
 
-msgid "Sites and IP addresses: direct lines for sites are skipped: the configuration has no %s."
-msgstr "Сайты и IP-адреса: строки direct для сайтов пропущены: в конфигурации нет %s."
+msgid "Rules like “example.com direct” do not work now: the configuration does not support them. If the configuration came from your subscription, contact your VPN provider."
+msgstr "Правила вида «example.com direct» сейчас не работают: конфигурация их не поддерживает. Если конфигурация из подписки, обратитесь к провайдеру VPN."
 
-msgid "Sites and IP addresses: lines that send sites to a server or group are skipped: the configuration has no %s."
-msgstr "Сайты и IP-адреса: строки, отправляющие сайты на сервер или группу, пропущены: в конфигурации нет %s."
+msgid "Rules that send a site to a chosen server or group do not work now: the configuration does not support them. If the configuration came from your subscription, contact your VPN provider."
+msgstr "Правила, которые отправляют сайт на выбранный сервер или группу, сейчас не работают: конфигурация их не поддерживает. Если конфигурация из подписки, обратитесь к провайдеру VPN."
 
 msgid "Direct site rules are ignored: the configuration has no site recognition."
 msgstr "Сайты из раздела «Сайты и IP-адреса», которые идут напрямую, игнорируются: в конфигурации нет распознавания сайтов."
@@ -1159,8 +1219,8 @@ msgstr "Строка %s в разделе «Сайты и IP-адреса» («%
 msgid "Line %s in “Sites and IP addresses” (%s) is not a site, an IP address, a subnet or a list link optionally followed by one target. Write a site as its bare name, for example example.com."
 msgstr "Строка %s в разделе «Сайты и IP-адреса» (%s) — не сайт, не IP-адрес, не подсеть и не ссылка на список с необязательной целью после неё. Сайт пишите просто именем, например example.com."
 
-msgid "“Sites and IP addresses” contains more than %s sites; the rest is ignored."
-msgstr "В разделе «Сайты и IP-адреса» больше %s сайтов; остальные игнорируются."
+msgid "“Sites and IP addresses” has too many sites: the first %s work, the rest is ignored."
+msgstr "В разделе «Сайты и IP-адреса» слишком много сайтов: работают первые %s, остальные не учитываются."
 
 msgid "These targets in “Sites and IP addresses” cannot be used, so their lines are skipped: %s. Use a server or group from the subscription, or direct."
 msgstr "Эти цели из раздела «Сайты и IP-адреса» использовать нельзя, их строки пропущены: %s. Укажите сервер или группу из подписки либо direct."
@@ -1189,8 +1249,8 @@ msgstr "Серверы и группы"
 msgid "The tags %s of the configuration cannot be used here: \"direct\" means straight to the internet and \"core\" means that the rules of the subscription decide."
 msgstr "Теги %s из конфигурации здесь использовать нельзя: «direct» означает «сразу в интернет», а «core» — «решают правила подписки»."
 
-msgid "Site recognition is not enabled in the configuration, so direct site rules without ports or a protocol are not used. Site rules with ports or a protocol also need recognized traffic."
-msgstr "В конфигурации не включено распознавание сайтов, поэтому правила сайтов с direct без портов и протокола не используются. Правила сайтов с портами или протоколом также требуют распознавания трафика."
+msgid "Rules like “example.com direct” do not work now: site recognition is not enabled in the configuration. If the configuration came from your subscription, contact your VPN provider. Rules for IP addresses and devices work. Site rules with ports or a protocol also need recognition."
+msgstr "Правила вида «example.com direct» сейчас не работают: в конфигурации не включено распознавание сайтов. Если конфигурация из подписки, обратитесь к провайдеру VPN. Правила для IP-адресов и устройств работают. Правилам сайтов с портами или протоколом тоже нужно распознавание."
 
 msgid "Site and subdomains, direct"
 msgstr "Сайт и поддомены, напрямую"
@@ -1210,8 +1270,8 @@ msgstr "В списке по одному сайту или адресу в ст
 msgid "Other site forms: keyword:video, regexp:^cdn[0-9]+\\.example\\.com$, ext:custom.dat:tag. Comments start with #. Saving is refused until every line is valid."
 msgstr "Другие виды сайтов: keyword:video, regexp:^cdn[0-9]+\\.example\\.com$, ext:custom.dat:tag. Комментарии начинаются с #. Пока есть неверная строка, сохранить нельзя."
 
-msgid "dnsmasq has its own upstream servers"
-msgstr "В dnsmasq настроены собственные вышестоящие серверы"
+msgid "The router has its own DNS servers set"
+msgstr "В настройках роутера указаны свои DNS-серверы"
 
 msgid "Other VPN packages are installed"
 msgstr "Установлены другие пакеты VPN"
@@ -1264,16 +1324,50 @@ msgstr "Правила сайтов с портом или протоколом 
 msgid "Add ;443;tcp for TCP port 443 or ;;udp for any UDP port. For sites with a port or protocol, use direct or a named target. In regexp:, semicolons are part of the pattern."
 msgstr "Добавьте ;443;tcp для порта 443 TCP или ;;udp для любого порта UDP. Для сайта с портом или протоколом укажите direct или имя цели. В regexp: точка с запятой остаётся частью шаблона."
 
-
 msgid "Overlapping site rules can still apply after core. Avoid overlaps to let the subscription decide."
 msgstr "После core могут сработать другие правила для того же сайта. Чтобы выбор остался за подпиской, избегайте пересечений."
+
+msgid "the current configuration does not support this kind of direct rule"
+msgstr "текущая конфигурация не поддерживает такое правило напрямую"
+
+msgid "the current configuration does not support sending sites to a chosen server or group"
+msgstr "текущая конфигурация не умеет направлять сайты на выбранный сервер или группу"
+
+msgid "the current configuration has no such server or group"
+msgstr "в текущей конфигурации нет такого сервера или группы"
+
+msgid "for sites of this list with ports or a protocol, add direct or a server name"
+msgstr "для сайтов этого списка с портами или протоколом допишите direct или имя сервера"
+
+msgid "this is not a valid rule"
+msgstr "это неверно записанное правило"
+
+msgid "there are too many sites in the rules: the first 10,000 sites work, the rest is ignored"
+msgstr "в правилах слишком много сайтов: работают первые 10 000, остальные не учитываются"
+
+msgid "this rule has too many addresses"
+msgstr "в этом правиле слишком много адресов"
+
+msgid "the current configuration does not support a server together with ports or a protocol"
+msgstr "текущая конфигурация не поддерживает выбор сервера вместе с портами или протоколом"
+
+msgid "Some lines in “Sites and IP addresses” do not work or work only in part (%d in total):"
+msgstr "Часть строк в разделе «Сайты и IP-адреса» не работает или работает не полностью (всего: %d):"
+
+msgid "Line %s (%s)"
+msgstr "Строка %s (%s)"
+
+msgid "More lines: %d."
+msgstr "Ещё строк: %d."
+
+msgid "Correct these lines, or ask your subscription service about its configuration."
+msgstr "Исправьте эти строки или спросите сервис подписки о его конфигурации."
 
 msgid "Address rules with a named target and ports or a protocol were skipped because they conflict with site recognition. Specify a safe protocol or use direct or core."
 msgstr "Адресные правила с именованной целью и портами или протоколом пропущены: они несовместимы с распознаванием сайтов. Укажите безопасный протокол или используйте direct либо core."
 
 msgid "Rules for %s stay saved but some are not applied because Xray may replace their destination IP with a site name."
 msgstr "Правила для %s остаются сохранёнными, но некоторые не применяются, потому что Xray может заменить IP-адрес назначения именем сайта."
-
 
 msgid "These devices connect directly. IPv6 blocking still applies."
 msgstr "Эти устройства подключаются напрямую. Блокировка IPv6 по-прежнему действует."
@@ -1290,20 +1384,11 @@ msgstr "Конфигурация сервиса рассчитана на XrayWR
 msgid "Discord Voice inactive: enable conntrack accounting if needed (nf_conntrack_acct=1) and restart XrayWRT."
 msgstr "Голос Discord не активен: при необходимости включите учёт соединений (nf_conntrack_acct=1) и перезапустите XrayWRT."
 
-msgid "No verified rollback package was available."
-msgstr "Не удалось получить проверенный пакет для отката."
-
-msgid "The new app failed to start and no rollback package was available."
-msgstr "Не удалось запустить новую версию приложения. Пакет для отката недоступен."
-
 msgid "The app update failed and no rollback package was available."
 msgstr "Не удалось обновить приложение. Пакет для отката недоступен."
 
 msgid "The app update failed and the previous app could not be restored."
 msgstr "Не удалось обновить приложение и восстановить предыдущую версию."
-
-msgid "The previous app was restored but the service is not ready."
-msgstr "Предыдущая версия приложения восстановлена, но служба не готова к работе."
 
 msgid "The app update failed. The previous app was restored."
 msgstr "Не удалось обновить приложение. Восстановлена предыдущая версия."
@@ -1314,11 +1399,8 @@ msgstr "Локальный DNS заменён на %s."
 msgid "Metrics were removed: subscriptions can listen only on loopback."
 msgstr "Метрики удалены: подписки могут слушать только локальный адрес."
 
-msgid "Inbound %s was removed: a subscription must not open ports on the network."
-msgstr "Входящее подключение %s удалено: подписка не должна открывать порты в сети."
-
-msgid "Rejects all QUIC sent into Xray, before subscription and site rules."
-msgstr "Отклоняет весь трафик QUIC, направленный в Xray, до применения правил подписки и правил для сайтов."
+msgid "Best left on: QUIC often works worse through a VPN. Sites open without it, over a regular connection. Also applies to sites that Xray then sends directly."
+msgstr "Лучше оставить включённым: через VPN QUIC часто работает хуже. Сайты откроются и без него, по обычному соединению. Действует и на сайты, которые Xray затем отправляет напрямую."
 
 msgid "Checking for updates"
 msgstr "Проверка обновлений"
@@ -1352,9 +1434,6 @@ msgstr "Обновлений нет."
 
 msgid "Update finished."
 msgstr "Обновление завершено."
-
-msgid "Update manually: no verified app rollback point."
-msgstr "Обновите вручную: нет проверенной точки отката приложения."
 
 msgid "The app will update without rollback."
 msgstr "Приложение обновится без возможности отката."
@@ -1423,8 +1502,8 @@ msgctxt "Subscription traffic"
 msgid "Used"
 msgstr "Использовано"
 
-msgid "Subscription profile"
-msgstr "Профиль подписки"
+msgid "Connection option"
+msgstr "Вариант подключения"
 
 msgid "Could not retrieve and verify the update list. Try again later."
 msgstr "Не удалось получить и проверить список обновлений. Повторите попытку позже."
@@ -1474,8 +1553,20 @@ msgstr "Xray обрабатывает подменные IP, выбранные 
 msgid "The subscription does not specify a traffic mode."
 msgstr "Подписка не задаёт режим подключения."
 
-msgid "One rule per line: a site or address, then an optional target. Use direct to bypass the VPN. Use core or omit the target to follow the subscription rules."
-msgstr "Одно правило в строке: сайт или адрес, затем цель. direct — напрямую. Если указать core или не указывать цель, решают правила подписки."
+msgid "One rule per line. To open a site without the VPN, write its name, a space and the word direct, for example: example.com direct."
+msgstr "Одно правило в строке. Чтобы сайт открывался без VPN, напишите его имя и через пробел слово direct, например: example.com direct."
+
+msgid "To send a site through a particular server, use a name from “Servers and groups” instead of direct."
+msgstr "Чтобы направить сайт через определённый сервер, вместо direct укажите название из списка «Серверы и группы»."
+
+msgid "Without a second word, the subscription rules decide."
+msgstr "Без второго слова решают правила подписки."
+
+msgid "Changes take effect after you save them with the button at the bottom of the page."
+msgstr "Изменения начнут действовать после сохранения кнопкой внизу страницы."
+
+msgid "You usually do not need to change this. An unsuitable mode can break access to sites."
+msgstr "Обычно менять не нужно. Неподходящий режим может нарушить доступ к сайтам."
 
 msgid "In this mode, traffic already follows the subscription rules. Lines with core or no target change little. Use direct for exceptions."
 msgstr "В этом режиме трафик уже идёт по правилам подписки. Строки с core или без цели почти ничего не меняют. Для исключений укажите direct."
@@ -1483,8 +1574,8 @@ msgstr "В этом режиме трафик уже идёт по правил�
 msgid "Keep the device’s private MAC address fixed for this network, or the rule will stop working."
 msgstr "Для этой сети закрепите частный MAC-адрес устройства, иначе правило перестанет работать."
 
-msgid "Use “Save config” to apply editor changes."
-msgstr "Чтобы применить изменения в редакторе, нажмите «Сохранить конфиг»."
+msgid "Use “Save configuration” to apply editor changes."
+msgstr "Чтобы применить изменения в редакторе, нажмите «Сохранить конфигурацию»."
 
 msgid "Xray configuration"
 msgstr "Конфигурация Xray"
@@ -1501,8 +1592,8 @@ msgstr "Настройки с пометкой «Из подписки» мож�
 msgid "Router"
 msgstr "Роутер"
 
-msgid "Connection settings"
-msgstr "Правила подключения"
+msgid "Connection"
+msgstr "Подключение"
 
 msgid "Device interfaces"
 msgstr "Интерфейсы устройств"
@@ -1522,8 +1613,8 @@ msgstr "Сведения о системе"
 msgid "System log"
 msgstr "Системный журнал"
 
-msgid "Change subscription profile"
-msgstr "Сменить профиль подписки"
+msgid "Change the connection option"
+msgstr "Сменить вариант подключения"
 
 msgid "Switching to \"%s\" restarts Xray and interrupts the connection for a few seconds."
 msgstr "При переключении на «%s» Xray перезапустится. Соединение прервётся на несколько секунд."
@@ -1536,9 +1627,6 @@ msgstr "MAC-адрес недоступен. Добавлен IP-адрес."
 
 msgid "Last checked: %s"
 msgstr "Последняя проверка: %s"
-
-msgid "Xray is not responding. XrayWRT is restarting it automatically."
-msgstr "Xray не отвечает. XrayWRT перезапускает его автоматически."
 
 msgid "This subscription allows only direct rules and direct devices."
 msgstr "Эта подписка разрешает только правила и устройства с прямым подключением."
@@ -1561,8 +1649,8 @@ msgstr "Каждые 3 дня"
 msgid "Weekly"
 msgstr "Еженедельно"
 
-msgid "Schedule"
-msgstr "Расписание"
+msgid "Install automatically"
+msgstr "Устанавливать автоматически"
 
 msgid "URL lists"
 msgstr "Списки по ссылкам"
@@ -1572,12 +1660,6 @@ msgstr "Нажмите «Перезапустить» на странице «Г
 
 msgid "Press Restart on Home. If it stops again, check the log below."
 msgstr "Нажмите «Перезапустить» на странице «Главная». Если Xray снова остановится, посмотрите журнал ниже."
-
-msgid "Xray did not accept the configuration. VPN traffic is blocked; press Stop to go direct."
-msgstr "Xray не принял конфигурацию. VPN-трафик заблокирован. Чтобы интернет работал напрямую, нажмите «Остановить»."
-
-msgid "Xray stopped because of an error. VPN traffic is blocked until it recovers; press Stop to go direct."
-msgstr "Xray остановился из-за ошибки. VPN-трафик заблокирован, пока Xray не заработает. Чтобы интернет работал напрямую, нажмите «Остановить»."
 
 msgid "Example: %s"
 msgstr "Пример: %s"
@@ -1658,14 +1740,26 @@ msgctxt "Update channel"
 msgid "beta"
 msgstr "бета"
 
-msgid "Stable"
-msgstr "Стабильный"
+msgid "Get beta versions"
+msgstr "Получать бета-версии"
 
-msgid "Beta"
-msgstr "Бета"
+msgid "Beta versions come out earlier than regular ones and may have bugs, including loss of internet access. After turning this on, open Updates and press “Check for updates”. If automatic installation is on, beta versions are installed automatically too. When the next stable version is released, the router returns to stable updates and this turns off. If you turn it off earlier, the installed version stays until a newer stable one is released."
+msgstr "Бета-версии выходят раньше обычных и могут содержать ошибки, вплоть до потери доступа к интернету. После включения откройте «Обновления» и нажмите «Проверить обновления». Если включена автоматическая установка, бета-версии тоже будут ставиться сами. Когда выйдет следующая стабильная версия, роутер вернётся на стабильные обновления и флажок выключится. Если выключить его раньше, установленная версия останется до выхода более новой стабильной."
 
-msgid "After a stable release the router returns to stable updates by itself."
-msgstr "После выхода стабильной версии роутер сам вернётся на стабильные обновления."
+msgid "Beta versions are on."
+msgstr "Включены бета-версии."
+
+msgid "You can turn them off on the Advanced page."
+msgstr "Отключить можно на странице «Расширенные»."
+
+msgid "The “Start on boot” setting is saved."
+msgstr "Настройка «Запускать при загрузке роутера» сохранена."
+
+msgid "Available, not checked"
+msgstr "Загружен, не проверен"
+
+msgid "Files marked “not checked” may contain errors: the Xray core checks a file only when the settings use it, the core is installed and no other needed file is missing."
+msgstr "В файлах с пометкой «не проверен» могут быть ошибки: ядро Xray проверяет файл, только когда его используют настройки, само ядро установлено и все остальные нужные файлы на месте."
 
 msgid "Last check for updates"
 msgstr "Последняя проверка обновлений"
@@ -1690,3 +1784,63 @@ msgstr "%s (серверов в группе: %d)"
 
 msgid "Raw data (JSON)"
 msgstr "Исходные данные (JSON)"
+
+msgid "Update the subscription in use"
+msgstr "Обновить используемую подписку"
+
+msgid "To delete the subscription in use, switch to another one first."
+msgstr "Чтобы удалить используемую подписку, сначала переключитесь на другую."
+
+msgid "“%s” is the only subscription. After you delete it, the VPN stops working and all traffic goes direct. The subscription settings, its configuration and rule databases are deleted too. To get the VPN back you will need a subscription link."
+msgstr "«%s» — единственная подписка. После удаления VPN перестанет работать, весь трафик пойдёт напрямую. Настройки подписки, её конфигурация и базы правил тоже удалятся. Чтобы вернуть VPN, понадобится ссылка на подписку."
+
+msgid "Checking the configuration"
+msgstr "Проверка конфигурации"
+
+msgid "Stay on this page to see the result."
+msgstr "Чтобы увидеть результат, не закрывайте страницу."
+
+msgid "Other actions will be available when it ends."
+msgstr "Другие действия станут доступны, когда она закончится."
+
+msgid "The configuration check has ended."
+msgstr "Проверка конфигурации закончилась."
+
+msgid "The check gave no result. Try again."
+msgstr "Проверка не дала результата. Попробуйте ещё раз."
+
+msgid "The text was changed during the check. Press Validate again."
+msgstr "Текст изменился во время проверки. Нажмите «Проверить» ещё раз."
+
+msgid "This is not an Xray configuration. Ask the service for an Xray JSON subscription link."
+msgstr "Это не конфигурация Xray. Попросите у сервиса ссылку на подписку Xray JSON."
+
+msgid "Update by hand: the router has no copy of the current version to go back to."
+msgstr "Обновите вручную: на роутере нет копии текущей версии, к которой можно вернуться."
+
+msgid "The core update failed, and the previous core is gone. Install a core again on the Home page. Details: %s"
+msgstr "Не удалось обновить ядро, а прежнего ядра больше нет. Установите ядро заново на странице «Главная». Подробности: %s"
+
+msgid "Inbound %s of the subscription was removed: it is not allowed on the router."
+msgstr "Входящее подключение %s из подписки удалено: на роутере оно не разрешено."
+
+msgid "The subscription wanted Xray to write logs or keys to its own files; this was removed."
+msgstr "Подписка требовала, чтобы Xray записывал журнал или ключи в свои файлы; это убрано."
+
+msgid "Xray does not work now. XrayWRT keeps starting it again by itself; the VPN does not work until then. If this keeps happening, update the subscription or see the log on the Help page."
+msgstr "Xray сейчас не работает. XrayWRT сам запускает его снова; до этого VPN не работает. Если это повторяется, обновите подписку или посмотрите журнал на странице «Помощь»."
+
+msgid "The operation failed. Try again. If it fails again, see the log on the Help page."
+msgstr "Не удалось выполнить операцию. Повторите попытку. Если ошибка повторится, посмотрите журнал на странице «Помощь»."
+
+msgid "VPN traffic is blocked."
+msgstr "VPN-трафик заблокирован."
+
+msgid "Press Restart."
+msgstr "Нажмите «Перезапустить»."
+
+msgid "Xray did not accept the configuration."
+msgstr "Xray не принял конфигурацию."
+
+msgid "XrayWRT stopped because of an error."
+msgstr "XrayWRT остановлен из-за ошибки."

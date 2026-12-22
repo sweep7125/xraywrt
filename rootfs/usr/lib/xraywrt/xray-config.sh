@@ -34,28 +34,23 @@ xray_params_json() {
 # Fingerprint of every generator input: params, source, domain lists and the
 # generator itself. xray_config_key <src> [params]
 xray_config_key() {
-	local src="$1" params="${2:-}" lib="" key="" source_hash="" lib_hash="" rules_hash="" remote_hashes=""
+	local src="$1" params="${2:-}" key=""
 
 	[ -r "$src" ] || {
 		err_code config_missing "Xray config not found: %s" "$src"
 		return 1
 	}
-	lib="$(xraywrt_lib_dir)"
 	[ -n "$params" ] || params="$(xray_params_json)" || return 1
-	source_hash="$(sha256sum <"$src")" || return 1
-	lib_hash="$(sha256sum <"$lib/xray-config.uc")" || return 1
-	if [ -f "$RULES_FILE" ]; then
-		rules_hash="$(sha256sum <"$RULES_FILE")" || return 1
-	fi
-	remote_hashes="$(lists_rules_remote_hashes)" || return 1
-	key="$(printf '%s\n' "$params" "$source_hash" "$lib_hash" "$rules_hash" "$remote_hashes" | sha256sum)" || return 1
+	key="$(sha256sum <"$src" && sha256sum <"$(xraywrt_lib_dir)/xray-config.uc" &&
+		{ [ ! -f "$RULES_FILE" ] || sha256sum <"$RULES_FILE"; } && lists_rules_remote_hashes)" || return 1
+	key="$(printf '%s\n' "$params" "$key" | sha256sum)" || return 1
 	printf '%s\n' "${key%% *}"
 }
 
 # xray_config_generate <src> <dst> [params] [start|live]
 # Returns 2 when the config itself is rejected ("config: ..."), 1 otherwise.
 xray_config_generate() {
-	local src="$1" dst="$2" tmp="" params="${3:-}" line="" hash=""
+	local src="$1" dst="$2" tmp="" params="${3:-}" line="" hash="" rc=0
 
 	[ -r "$src" ] || {
 		err_code config_missing "Xray config not found: %s" "$src"
@@ -66,15 +61,21 @@ xray_config_generate() {
 	tmp="$dst.tmp.$$"
 	printf '%s\n' "$params" >"$tmp.params" || return 1
 	# Pin one inode for both reads: an install or rollback can rename the source.
-	if ! {
+	{
 		hash="$(sha256sum <&3)" && (
 			# The generator parses up to 8 MiB: let the kernel kill it before the router.
 			{ printf '1000\n' >/proc/self/oom_score_adj; } 2>/dev/null || :
 			exec xraywrt-json gen /proc/self/fd/3 "$tmp" "$tmp.params"
 		)
-	} 2>"$tmp.err" 3<"$src"; then
+	} 2>"$tmp.err" 3<"$src" || rc=$?
+	if [ "$rc" != 0 ]; then
 		line="$(sed -n 's/^xraywrt-json: //p' "$tmp.err" | tail -n 1)"
 		rm -f "$tmp" "$tmp.profile" "$tmp.params" "$tmp.err"
+		# Killed (OOM), not rejected: the same message as for the core's own check.
+		[ "$rc" != 137 ] || {
+			err_code config_test_oom "Not enough memory to check the configuration"
+			return 1
+		}
 		# The generator only knows the pinned descriptor path.
 		case "$line" in *' /proc/self/fd/3') line="${line% /proc/self/fd/3} $src" ;; esac
 		case "$line" in
@@ -156,7 +157,7 @@ profile_fresh() {
 
 # A racing rebuild may publish after rollback; the next reader detects it.
 profile_ensure() {
-	local scratch="$PKG_TMP_DIR/profile.$$.json" XRAYWRT_QUIET=1
+	local scratch="$PKG_TMP_DIR/profile.$$.json" rc=0 XRAYWRT_QUIET=1
 
 	profile_fresh && return 0
 	if [ -f "$PROFILE_FILE" ] && ! profile_schema_valid; then
@@ -165,13 +166,9 @@ profile_ensure() {
 	fi
 	[ -r "$XRAY_CONFIG" ] || return 1
 	ensure_dir "$PKG_TMP_DIR" || return 1
-	if xray_config_generate "$XRAY_CONFIG" "$scratch" 2>/dev/null &&
-		mv -f "$scratch.profile" "$PROFILE_FILE"; then
-		rm -f "$scratch"
-		return 0
-	fi
+	{ xray_config_generate "$XRAY_CONFIG" "$scratch" 2>/dev/null && mv -f "$scratch.profile" "$PROFILE_FILE"; } || rc=1
 	rm -f "$scratch" "$scratch.profile"
-	return 1
+	return "$rc"
 }
 
 # The source digest tracks freshness, not a change in schedule or policy.
@@ -232,13 +229,8 @@ xray_config_test_key() {
 	hash="$(sha256sum "$1" 2>/dev/null)" || return 1
 	version="$(core_version "${2:-$XRAY_BIN}" 2>/dev/null)" || return 1
 	[ -n "$version" ] || return 1
-	local file=""
-	set --
-	for file in "$XRAY_SHARE_DIR"/*.dat; do
-		[ ! -f "$file" ] || set -- "$@" "$file"
-	done
-	if [ "$#" -gt 0 ]; then share="$(sha256sum "$@")" || return 1; fi
-	share="$(printf '%s' "$share" | sha256sum)" || return 1
+	share="$(geodata_hashes)" || return 1
+	share="$(printf '%s\n' "$share" | sed -n "/$GEODATA_HASH_LINE/p" | sha256sum)" || return 1
 	printf '%s %s %s\n' "${hash%% *}" "$version" "${share%% *}"
 }
 
@@ -298,11 +290,13 @@ xray_config_test() {
 	[ -z "$GEODATA_FETCHED" ] || { key=""; assets="$GEODATA_TMP_DIR/assets"; }
 	xray_config_test_run "$config" "$bin" "$assets" || rc=$?
 	if [ "$rc" = 0 ]; then
-		if ! geodata_publish || ! geodata_settle "$settle"; then
+		if ! geodata_publish; then
 			geodata_settle err
+			geodata_error_report
 			CONFIG_TEST_OUTPUT="$GEODATA_ERROR"
 			return 1
 		fi
+		geodata_settle "$settle"
 		if [ -n "$key" ] || key="$(xray_config_test_key "$config" "$bin")"; then
 			ensure_dir "$PKG_STATE_DIR" && atomic_write "$CONFIG_TESTED_FILE" "$key"
 		fi

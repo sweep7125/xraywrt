@@ -120,20 +120,6 @@ for disabled in all lo missing; do
 done
 pass 'route cleanup removes both families even after IPv6 is disabled'
 
-# Cleanup must use the old priority, not the replacement allocation.
-printf 'TABLE=202\nPRIORITY=1000\n' >"$ROUTE_STATE_FILE"
-: >"$calls"
-route_setup
-assert_file_contains "$calls" 'rule del fwmark 0x08000000/0x08000000 lookup 202 priority 1000' 'stored out-of-range rule cleaned with old priority'
-assert_file_contains "$ROUTE_STATE_FILE" 'PRIORITY=51' 'old priority reallocated before foreign policy rules'
-assert_file_contains "$calls" 'rule add fwmark 0x08000000/0x08000000 lookup 202 priority 51' 'replacement priority installed'
-pass 'legacy priority cleaned and reallocated'
-
-for legacy in OLD_NFT_INTERCEPT_MARK 'ROUTE_TABLE_ID=' 'ROUTE_RULE_PRIORITY='; do
- assert_file_not_contains "$XRAYWRT_LIB_DIR/route.sh" "$legacy" "route runtime has no legacy"
-done
-pass "route runtime has no legacy"
-
 # Named table reservations must not be overwritten, even without a rule.
 (
  mkdir -p /etc/iproute2/rt_tables.d
@@ -177,6 +163,8 @@ pass 'route presence matches priority and mark, not table name'
    if [ -f "$tmpdir/rule-present-6" ]; then
     printf '50:\tfrom all fwmark 0x8000000/0x8000000 lookup vpn\n'
    fi ;;
+  '-4 route show table 200') cat "$tmpdir/local-4" ;;
+  '-6 route show table 200') cat "$tmpdir/local-6" ;;
   '-4 rule del'*) rm -f "$tmpdir/rule-present-4" ;;
   '-6 rule del'*) rm -f "$tmpdir/rule-present-6" ;;
   '-4 rule add'*) [ ! -f "$tmpdir/rule-present-4" ] || return 2; touch "$tmpdir/rule-present-4" ;;
@@ -188,6 +176,23 @@ pass 'route presence matches priority and mark, not table name'
  route_setup || fail 'second setup with named table succeeds'
  assert_file_not_contains "$calls" 'rule del fwmark' 'preserve existing policy rule without delete'
  assert_file_not_contains "$calls" 'rule add fwmark' 'preserve existing policy rule without re-add'
+ echo 'local default dev lo scope host ' >"$tmpdir/local-4"
+ echo 'local default dev lo  metric 1024 ' >"$tmpdir/local-6"
  assert_true 'reload leaves policy present' route_active
+ for lost in local-4 local-6; do
+  mv "$tmpdir/$lost" "$tmpdir/lost"
+  : >"$tmpdir/$lost"
+  assert_false "missing $lost route is not active" route_active
+  mv "$tmpdir/lost" "$tmpdir/$lost"
+ done
+ for lost in 4 6; do
+  rm "$tmpdir/rule-present-$lost"
+  assert_false "missing IPv$lost rule is not active" route_active
+  touch "$tmpdir/rule-present-$lost"
+ done
+ rm "$tmpdir/rule-present-6"
+ : >"$tmpdir/local-6"
+ echo 1 >"$ROUTE_PROC_ROOT/sys/net/ipv6/conf/all/disable_ipv6"
+ assert_true 'disabled IPv6 needs no IPv6 route' route_active
 )
 pass 'route setup is idempotent with named tables'

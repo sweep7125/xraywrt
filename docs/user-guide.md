@@ -42,7 +42,7 @@ On **Rules**, select **From subscription: …** to follow the subscription or ch
   to Xray. Other traffic goes direct. This mode requires both a FakeDNS server and
   a regular DNS server in the configuration. Without them, applying it fails.
 
-Saved modes are migrated on upgrade. Subscriptions may still use `proxy-first`
+Saved modes are migrated on upgrade and when an old settings backup is restored. Subscriptions may still use `proxy-first`
 for Core and `direct-first` for Fake-IP.
 
 **Sites and IP addresses** is an ordered list of sites and addresses. Put one entry per line,
@@ -102,8 +102,8 @@ Like provider domains, Sites and IP addresses rules allow real internal DNS look
 Their FakeDNS copy answers only the address families of the provider's FakeDNS server; other lookups
 get real addresses, so with an IPv4-only FakeDNS keep client IPv6 blocking enabled (the fake-ip default).
 
-On **Advanced**, **Router** and **Connection settings** share one **Save & Apply** button.
-Under **Connection settings**, client IPv6 blocking (on by default) and Discord calls via VPN
+On **Advanced**, **Router** and **Connection** share one **Save & Apply** button.
+Under **Connection**, client IPv6 blocking (on by default) and Discord calls via VPN
 appear only in fake-ip. **Block QUIC for VPN traffic** rejects UDP/443 sent
 into Xray before Sites and IP addresses and provider rules. It defaults on. The subscription can set these defaults and
 you can override them. On the first upgrade, previously saved off values for QUIC and IPv6 blocking
@@ -217,8 +217,8 @@ explicitly revoked version is replaced. The signed stable manifest pairs the app
 (including Russian if installed) with the packaged core. `xraywrt core-update` remains for installing a missing core. Check free
 flash and RAM. A stopped service stays stopped.
 
-**Updates** has a section for each kind of update, with its schedule, the last update and an
-update button. XrayWRT's own updates (app with core; **Check for updates**, **Install update**) come
+**Updates** has a section for each kind of update, with its schedule (**Install automatically** for
+the app and core, **Update automatically** for the rest), the last update and an update button. XrayWRT's own updates (app with core; **Check for updates**, **Install update**) come
 first, then the subscription and URL lists (**Update now**) and the rule databases (geodata; **Update rule
 databases** once the settings use such files). The subscription has only the checkbox
 **Update automatically**: on means the interval the subscription asks for (shown beside it); a
@@ -230,17 +230,26 @@ you only (default **Never**; a provider cannot change it). An install runs in th
 (router time, set the time zone) when the chosen interval has passed. A nightly check without
 installing always runs; **Home** then shows "XrayWRT update available". A router that is off
 at night catches up in any hour: an install once twice the interval has passed since the last
-one, a check once two days have passed since the last successful check. Outside the 04:00 hour,
-these catch-ups and the repair of a missing core run at most once a day. A provider may supply
+one (or if there was none yet), a check once two days have passed since the last successful check.
+Outside the 04:00 hour, these catch-ups run at most once a day. A router that has never checked
+makes a check, without installing, within the hour. A missing or damaged core is installed again
+within the hour. If that fails, it is tried again once a day and in the 04:00 hour, and also
+after a restart of the router or a successful check. A provider may supply
 `xraywrt.update-mirrors` (one HTTPS base URL or an array of up to four, used only for the active
 subscription after the official sources). A signed manifest from GitHub itself is used at once,
 since no copy can be newer; otherwise every source is checked and the newest signed
 manifest is used, so a stale mirror cannot hold back updates.
 Old checkboxes migrate: subscription on is **From subscription**, off is **Never**; app and core
-on is **Daily**. Beta is turned on only by the install command with `XRAYWRT_CHANNEL=beta` (see
-README) and lasts until the next stable release: then the router returns to stable updates by
-itself. On beta, **Update channel** beside the app and core schedule leads back: choosing
-**Stable** installs nothing and never downgrades; the page checks the stable channel at once.
+on is **Daily**. In the rule database table, **Available, not checked** marks a file that may
+contain errors: the core checks a file only when the settings use it, the core is installed and no
+other needed file is missing.
+
+Beta is turned on with **Get beta versions** on **Advanced**, section **Router**, or with the
+install command and `XRAYWRT_CHANNEL=beta` (see README). It lasts until the next stable release:
+then the router returns to stable updates by itself. While it is on, **Updates** says so and
+links to the switch. Turning it off installs nothing and never downgrades; after **Save & Apply**
+a check of the stable channel starts. If another job is running, it does not start: open
+**Updates** later and press **Check for updates**.
 
 ### Provider locks
 
@@ -311,8 +320,10 @@ Running NetBird on the same router as XrayWRT is not supported.
    lists, configuration and raw log lines. **Download detailed report** saves a
    local text file with settings, personal rules, the current runtime config if
    available, and up to 1,000 recent XrayWRT and Xray log lines at any recorded
-   level. The detailed file does not mask credentials. Share it privately and
-   only with someone you trust.
+   level. Server keys and passwords in the configuration are replaced with `***`;
+   server addresses, your rules, device addresses, log lines and Xray error
+   messages are not masked.
+   The file is saved on your device and is not sent anywhere. Do not post it publicly.
 4. To prevent restart on reboot, disable **Start on boot** or run
    `service xraywrt disable`.
 
@@ -335,4 +346,4 @@ traffic from selected client interfaces to Xray, which picks the route. Device
 and address rules still apply. Detection requires conntrack accounting
 (`net.netfilter.nf_conntrack_acct=1`) and may miss some calls.
 
-The detector uses conntrack mark bit `0x01000000`, preserving other bits. XrayWRT has no other conntrack mark owner; packet mark values are separate, but third-party firewall, QoS or VPN rules can copy marks between namespaces or reuse this bit. Enable it only when XrayWRT has exclusive ownership of that conntrack bit on a known supported stack. Arbitrary third-party use of the same bit is unsupported. Flow offload can bypass packet inspection and is not certified. Turning the option off does not clear existing conntrack marks; an existing marked flow can resume detection when re-enabled.
+The detector uses conntrack mark bit `0x01000000`, preserving other bits. Packet mark values are separate, but third-party firewall, QoS or VPN rules can copy marks between namespaces or reuse this bit. Enable it only when XrayWRT has exclusive ownership of that conntrack bit on a known supported stack. Arbitrary third-party use of the same bit is unsupported. Flow offload can bypass packet inspection and is not certified. Turning the option off does not clear existing conntrack marks; an existing marked flow can resume detection when re-enabled. XrayWRT also uses bit `0x02000000`, with or without this option, for connections the core reopened towards a client.

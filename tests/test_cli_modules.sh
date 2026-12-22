@@ -43,10 +43,12 @@ check_output() {
   cat "$tmpdir/narrow.err" >&2
   fail "$label failed with only its command modules"
  }
- # Kernel resource counters can change between the two real reads.
+ # Live values can change between the two real reads: compare only their type.
  if [ "$set" = diagnostics ]; then
+  assert_eq "$(jq -c '[paths]' "$tmpdir/full.out")" "$(jq -c '[paths]' "$tmpdir/narrow.out")" "$label keys"
   for output in full narrow; do
-   jq 'del(.ram_available_kb)' "$tmpdir/$output.out" >"$tmpdir/$output.stable"
+   jq '(.flash_free_kb, .tmp_xraywrt_kb, .ram_available_kb, .xray_rss_kb, .uptime_s, .xray_uptime_s, .conntrack.count) |= type' \
+    "$tmpdir/$output.out" >"$tmpdir/$output.stable"
    mv "$tmpdir/$output.stable" "$tmpdir/$output.out"
   done
  fi
@@ -107,7 +109,6 @@ read_sets=(
  'logs:validate.sh status.sh'
  'subscription:validate.sh settings.sh subscription.sh xray-config.sh'
  'balancers:validate.sh settings.sh service.sh xray-api.sh xray-config.sh'
- 'core-version:validate.sh core.sh pkg.sh'
  'profiles:config.sh'
  'read-config:config.sh xray-config.sh'
  'report-logs:validate.sh status.sh'
@@ -134,8 +135,8 @@ for entry in "${read_sets[@]}"; do
  balancers | profiles | read-config | report-logs | report-config) command="$set" ;;
  esac
  check_output "$set" "$set read" "$command"
- # read-config and report-* run under the write ACL, not through xraywrt-read.
- case "$set" in read-config | report-*) continue ;; esac
+ # Not through xraywrt-read: read-config and report-* run under the write ACL.
+ case "$command" in read-config | report-*) continue ;; esac
  expected="$command"
  [ "$set" != subscription ] || expected="$command --mask"
  assert_eq "$expected" "$(XRAYWRT_BACKEND=/bin/echo busybox ash "$ROOT_DIR/rootfs/usr/bin/xraywrt-read" "$command")" 'read wrapper accepts command'
@@ -237,7 +238,6 @@ for (const [root, modules] of [
  ['logs_json', ['status.sh', 'validate.sh', 'helpers.sh']],
  ['subscription_json', ['xray-config.sh', 'subscription.sh', 'helpers.sh', 'settings.sh', 'validate.sh']],
  ['balancers_json', ['helpers.sh', 'xray-api.sh', 'xray-config.sh', 'service.sh', 'validate.sh', 'settings.sh']],
- ['core_version_json', ['pkg.sh', 'core.sh', 'validate.sh', 'helpers.sh']],
  ['config_profiles_json', ['config.sh', 'helpers.sh']],
  ['config_read_json', ['config.sh', 'helpers.sh', 'xray-config.sh']]
 ]) {

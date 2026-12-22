@@ -6,6 +6,7 @@ tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 export HOT_TEST_ROOT="$tmpdir" HOT_ROOT="$ROOT_DIR" XRAY_TEST_BIN XRAY_TEST_ASSETS
 for scenario in hot rules_only add_only remove_only rmo_error ado_error rules_error override_error restart_error publish_error restore_error publish_restore_error domain_strategy default_order untagged duplicate \
+ diff_error delta_missing delta_empty snapshot_error \
  geodata_during_api geodata_during_override failed_fetch \
  changed_geodata same_config_geodata unknown_geodata new_geodata missing_geodata invalid_geodata invalid_config install; do
  ash -s "$scenario" <<'ASH'
@@ -87,6 +88,16 @@ case "$scenario" in
   cp "$XRAY_TEST_ASSETS/geoip.dat" "$dir/share/geosite.dat"
   ;;
  unknown_geodata) rm "$RUNTIME_CONFIG.geodata" ;;
+ snapshot_error) geodata_snapshot() { return 1; } ;;
+ # The outbound changes are not written, or lost in a full tmpfs: never half a hot apply.
+ diff_error | delta_missing | delta_empty)
+  xraywrt-json() {
+   [ "$scenario:$1" != diff_error:diff ] || { echo '{"outb' >"$4"; return 1; }
+   command xraywrt-json "$@" || return
+   [ "$1" = diff ] || return 0
+   case "$scenario" in delta_missing) rm "$5" ;; delta_empty) : >"$5" ;; esac
+  }
+  ;;
  new_geodata | missing_geodata | invalid_geodata | failed_fetch)
   jq '.routing.rules += [{domain:["ext:new.dat:private"],outboundTag:"node-a"}]' "$XRAY_CONFIG" >"$dir/new"; mv "$dir/new" "$XRAY_CONFIG"
   echo 'geodata-ref new.dat' >"$XRAY_CONFIG.profile"
@@ -118,7 +129,7 @@ case "$scenario" in
   cmp "$RUNTIME_CONFIG" "$dir/old.json"
   cmp "$PROFILE_FILE" "$dir/old.profile"
   [ ! -f "$dir/api" ]
-  ! grep -q restart "$dir/events"
+  ! grep -q restart "$dir/events" || exit 1
   ;;
  restart_error | publish_error | restore_error | publish_restore_error)
   [ "$rc" = 1 ]
@@ -139,7 +150,7 @@ case "$scenario" in
   case "$scenario" in
    hot | new_geodata | install | rules_only | add_only | remove_only)
     [ "${RUNTIME_HOT_RELOADED:-0}" = 1 ] || { echo "$scenario: expected hot apply, got $(cat "$dir/events")" >&2; exit 1; }
-    ! grep -q restart "$dir/events"
+    ! grep -q restart "$dir/events" || exit 1
     case "$scenario" in
      rules_only) [ "$(tr '\n' ' ' <"$dir/events")" = 'test adrules bo policy ' ] ;;
      add_only) [ "$(tr '\n' ' ' <"$dir/events")" = 'test ado adrules bo policy ' ] ;;
@@ -154,7 +165,7 @@ case "$scenario" in
     geodata_unchanged
     if [ "$scenario" = new_geodata ]; then
      echo changed >"$dir/share/new.dat"
-     ! geodata_unchanged
+     ! geodata_unchanged || exit 1
     fi
     ;;
    *)
@@ -166,6 +177,7 @@ case "$scenario" in
 esac
 [ ! -e "$dir/tmp/config.candidate.json" ]
 [ ! -e "$dir/tmp/config.candidate.json.profile" ]
+[ ! -e "$dir/tmp/config.candidate.json.rmo" ] && [ ! -e "$dir/tmp/config.candidate.json.ado" ]
 ASH
  pass "hot apply: $scenario"
 done

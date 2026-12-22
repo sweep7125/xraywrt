@@ -90,7 +90,7 @@ uci -q delete dhcp.cfg02
 dns_cleanup
 pass 'dns_apply restarts after a partial write'
 
-assert_eq "9.9.9.9" "$(dns_custom_servers | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')" "custom dnsmasq servers reported"
+assert_eq "9.9.9.9" "$(dns_global_custom_servers)" "custom dnsmasq servers reported"
 pass "custom servers detected"
 
 # Spec 7.1: core releases, geodata and GitHub proxies resolve via WAN DNS.
@@ -164,7 +164,7 @@ test_net_refresh_coalesced() (
 		}
 	fi
 	net_refresh() {
-		assert_eq 1 "$LOCK_DEPTH" 'refresh runs under runtime lock'
+		assert_eq 1 "$LOCK_HELD" 'refresh runs under runtime lock'
 		calls=$((calls + 1))
 		case "$scenario:$calls" in
 		pending:1 | last-success:1 | last-failure:1) : >"$PKG_STATE_DIR/net-refresh.pending" ;;
@@ -264,4 +264,19 @@ else
 	echo 'FAIL: dnsmasq init must not inherit fd 6 or fd 9' >&2
 	coalesced_failures=$((coalesced_failures + 1))
 fi
+# One failed restart is repeated: the conf file is already new, so the next call would skip it.
+cat >"$tmpdir/dnsmasq-init" <<'INIT'
+#!/bin/sh
+[ ! -e /proc/$$/fd/6 ] && [ ! -e /proc/$$/fd/9 ] || exit 1
+echo "$1" >>"$RESTARTS"
+[ "$(wc -l <"$RESTARTS")" -gt "$FAILS" ]
+INIT
+export RESTARTS="$tmpdir/dnsmasq-restarts" FAILS
+for FAILS in 0 1 2; do
+	rm -f "$RESTARTS"
+	rc=0
+	ash -c '. "$1/dns-init.sh"; exec 6>>"$1/init-net.flock" 9>>"$1/init-runtime.flock"; dns_restart_dnsmasq' ash "$tmpdir" || rc=1
+	assert_eq "$((FAILS == 2)) $((FAILS == 0 ? 1 : 2))" "$rc $(wc -l <"$RESTARTS" | tr -d ' ')" "dnsmasq restart failing $FAILS times: result and tries"
+done
+pass 'dnsmasq restart is retried once'
 assert_eq 0 "$coalesced_failures" 'coalescing regression failures'

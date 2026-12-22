@@ -16,6 +16,7 @@ chmod +x "$XRAY_BIN"
 MEMINFO_FILE=/proc/meminfo
 settings_load() { :; }
 service_running() { return 0; }
+service_live() { service_running; }
 core_restart() { echo restart >>"$tmpdir/restarts"; }
 xray_config_generate() { cp "$1" "$2"; cp "$PROFILE_FILE" "$2.profile"; }
 cat >"$XRAY_CONFIG" <<'EOF'
@@ -32,7 +33,7 @@ assert_file_contains "$tmpdir/result" geosite.dat 'warning names saved file'
 assert_file_contains "$tmpdir/result" geoip.dat 'warning names still-missing file'
 assert_false 'incomplete set does not invoke the core test' test -e "$tmpdir/core-tests"
 assert_false 'incomplete set cannot restart a running core' test -e "$tmpdir/restarts"
-assert_false 'incomplete publication commits journal normally' test -e "$XRAY_SHARE_DIR/.geodata-transaction"
+assert_false 'incomplete publication leaves no copy' compgen -G "$XRAY_SHARE_DIR/*.old"
 assert_file_contains "$GEODATA_MANUAL_FILE" geosite.dat 'incomplete upload retains manual metadata'
 pass 'first missing asset is saved with actionable warning and no restart'
 
@@ -73,6 +74,22 @@ assert_eq "$old_site" "$(sha256sum <"$XRAY_SHARE_DIR/geosite.dat")" 'live reject
 assert_eq 1 "$(wc -l <"$tmpdir/restarts" | tr -d ' ')" 'rejected wrong-name upload never restarts'
 assert_eq 3 "$(wc -l <"$tmpdir/core-tests" | tr -d ' ')" 'only complete live config is tested'
 pass 'incomplete pending settings cannot bypass live validation'
+
+# A core check killed for lack of memory (137) is not a rejection: first the live
+# config (the pending one still misses extra.dat), then a complete pending one.
+printf '#!/bin/sh\nkill -9 $$\n' >"$tmpdir/killed-core"
+chmod +x "$tmpdir/killed-core"
+for step in live pending; do
+ [ "$step" = live ] || jq 'del(.routing.rules[0].domain[-1])' "$tmpdir/pending.json" >"$XRAY_CONFIG"
+ cp "$XRAY_TEST_ASSETS/geosite.dat" "$upload"
+ XRAY_BIN="$tmpdir/killed-core" geodata_install_file "$upload" geosite.dat >"$tmpdir/result" 2>"$tmpdir/error" && upload_rc=0 || upload_rc=$?
+ assert_eq 1 "$upload_rc" "killed $step check fails"
+ assert_file_contains "$tmpdir/error" '[E:config_test_oom]' "killed $step check says memory"
+ assert_eq "$old_site" "$(sha256sum <"$XRAY_SHARE_DIR/geosite.dat")" "killed $step check keeps the files"
+ assert_eq 1 "$(wc -l <"$tmpdir/restarts" | tr -d ' ')" "killed $step check never restarts"
+done
+cp "$tmpdir/pending.json" "$XRAY_CONFIG"
+pass 'killed geodata check reports low memory'
 
 cp "$XRAY_TEST_ASSETS/geosite.dat" "$upload"
 geodata_install_file "$upload" geosite.dat >"$tmpdir/result"

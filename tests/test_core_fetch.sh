@@ -45,6 +45,7 @@ curl() {
 		;;
 	esac
 }
+nft_active() { return 1; }
 fetch_asset() {
 	: >"$tmpdir/curl.log"
 	rm -rf "$CORE_TMP_DIR"
@@ -56,7 +57,7 @@ meminfo 200000
 fetch_asset || fail "asset fetch: $CORE_ERROR"
 assert_true "asset in CORE_TMP_DIR" cmp -s "$tmpdir/asset" "$CORE_TMP_DIR/xray"
 asset_args="$(grep -E 'xraywrt-core_0.25.1-r1_aarch64_generic.apk$' "$tmpdir/curl.log")"
-[[ "$asset_args" == *'--speed-limit 2048 --speed-time 60 --retry 2 --max-time 1800'* ]] || fail "core asset uses stall timeout, retry and a 30-minute cap: $asset_args"
+[[ "$asset_args" == *'--speed-limit 2048 --speed-time 60 --max-time 1800'* ]] || fail "core asset uses stall timeout and a 30-minute cap: $asset_args"
 pass "verified asset download"
 
 # sha256 mismatch: refuse and drop the download.
@@ -73,7 +74,7 @@ if fetch_asset; then fail 'RAM reserve must be kept'; fi
 assert_false 'no download without RAM' test -s "$tmpdir/curl.log"
 meminfo $((16384 + 1))
 if fetch_asset; then fail 'unknown size above RAM budget must fail'; fi
-assert_eq 'not enough RAM for xraywrt-core_0.25.1-r1_aarch64_generic.apk' "$CORE_ERROR" 'capped download error'
+[[ "$CORE_ERROR" == *'does not fit into the free RAM'* ]] || fail "capped download error: $CORE_ERROR"
 assert_file_contains "$tmpdir/curl.log" '--max-filesize 1024 ' 'unknown size: limit = MemAvailable - 16 MiB'
 meminfo 200000
 fetch_asset || fail "fallback with RAM: $CORE_ERROR"
@@ -106,6 +107,7 @@ fetch_asset || fail "github route: $CORE_ERROR"
 assert_eq "$gh_url " "$(routes)" 'github.com works: no proxy request'
 route_mode="github:down gh-proxy.com:down ghproxy.net:down"
 if fetch_asset; then fail 'all routes down must fail'; fi
+assert_eq "$all_routes" "$(routes)" 'network failures: every route tried once'
 assert_eq 'download failed (network) [E:core_download|download failed (network)]' "$CORE_ERROR" 'error of the github.com route'
 route_mode="github:bad gh-proxy.com:bad ghproxy.net:bad"
 if fetch_asset; then fail 'bad bodies on every route must fail'; fi

@@ -43,6 +43,14 @@ assert_false() {
 	fi
 }
 
+# "Removed" checks: grep must run and find nothing (exit 1); a bad path or
+# option (exit 2) fails instead of passing silently.
+absent() {
+	local rc=0
+	grep "$@" || rc=$?
+	[ "$rc" -eq 1 ]
+}
+
 assert_file_contains() {
 	local file="$1"
 	local needle="$2"
@@ -116,6 +124,17 @@ load_modules() {
 		source "$XRAYWRT_LIB_DIR/$module"
 	done
 }
+
+# module_function <name> [new_name]: source text of a runtime function, from
+# whichever module defines it. bash prints it; BusyBox ash can run it.
+module_function() (
+	unset -f "$1" # a stub of the calling test is not the runtime function
+	source "$XRAYWRT_LIB_DIR/constants.sh"
+	source "$XRAYWRT_LIB_DIR/helpers.sh"
+	xraywrt_load_modules
+	declare -F "$1" >/dev/null || fail "no runtime module defines $1"
+	declare -f "$1" | sed "1s/^$1 /${2:-$1} /"
+)
 
 # Fake uci/logger on PATH. Values live in $FAKE_UCI_DB as key=value lines.
 setup_fake_uci() {
@@ -225,6 +244,7 @@ fake_uci_set() {
 
 # Keep provider profiles, check state and the fourth list inside each fixture.
 # Runtime ash does not use nounset; initialize values read before settings_load.
+# Also runs in ash (declare -f), so no bash-only syntax.
 setup_runtime_paths() {
 	local dir="$1"
 
@@ -250,6 +270,7 @@ setup_runtime_paths() {
 	OBSERVATORY_FILE="$PKG_STATE_DIR/observatory"
 	LAST_ERROR_FILE="$PKG_STATE_DIR/last_error"
 	SUBSCRIPTION_ERROR_FILE="$PKG_STATE_DIR/subscription.error"
+	SUBSCRIPTION_USAGE_FILE="$PKG_STATE_DIR/subscription-usage.json"
 	APPLY_WARNING_FILE="$PKG_STATE_DIR/apply_warning"
 	CONFIG_INVALID_FILE="$PKG_STATE_DIR/config.invalid"
 	CORE_VERSION_CACHE="$PKG_STATE_DIR/core.version"
@@ -266,7 +287,7 @@ setup_runtime_paths() {
 	FW4_INPUT_INCLUDE="$dir/fw4/30-xraywrt.nft"
 	NET_FP_FILE="$PKG_STATE_DIR/net.fp"
 	ROUTE_PROC_ROOT="$dir/proc"
-	mkdir -p "$ROUTE_PROC_ROOT/net" "$ROUTE_PROC_ROOT/sys/net/ipv6/conf/"{all,lo}
+	mkdir -p "$ROUTE_PROC_ROOT/net" "$ROUTE_PROC_ROOT/sys/net/ipv6/conf/all" "$ROUTE_PROC_ROOT/sys/net/ipv6/conf/lo"
 	: >"$ROUTE_PROC_ROOT/net/if_inet6"
 	printf '0\n' >"$ROUTE_PROC_ROOT/sys/net/ipv6/conf/all/disable_ipv6"
 	printf '0\n' >"$ROUTE_PROC_ROOT/sys/net/ipv6/conf/lo/disable_ipv6"

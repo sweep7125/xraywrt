@@ -24,7 +24,7 @@ cat >"$tmpdir/init" <<'INIT'
 [ ! -e /proc/$$/fd/6 ] && [ ! -e /proc/$$/fd/9 ] || echo leaked >"$HOTPLUG_TEST_DIR/leaked"
 case "$1" in
 enabled) [ ! -f "$HOTPLUG_TEST_DIR/disabled" ] ;;
-start) echo start >"$HOTPLUG_TEST_DIR/command" ;;
+start) [ "$XRAYWRT_UPDATE_CONTROL" = 1 ] || exit 1; echo start >"$HOTPLUG_TEST_DIR/command" ;;
 esac
 INIT
 chmod +x "$tmpdir/bin/pgrep" "$tmpdir/cli" "$tmpdir/init"
@@ -52,8 +52,8 @@ for scenario in "${cases[@]}"; do
   ;;
  not_ready | core_exited)
   case "$scenario" in
-  not_ready) error='core did not become ready' ;;
-  core_exited) error='Xray exited unexpectedly' ;;
+  not_ready) error='Xray started but did not become ready. XrayWRT keeps trying by itself; the VPN does not work until then. If this keeps happening, update the subscription or see the log on the Help page. [E:core_not_ready]' ;;
+  core_exited) error='Xray stopped unexpectedly. XrayWRT is starting it again by itself; the VPN does not work until then. If this keeps happening, update the subscription or see the log on the Help page. [E:core_exited]' ;;
   esac
   printf '%s\n' "$error" >"$tmpdir/run/last_error"
   touch -d '2021-01-01' "$tmpdir/run/last_error"

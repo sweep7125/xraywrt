@@ -6,14 +6,10 @@
 
 # -X prints real names (cfg01411c) for anonymous sections, as dnsmasq's init
 # script uses them for the default confdir.
-dns_sections() {
-	uci -q -X show dhcp 2>/dev/null | sed -n 's/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p'
-}
-
 dns_confdirs() {
 	local section="" dir=""
 
-	for section in $(dns_sections); do
+	for section in $(uci -q -X show dhcp 2>/dev/null | sed -n 's/^dhcp\.\([^.=]*\)=dnsmasq$/\1/p'); do
 		dir="$(uci -q get "dhcp.$section.confdir" 2>/dev/null)" || dir=""
 		[ -n "$dir" ] || dir="/tmp/dnsmasq.$section.d"
 		printf '%s\n' "${dir%%,*}"
@@ -63,7 +59,9 @@ dns_render() {
 
 dns_restart_dnsmasq() {
 	[ -x /etc/init.d/dnsmasq ] || return 0
-	/etc/init.d/dnsmasq restart 6>&- 9>&- >/dev/null 2>&1
+	# One retry: the conf file is already new, so a later call would find nothing to restart for.
+	/etc/init.d/dnsmasq restart 6>&- 9>&- >/dev/null 2>&1 ||
+		/etc/init.d/dnsmasq restart 6>&- 9>&- >/dev/null 2>&1
 }
 
 dns_passthrough() {
@@ -124,30 +122,33 @@ dns_cleanup() {
 net_refresh() {
 	service_live || return 0
 	[ ! -f "$USER_STOP_FILE" ] || return 0
-	local rc=0 fingerprint="" previous="" line="" new_dns="" old_dns="" new_v6=0 old_v6=0
+	local rc=0 fingerprint="" previous="" new_dns="" old_dns="" new_v6=0 old_v6=0 retry=0
 	fingerprint="$(
 		nft_net_state
 		printf '%s\n' '--dns--'
 		dns_wan_servers
 	)"
-	{
-		while IFS= read -r line || [ -n "$line" ]; do
-			previous="${previous}${previous:+
-}$line"
-		done <"$NET_FP_FILE"
-	} 2>/dev/null || :
-	# A flushed policy table must still be restored by the next interface event.
-	[ "$fingerprint" != "$previous" ] || ! nft_active || return 0
+	previous="$(cat "$NET_FP_FILE" 2>/dev/null)" || :
+	new_dns="${fingerprint#*--dns--}"
+	# No event reports a lost WAN: settings refused meanwhile for lack of its DNS server can meet the old fingerprint.
+	if [ -n "$new_dns" ] && settings_refused && grep -qF 'config: no WAN DNS server ' "$APPLY_WARNING_FILE"; then retry=1; fi
+	# A flushed policy table or a lost local route must still be restored by the next interface event.
+	[ "$retry" = 1 ] || [ "$fingerprint" != "$previous" ] || ! nft_active || ! route_active || return 0
 	settings_load || return 1
 	# Only loopback replacements embed WAN resolvers in the runtime config.
-	new_dns="${fingerprint#*--dns--}"
 	case "$previous" in *--dns--*) old_dns="${previous#*--dns--}" ;; esac
 	# The generator emits the ::1 tproxy inbound only while IPv6 routing is on.
 	case "$fingerprint" in "--ipv6--"*) new_v6=1 ;; esac
 	case "$previous" in "--ipv6--"*) old_v6=1 ;; esac
-	if [ "$new_v6" != "$old_v6" ] ||
+	if [ "$retry" = 1 ]; then
+		# Stores the new reason of a failure, which is not retried: a core that does not start would restart at every event.
+		service_reload || :
+		settings_load || return 1
+	elif [ "$new_v6" != "$old_v6" ] ||
 		{ [ "$new_dns" != "$old_dns" ] && grep -qx uses-wan-dns "$PROFILE_FILE" 2>/dev/null; }; then
-		runtime_refresh || rc=1
+		if ! runtime_refresh; then rc=1
+		# The saved settings are in use now.
+		elif settings_refused; then apply_warning_lists -E; fi
 		settings_load || return 1
 	fi
 	# Degraded keeps the policy: bypass DNS, prefixes and rules follow the network too.
@@ -174,52 +175,30 @@ net_refresh_coalesced() {
 			return "$rc"
 		fi
 		sleep "$NET_REFRESH_DELAY"
-		while :; do
-			rm -f "$pending"
-			rc=0
-			with_lock net_refresh || rc=$?
-			[ -f "$pending" ] || break
-		done
+		rm -f "$pending"
+		rc=0
+		with_lock net_refresh || rc=$?
 		flock -u 6
 		exec 6>&-
-		# An event arriving after the last check still needs an owner.
+		# An event that arrived meanwhile found the lock taken and left: serve it here.
 		[ -f "$pending" ] || return "$rc"
 	done
 }
 
-dns_custom_servers() {
-	uci -q show dhcp 2>/dev/null | sed -n "s/^dhcp\.[^.]*\.server='\(.*\)'$/\1/p" | tr "'" ' '
-}
-
 # Plain upstream servers in dnsmasq bypass Xray; domain-scoped ones are fine.
 dns_global_custom_servers() {
-	local server=""
-
-	for server in $(dns_custom_servers); do
-		case "$server" in
-		/*) ;;
-		*) echo "$server" ;;
-		esac
-	done
+	uci -q show dhcp 2>/dev/null | sed -n "s/^dhcp\.[^.]*\.server='\(.*\)'$/\1/p" | tr "' " '\n' | sed -n '/^[^/]/p'
 }
 
 # BusyBox UDP has no State column: the owner is always the last field.
 dns_guard_port() {
-	local listeners="" owners="" owner="" has_pid=1 unresolved=0
+	local owners="" owner="" unresolved=0
 
-	listeners="$(netstat -lnp 2>/dev/null)" || {
-		has_pid=0
-		listeners="$(netstat -ln 2>/dev/null)"
-	}
-	owners="$(printf '%s\n' "$listeners" | awk -v pid="$has_pid" '
-		$1 ~ /^(tcp|udp)/ && $4 ~ /:53$/ {
-			if (pid) { owner = $NF; sub(/^[0-9]+\//, "", owner); print owner }
-			else print "unknown program"
-		}' | sort -u)"
+	owners="$(netstat -lnp 2>/dev/null | awk '
+		$1 ~ /^(tcp|udp)/ && $4 ~ /:53$/ { owner = $NF; sub(/^[0-9]+\//, "", owner); print owner }
+	' | sort -u)"
 	while IFS= read -r owner; do
 		[ -n "$owner" ] || continue
-		# A no-PID netstat can only rule out dnsmasq when it is not running.
-		[ "$has_pid" = 1 ] || ! pidof dnsmasq >/dev/null 2>&1 || continue
 		[ "$owner" != dnsmasq ] || continue
 		# ifup can add dnsmasq sockets after netstat has scanned /proc/*/fd.
 		if [ "$owner" = - ]; then

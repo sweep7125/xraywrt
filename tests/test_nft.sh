@@ -9,6 +9,23 @@ trap 'rm -rf "$tmpdir"' EXIT
 
 setup_fake_uci "$tmpdir"
 load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh lists.sh nft.sh route.sh
+
+# Every rendered ruleset goes through the real nft (-c needs NET_ADMIN).
+# The path is kept because the tests below fake nft() to spy on apply.
+nft_bin="$(type -P nft || :)"
+if [ -z "$nft_bin" ]; then
+	[ "${XRAY_TEST_REQUIRED:-}" != 1 ] || fail 'nft syntax check: nft missing'
+	printf 'skip - nft syntax check (nft missing; set XRAY_TEST_REQUIRED=1 to fail)\n'
+fi
+nft_syntax_check() {
+	[ -z "$nft_bin" ] || "$nft_bin" -c -f "$1" || fail "nft rejects the ruleset (POLICY_MODE=$POLICY_MODE DNS_MODE=$DNS_MODE)"
+}
+# fw4 includes the fragment inside its input chain; check it in a throwaway one.
+fw4_include_syntax_check() {
+	printf 'table inet xraywrt_test {\nchain input {\ntype filter hook input priority filter;\n%s\n}\n}\n' \
+		"$(cat "$FW4_INPUT_INCLUDE")" >"$tmpdir/fw4-include.nft"
+	nft_syntax_check "$tmpdir/fw4-include.nft"
+}
 assert_eq '/usr/share/nftables.d/chain-pre/input/30-xraywrt.nft' "$FW4_INPUT_INCLUDE" 'fw4 include path constant'
 setup_runtime_paths "$tmpdir"
 
@@ -27,98 +44,62 @@ pass 'runtime paths provide host-independent IPv6 state'
 pass 'nft active check omits set elements'
 
 (
- content='first transaction'
+ content='first inputs'
  nft_input_hash() { printf '%s\n' "$content" | busybox sha256sum; }
- nft_render() { printf '%s\n' "$content" >"$1"; }
+ nft_render() { printf 'transaction\n' >"$1"; }
  nft_active() { return 0; }
  nft() { [ "$*" = 'list table inet fw4' ] || printf '%s\n' "$*" >>"$tmpdir/hash.calls"; }
  fw4() { :; }
- expected_hash() { printf '%s\n' "$content" | busybox sha256sum | cut -d ' ' -f1; }
  nft_apply
- assert_eq "$(expected_hash)" "$(cat "$NFT_APPLIED_FILE")" 'applied cache stores only SHA-256'
  printf stale >"$NET_FP_FILE"
  nft_apply
- assert_eq 1 "$(wc -l <"$tmpdir/hash.calls" | tr -d ' ')" 'identical hash skips apply'
- assert_false 'hash skip invalidates network fingerprint' test -e "$NET_FP_FILE"
- content='changed transaction'
+ assert_eq 1 "$(wc -l <"$tmpdir/hash.calls" | tr -d ' ')" 'unchanged inputs skip apply'
+ assert_false 'skipped apply invalidates network fingerprint' test -e "$NET_FP_FILE"
+ content='changed inputs'
  nft_apply
- assert_eq 2 "$(wc -l <"$tmpdir/hash.calls" | tr -d ' ')" 'changed hash applies'
- assert_eq "$(expected_hash)" "$(cat "$NFT_APPLIED_FILE")" 'changed hash replaces cache'
- printf '%s\n' "$content" >"$NFT_APPLIED_FILE"
  nft_apply
- assert_eq 3 "$(wc -l <"$tmpdir/hash.calls" | tr -d ' ')" 'legacy text cache applies once'
- assert_eq "$(expected_hash)" "$(cat "$NFT_APPLIED_FILE")" 'legacy text cache upgraded to hash'
- nft_apply
- assert_eq 3 "$(wc -l <"$tmpdir/hash.calls" | tr -d ' ')" 'upgraded cache skips identical apply'
+ assert_eq 2 "$(wc -l <"$tmpdir/hash.calls" | tr -d ' ')" 'changed inputs apply once'
 )
-pass 'applied ruleset hash skips identical and upgrades legacy cache'
+pass 'unchanged inputs skip the apply'
 
-# Plain entries predicate must not treat scoped addresses as set members.
+# One rule per family for the set of plain addresses, then the port rules.
 (
- file="$tmpdir/plain.txt"
- assert_false 'missing list has no plain entries' nft_has_plain_entries "$file"
- : >"$file"
- assert_false 'empty list has no plain entries' nft_has_plain_entries "$file"
- printf '1.1.1.1;443\n;53\n' >"$file"
- assert_false 'port-only list has no plain entries' nft_has_plain_entries "$file"
- printf '2001:db8::1\n' >>"$file"
- assert_true 'mixed list has plain entries' nft_has_plain_entries "$file"
- printf '1.1.1.1\n' >"$file"
- assert_true 'plain list has entries' nft_has_plain_entries "$file"
- pass 'plain-entry predicate handles missing, empty, scoped and mixed lists'
+ list="$tmpdir/some_set"; rules="$tmpdir/list-rules.nft"
+ list_rules() { nft_list_rules "$list" "$@" >"$rules"; }
+ chain='add rule inet xraywrt prerouting_policy'
+ rm -f "$list" "${list}6"
+ list_rules prerouting_policy daddr return
+ assert_eq '' "$(cat "$rules")" 'missing lists emit no rules'
+ : >"$list"; : >"${list}6"
+ list_rules prerouting_policy daddr return
+ assert_eq '' "$(cat "$rules")" 'empty lists emit no rules'
+
+ printf '1.1.1.1;443;udp\n' >"$list"
+ printf '2001:db8::1;;tcp\n2001:db8::2\n' >"${list}6"
+ list_rules prerouting_policy daddr accept 'meta l4proto { tcp, udp } '
+ assert_eq "$chain ip6 daddr @some_set6 meta l4proto { tcp, udp } accept
+$chain ip daddr { 1.1.1.1 } meta l4proto udp th dport { 443 } accept
+$chain ip6 daddr { 2001:db8::1 } meta l4proto tcp accept" "$(cat "$rules")" 'set rule only for plain addresses, transports kept'
+
+ : >"${list}6"
+ awk 'BEGIN { for (i = 0; i < 1200; i++) print "10.0." i ".0/24;443" }' >"$list"
+ list_rules prerouting_policy daddr accept
+ assert_eq 3 "$(grep -Fc 'th dport { 443 } accept' "$rules")" 'all chunks retain the port spec and action'
+ assert_eq $'512\n512\n176' "$(awk -F '[{}]' '{ print split($2, addresses, ",") }' "$rules")" '512-address chunks'
+ awk -F '[{}]' '{ gsub(/ /, "", $2); n = split($2, addresses, ","); for (i = 1; i <= n; i++) print addresses[i] ";443" }' "$rules" >"$tmpdir/chunk-addresses.txt"
+ assert_eq "$(cat "$list")" "$(cat "$tmpdir/chunk-addresses.txt")" 'chunks preserve every address in order'
+
+ printf '1.1.1.1;443\n2.2.2.2;80,443\n3.3.3.3;443\n;53\n' >"$list"
+ printf '2001:db8::1;400-500\n;53\n2001:db8::2;400-500\n;53\n;400-500\n' >"${list}6"
+ list_rules prerouting_policy saddr return
+ assert_eq "$chain ip saddr { 1.1.1.1, 3.3.3.3 } meta l4proto { tcp, udp } th dport { 443 } return
+$chain ip saddr { 2.2.2.2 } meta l4proto { tcp, udp } th dport { 80,443 } return
+$chain meta nfproto ipv4 meta l4proto { tcp, udp } th dport { 53 } return
+$chain ip6 saddr { 2001:db8::1, 2001:db8::2 } meta l4proto { tcp, udp } th dport { 400-500 } return
+$chain meta nfproto ipv6 meta l4proto { tcp, udp } th dport { 400-500 } return
+$chain meta nfproto ipv6 meta l4proto { tcp, udp } th dport { 53 } return" "$(cat "$rules")" 'specs grouped in first-appearance order, one wildcard per spec'
 )
-
-# Transport selectors constrain both port-qualified and all-port rules.
-(
- NFT_FILE="$tmpdir/selector.nft"
- printf '1.1.1.1;443;udp\n' >"$tmpdir/selectors4"
- printf '2001:db8::1;;tcp\n' >"$tmpdir/selectors6"
- : >"$NFT_FILE"
- nft_port_rules prerouting_policy "$tmpdir/selectors4" ip daddr accept
- nft_port_rules prerouting_policy "$tmpdir/selectors6" ip6 daddr accept
- assert_file_contains "$NFT_FILE" 'ip daddr { 1.1.1.1 } meta l4proto udp th dport { 443 } accept' 'UDP selector matches only UDP port 443'
- assert_file_contains "$NFT_FILE" 'ip6 daddr { 2001:db8::1 } meta l4proto tcp accept' 'IPv6 TCP selector covers every port'
- pass 'transport selector nft rules'
-)
-
-# Port rules group exact specs in first-appearance order, with bounded chunks.
-(
- NFT_FILE="$tmpdir/port-rules.nft"
- ports_file="$tmpdir/ports.txt"
- awk 'BEGIN { for (i = 0; i < 1200; i++) print "10.0." i ".0/24;443" }' >"$ports_file"
- : >"$NFT_FILE"
- nft_port_rules prerouting_policy "$ports_file" ip daddr accept
- assert_eq 3 "$(wc -l <"$NFT_FILE" | tr -d ' ')" 'grouped rule count'
- assert_eq 3 "$(grep -Fc 'th dport { 443 } accept' "$NFT_FILE")" 'all chunks retain the port spec and action'
- assert_eq $'512\n512\n176' "$(awk -F '[{}]' '{ print split($2, addresses, ",") }' "$NFT_FILE")" '512-address chunks'
- awk -F '[{}]' '{ gsub(/ /, "", $2); n = split($2, addresses, ","); for (i = 1; i <= n; i++) print addresses[i] ";443" }' "$NFT_FILE" >"$tmpdir/chunk-addresses.txt"
- assert_eq "$(cat "$ports_file")" "$(cat "$tmpdir/chunk-addresses.txt")" 'chunks preserve every address in order'
- pass 'grouped rule count'
-
- printf '1.1.1.1;443\n2.2.2.2;80,443\n3.3.3.3;443\n;53\n' >"$ports_file"
- : >"$NFT_FILE"
- nft_port_rules prerouting_policy "$ports_file" ip daddr accept
- expected='add rule inet xraywrt prerouting_policy ip daddr { 1.1.1.1, 3.3.3.3 } meta l4proto { tcp, udp } th dport { 443 } accept
-add rule inet xraywrt prerouting_policy ip daddr { 2.2.2.2 } meta l4proto { tcp, udp } th dport { 80,443 } accept
-add rule inet xraywrt prerouting_policy meta nfproto ipv4 meta l4proto { tcp, udp } th dport { 53 } accept'
- assert_eq "$expected" "$(cat "$NFT_FILE")" 'grouped semantics and first-spec order'
- pass 'grouped semantics'
-
- printf '2001:db8::1;400-500\n;53\n2001:db8::2;400-500\n;53\nplain-address\n;400-500\n;400-500\n' >"$ports_file"
- : >"$NFT_FILE"
- nft_port_rules mangle_output "$ports_file" ip6 saddr return
- expected='add rule inet xraywrt mangle_output ip6 saddr { 2001:db8::1, 2001:db8::2 } meta l4proto { tcp, udp } th dport { 400-500 } return
-add rule inet xraywrt mangle_output meta nfproto ipv6 meta l4proto { tcp, udp } th dport { 400-500 } return
-add rule inet xraywrt mangle_output meta nfproto ipv6 meta l4proto { tcp, udp } th dport { 53 } return'
- assert_eq "$expected" "$(cat "$NFT_FILE")" 'IPv6 source groups and one wildcard per spec'
- : >"$ports_file"
- : >"$NFT_FILE"
- nft_port_rules prerouting_policy "$ports_file" ip daddr accept
- printf '1.1.1.1\n' >"$ports_file"
- nft_port_rules prerouting_policy "$ports_file" ip daddr accept
- assert_eq '' "$(cat "$NFT_FILE")" 'empty and unscoped lists emit no port rules'
- pass 'grouped IPv6 source, wildcard and range rules'
-)
+pass 'list rules group addresses and ports'
 
 # Real OpenWrt route formats, including delegated unreachable aggregates.
 cat >"$tmpdir/routes.6" <<'ROUTES'
@@ -140,14 +121,13 @@ ip() {
  case "$*" in
  '-4 route show table main') cat "$tmpdir/routes.4" ;;
  '-6 route show table main') cat "$tmpdir/routes.6" ;;
- '-4 route show default') grep '^default' "$tmpdir/routes.4" || true ;;
- '-6 route show default') grep '^default' "$tmpdir/routes.6" || true ;;
  *) fail "unexpected ip arguments: $*" ;;
  esac
 }
-assert_eq $'2001:db8:1::/48\n2001:db8:1:10::/64\n2001:db8:1:20::/64' "$(nft_connected_prefixes 6)" 'connected v6'
+connected() { nft_connected_prefixes | sed -n "s/^localv$1 //p"; }
+assert_eq $'2001:db8:1:10::/64\n2001:db8:1:20::/64\n2001:db8:1::/48' "$(connected 6)" 'connected v6'
 pass 'connected v6'
-assert_eq '203.0.113.0/24' "$(nft_connected_prefixes 4)" 'connected v4'
+assert_eq '203.0.113.0/24' "$(connected 4)" 'connected v4'
 pass 'connected v4'
 (
  cat >>"$tmpdir/routes.6" <<'ROUTES'
@@ -158,10 +138,10 @@ unreachable 2001:db8:2::/48 dev pppoe-wan proto static metric 2147483647 pref me
 2001:db8:4::1 dev br-lan
 blackhole 2001:db8:5::/48
 ROUTES
- assert_eq $'2001:db8:1::/48\n2001:db8:1:10::/64\n2001:db8:1:20::/64\n2001:db8:2::/48\n2001:db8:4::1' "$(nft_connected_prefixes 6)" 'source-specific defaults, unreachable WAN routes, via routes and hosts'
+ assert_eq $'2001:db8:1:10::/64\n2001:db8:1:20::/64\n2001:db8:1::/48\n2001:db8:2::/48\n2001:db8:4::1' "$(connected 6)" 'source-specific defaults, unreachable WAN routes, via routes and hosts'
  sed '/^default/d' "$tmpdir/routes.4" >"$tmpdir/routes.boot"
  mv "$tmpdir/routes.boot" "$tmpdir/routes.4"
- assert_eq $'10.0.2.0/24\n203.0.113.0/24' "$(nft_connected_prefixes 4)" 'no default at boot keeps link subnets'
+ assert_eq $'10.0.2.0/24\n203.0.113.0/24' "$(connected 4)" 'no default at boot keeps link subnets'
 )
 # Restore the exact v4 vector after the boot case.
 sed -i '1i default via 10.0.2.2 dev eth1' "$tmpdir/routes.4"
@@ -190,9 +170,9 @@ printf '192.168.1.10\nfd00::10\n' >"$SRC_LIST_FILE"
 render() {
 	mkdir -p "$tmpdir/work"
 	nft_render "$out" "$tmpdir/work"
+	nft_syntax_check "$out"
 }
 
-# A single apply must hash the same accounting snapshot that it renders.
 (
  DISCORD_VOICE=1 POLICY_MODE=fake-ip
  mkdir -p "$ROUTE_PROC_ROOT/sys/net/netfilter"
@@ -201,12 +181,8 @@ render() {
  echo 1 >"$ROUTE_PROC_ROOT/sys/net/netfilter/nf_conntrack_acct"
  after="$(nft_input_hash)"
  [ "$before" != "$after" ] || fail 'accounting changes nft input fingerprint'
- DISCORD_ACCOUNTING=0
- assert_eq "$before" "$(nft_input_hash)" 'fingerprint uses captured accounting state'
- render
- assert_file_not_contains "$out" 'ct original packets 1' 'renderer uses same captured accounting state'
 )
-pass 'Discord Voice readiness is fingerprinted consistently'
+pass 'Discord Voice readiness is an nft input'
 
 (
  PROFILE_FILE="$tmpdir/source-profile"
@@ -370,10 +346,12 @@ test_fakeip_direct_overlap
   render
   for chain in prerouting_policy mangle_output client_ipv6_egress; do
    [ "$chain:$POLICY_MODE" != client_ipv6_egress:core ] || continue
-   assert_file_contains "$out" "$chain ct direction reply return" "$POLICY_MODE/$chain reply guard"
+   guard='ct direction reply ct mark & 0x02000000 == 0 return'
+   [ "$chain" != mangle_output ] || guard='ct direction reply return'
+   assert_file_contains "$out" "$chain $guard" "$POLICY_MODE/$chain reply guard"
    assert_true "$POLICY_MODE/$chain reply guard before action" awk -v chain="$chain" '
     $5 != chain { next }
-    /ct direction reply return$/ { guarded = 1 }
+    /ct direction reply (ct mark & 0x02000000 == 0 )?return$/ { guarded = 1 }
     /meta mark set| reject/ && !guarded { exit 1 }
    ' "$out"
   done
@@ -480,6 +458,73 @@ add rule inet xraywrt dns_hijack iifname @source_ifaces udp dport 53 udp length 
  pass 'router DNS guard precedes redirect'
 )
 
+# Fail closed without the local route: every variant carries the guard in its own transaction.
+check_guard() {
+ local NFT_INTERCEPT_MARK="$1" POLICY_MODE DNS_MODE DIRECT_LISTENER ipv6_off expected
+ expected="add chain inet xraywrt postrouting_guard { type filter hook postrouting priority mangle; policy accept; }
+add rule inet xraywrt postrouting_guard meta mark & $1 == $1 oifname != \"lo\" counter drop
+add rule inet xraywrt postrouting_guard ip daddr 127.0.0.0/8 oifname != \"lo\" counter drop
+add rule inet xraywrt postrouting_guard ip6 daddr ::1 oifname != \"lo\" counter drop"
+ for POLICY_MODE in fake-ip core; do
+  for DNS_MODE in fake-ip redir-host; do
+   for DIRECT_LISTENER in 0 1; do
+    for ipv6_off in 0 1; do
+     render
+     nft_syntax_check "$out"
+     assert_eq "$expected" "$(grep ' postrouting_guard ' "$out")" "$POLICY_MODE/$DNS_MODE/direct=$DIRECT_LISTENER/ipv6_off=$ipv6_off guard"
+    done
+   done
+  done
+ done
+}
+(
+ printf '192.168.1.50\n' >"$DIRECT_SRC_LIST_FILE"
+ route_ipv6_enabled() { [ "$ipv6_off" = 0 ]; }
+ check_guard 0x08000000
+ check_guard 0x01000000
+ : >"$DIRECT_SRC_LIST_FILE"
+ pass 'marked and loopback packets leave only by lo in every variant'
+)
+
+# The core's packet to a client can open a conntrack entry in the reversed direction (LK-5):
+# the client's packets then count as replies and must still reach the policy.
+(
+ printf '192.168.1.50\n' >"$DIRECT_SRC_LIST_FILE"
+ route_ipv6_enabled() { [ "$ipv6_off" = 0 ]; }
+ BLOCK_CLIENT_IPV6=1 DISABLE_QUIC=1
+ echo 1 >"$tmpdir/proc/sys/net/netfilter/nf_conntrack_acct"
+ swapped='add rule inet xraywrt mangle_output oifname @source_ifaces ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | 0x02000000'
+ for POLICY_MODE in fake-ip core; do
+  for DNS_MODE in fake-ip redir-host; do
+   for DIRECT_LISTENER in 0 1; do
+    for DISCORD_VOICE in 0 1; do
+     for ipv6_off in 0 1; do
+      variant="$POLICY_MODE/$DNS_MODE/direct=$DIRECT_LISTENER/voice=$DISCORD_VOICE/ipv6_off=$ipv6_off"
+      render
+      # Before the return of the core's own packets.
+      assert_eq "$swapped" "$(grep '^add rule .* mangle_output ' "$out" | head -n 1)" "$variant marks a swapped entry first"
+      assert_eq 'add rule inet xraywrt prerouting_policy ct direction reply ct mark & 0x02000000 == 0 return' \
+       "$(grep '^add rule .* prerouting_policy ' "$out" | head -n 1)" "$variant only other replies skip the policy"
+      assert_eq 1 "$(grep -c 'ct direction reply return$' "$out")" "$variant plain reply return stays on output only"
+      assert_eq '' "$(grep 'ct mark set' "$out" | grep -v 'ct mark set ct mark | ')" "$variant keeps the other conntrack mark bits"
+     done
+    done
+   done
+  done
+ done
+ assert_eq 0 "$((NFT_SWAPPED_CT_MARK & NFT_DISCORD_VOICE_CT_MARK))" 'conntrack mark bits are separate'
+ : >"$DIRECT_SRC_LIST_FILE"
+ pass 'a swapped conntrack entry stays in the policy in every variant'
+)
+
+# A package upgrade keeps the table and its hash files: a new renderer must not be skipped.
+(
+ before="$(nft_input_hash)"
+ PKG_RELEASE=next
+ [ "$before" != "$(nft_input_hash)" ] || fail 'package release must change the nft input fingerprint'
+ pass 'nft fingerprint covers the package release'
+)
+
 # Resolve only the selected mode's list kinds, even with fake-IP DNS.
 (
  lists_resolve() { printf '%s\n' "$1" >>"$tmpdir/resolved-kinds"; }
@@ -508,6 +553,7 @@ add rule inet xraywrt dns_hijack iifname @source_ifaces udp dport 53 udp length 
   work="$tmpdir/golden-$POLICY_MODE"
   mkdir -p "$work"
   nft_render "$tmpdir/golden.nft" "$work"
+  nft_syntax_check "$tmpdir/golden.nft"
   grep '^add element inet xraywrt localv4 ' "$tmpdir/golden.nft" >"$tmpdir/localv4.nft"
   assert_file_contains "$tmpdir/localv4.nft" '192.88.99.0/24' '6to4 relay range bypassed'
   assert_file_not_contains "$tmpdir/localv4.nft" '198.18.0.0/15' 'benchmark range must not bypass fake-IP interception'
@@ -522,6 +568,7 @@ add rule inet xraywrt dns_hijack iifname @source_ifaces udp dport 53 udp length 
   work="$tmpdir/golden-fake-$POLICY_MODE"
   mkdir -p "$work"
   nft_render "$tmpdir/golden.nft" "$work"
+  nft_syntax_check "$tmpdir/golden.nft"
   [ -z "${UPDATE_GOLDEN:-}" ] || cp "$tmpdir/golden.nft" "$ROOT_DIR/tests/fixtures/nft/$POLICY_MODE-fakeip.nft"
   diff -u "$ROOT_DIR/tests/fixtures/nft/$POLICY_MODE-fakeip.nft" "$tmpdir/golden.nft"
   pass "$POLICY_MODE fake-IP ruleset unchanged"
@@ -569,13 +616,6 @@ assert_file_contains "$out" "ip6 daddr @direct_dst6 return" "v6 direct returns"
 assert_file_contains "$out" "add rule inet xraywrt prerouting_policy meta l4proto { tcp, udp } meta mark set meta mark | 0x08000000" "catch-all covers both families"
 assert_file_not_contains "$out" "meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set" "no IPv4-only catch-all"
 pass "core both families"
-
-if type -P nft >/dev/null 2>&1; then
-	command nft -c -f "$out"
-	pass "nft accepts ruleset"
-else
-	printf 'skip - nft syntax check (needs nft with kernel support)\n'
-fi
 
 # The router's own DHCP/DHCPv6 client must not be marked by the core catch-all.
 (
@@ -639,12 +679,6 @@ assert_file_contains "$out" 'add element inet xraywrt direct_src_mac { aa:bb:cc:
 a=$(grep -n 'prerouting_policy ether saddr @direct_src_mac goto direct_device_policy' "$out" | cut -d: -f1)
 b=$(grep -n 'prerouting_policy meta l4proto { tcp, udp } meta mark set' "$out" | cut -d: -f1)
 assert_true 'MAC return precedes catch-all' test "$a" -lt "$b"
-# Use the external binary: nft() above is an apply spy.
-if type -P nft >/dev/null 2>&1; then
- command nft -c -f "$out"
-else
- printf 'skip - nft not installed; real syntax check deferred to Task 24 VM\n'
-fi
 DNS_MODE=fake-ip
 render
 assert_file_contains "$out" 'ether saddr @direct_src_mac goto direct_device_policy' 'fake-IP handles direct MAC devices'
@@ -740,7 +774,7 @@ pass 'nft apply re-checks the stop request before loading'
 # List files of an earlier, failed render must not leak into the next ruleset.
 (
  mkdir -p "$PKG_TMP_DIR/nft"
- printf '9.9.9.9\n' >"$PKG_TMP_DIR/nft/dst.4"
+ printf '9.9.9.9\n' >"$PKG_TMP_DIR/nft/proxy_dst"
  POLICY_MODE=core
  nft() { cp "$2" "$tmpdir/stale.nft"; }
  nft_active() { return 1; }
@@ -771,6 +805,7 @@ pass 'fw4 include compares only existing files without stderr noise'
  for SOURCE_INTERFACES in '' $' \t\n '; do
   nft_fw4_input_apply
   assert_eq "meta mark & $NFT_INTERCEPT_MARK == $NFT_INTERCEPT_MARK accept" "$(cat "$FW4_INPUT_INCLUDE")" 'empty interfaces emit only the mark accept'
+  fw4_include_syntax_check
  done
  rm -f "$FW4_INPUT_INCLUDE"
 )
@@ -798,6 +833,7 @@ pass 'fw4 include omits DNS rule for empty or whitespace-only interfaces'
  expected="meta mark & $NFT_INTERCEPT_MARK == $NFT_INTERCEPT_MARK accept
 iifname { \"br-guest\", \"br-iot\" } meta l4proto {tcp,udp} th dport 53 ct status dnat accept"
  assert_eq "$expected" "$(cat "$FW4_INPUT_INCLUDE" 2>/dev/null || :)" 'fw4 include uses intercept mark, source interfaces and DNS port'
+ fw4_include_syntax_check
  assert_eq reload "$(cat "$tmpdir/fw4.calls")" 'changed include reloads fw4 once'
  touch -d '2024-01-01 00:00:00' "$FW4_INPUT_INCLUDE"
  before="$(stat -c '%i:%Y' "$FW4_INPUT_INCLUDE")"
@@ -842,21 +878,9 @@ iifname { \"br-guest\", \"br-iot\" } meta l4proto {tcp,udp} th dport 53 ct statu
  assert_false 'cleanup removes include despite reload failure' test -e "$FW4_INPUT_INCLUDE"
  assert_file_contains "$tmpdir/fw4.warnings" 'Failed to reload firewall4 input rules: reload rejected: test reason' 'cleanup warning carries first stderr line'
  assert_file_not_contains "$tmpdir/fw4.warnings" 'second error line' 'cleanup warning omits later stderr lines'
- rm -f "$NFT_APPLIED_FILE" "$NFT_APPLIED_FILE.inputs"
+ rm -f "$NFT_APPLIED_FILE"
 )
 pass 'fw4 input include is dynamic, change-only and nonfatal on write or reload failure'
-
-# Duplicate interface names must not reach the include.
-(
- fw4() { :; }
- nft() { :; }
- SOURCE_INTERFACES='br-a br-b br-a'
- rm -f "$FW4_INPUT_INCLUDE"
- nft_fw4_input_apply
- assert_file_contains "$FW4_INPUT_INCLUDE" 'iifname { "br-a", "br-b" }' 'include lists each interface once'
- rm -f "$FW4_INPUT_INCLUDE"
-)
-pass 'fw4 include dedupes interface names'
 
 # A stopped firewall is not reloaded, but the include is still published for fw4 start.
 (
@@ -873,3 +897,86 @@ pass 'fw4 include dedupes interface names'
  assert_false 'cleanup does not reload a stopped fw4' test -e "$tmpdir/stopped-fw4.calls"
 )
 pass 'stopped fw4 is not reloaded by apply or cleanup'
+[ -z "$nft_bin" ] || pass 'nft accepts the rulesets from render(), the golden rulesets and the fw4 input include'
+
+# Old direct DNS flows and offloaded flows miss new rules until their conntrack entry is deleted.
+(
+ ROUTE_PROC_ROOT="$tmpdir/ct-proc"
+ mkdir -p "$ROUTE_PROC_ROOT/net"
+ ct="$ROUTE_PROC_ROOT/net/nf_conntrack"
+ # /proc prints IPv6 in full, `ip` prints it short.
+ own4='    inet 192.168.1.1/24 brd 192.168.1.255 scope global br-lan'
+ ip() { [ -n "$own4" ] && echo "$own4"; }
+ echo 'fd000000000000000000000000000001 02 40 00 80   br-lan' >"$ROUTE_PROC_ROOT/net/if_inet6"
+ cat >"$ct" <<'CT'
+ipv4     2 udp      17 50 src=192.168.1.50 dst=8.8.8.8 sport=40000 dport=53 packets=1 bytes=60 src=8.8.8.8 dst=10.0.0.2 sport=53 dport=40000 packets=1 bytes=60 mark=0 zone=0 use=2
+ipv4     2 udp      17 50 src=192.168.1.51 dst=8.8.8.8 sport=40001 dport=53 packets=1 bytes=60 src=8.8.8.8 dst=10.0.0.2 sport=53 dport=40001 packets=1 bytes=60 mark=0 zone=0 use=2
+ipv4     2 udp      17 50 src=192.168.1.50 dst=192.168.1.1 sport=40002 dport=53 src=192.168.1.1 dst=192.168.1.50 sport=53 dport=40002 mark=0 use=2
+ipv4     2 tcp      6 7000 ESTABLISHED src=192.168.1.50 dst=192.168.1.1 sport=50000 dport=22 src=192.168.1.1 dst=192.168.1.50 sport=22 dport=50000 [ASSURED] mark=0 use=2
+ipv4     2 tcp      6 7000 ESTABLISHED src=192.168.1.50 dst=9.9.9.9 sport=50001 dport=53 src=9.9.9.9 dst=10.0.0.2 sport=53 dport=50001 [ASSURED] mark=0 use=2
+ipv4     2 udp      17 50 src=192.168.1.1 dst=192.168.1.60 sport=53 dport=5353 src=192.168.1.60 dst=192.168.1.1 sport=5353 dport=53 mark=0 use=2
+ipv6     10 udp      17 50 src=fd00:0000:0000:0000:0000:0000:0000:0050 dst=2001:4860:4860:0000:0000:0000:0000:8888 sport=40000 dport=53 src=2001:4860:4860:0000:0000:0000:0000:8888 dst=fd00:0000:0000:0000:0000:0000:0000:0050 sport=53 dport=40000 mark=0 use=2
+ipv6     10 udp      17 50 src=fd00:0000:0000:0000:0000:0000:0000:0050 dst=fd00:0000:0000:0000:0000:0000:0000:0001 sport=40000 dport=53 src=fd00:0000:0000:0000:0000:0000:0000:0001 dst=fd00:0000:0000:0000:0000:0000:0000:0050 sport=53 dport=40000 mark=0 use=2
+ipv4     2 tcp      6 src=192.168.1.50 dst=203.0.113.1 sport=50002 dport=443 packets=9 bytes=900 src=203.0.113.1 dst=10.0.0.2 sport=443 dport=50002 packets=9 bytes=900 [OFFLOAD] mark=0 zone=0 use=3
+ipv4     2 udp      17 src=192.168.1.50 dst=203.0.113.2 sport=50003 dport=443 packets=9 bytes=900 src=203.0.113.2 dst=10.0.0.2 sport=443 dport=50003 packets=9 bytes=900 [HW_OFFLOAD] mark=0 zone=0 use=3
+ipv4     2 tcp      6 7000 ESTABLISHED src=192.168.1.50 dst=203.0.113.3 sport=50004 dport=443 src=203.0.113.3 dst=10.0.0.2 sport=443 dport=50004 [ASSURED] mark=0 use=2
+ipv4     2 tcp      6 src=203.0.113.4 dst=192.168.1.1 sport=50005 dport=8443 src=192.168.1.60 dst=203.0.113.4 sport=443 dport=50005 [OFFLOAD] mark=0 use=3
+ipv6     10 tcp      6 src=fd00:0000:0000:0000:0000:0000:0000:0050 dst=2001:0db8:0000:0000:0000:0000:0000:0001 sport=50006 dport=443 src=2001:0db8:0000:0000:0000:0000:0000:0001 dst=fd00:0000:0000:0000:0000:0000:0000:0050 sport=443 dport=50006 [OFFLOAD] mark=0 use=3
+CT
+ cp "$ct" "$tmpdir/ct-table"
+ # A plain file keeps every write, unlike /proc: only the added lines count.
+ nft_flows_clear
+ assert_eq $'2001:0db8:0000:0000:0000:0000:0000:0001\n2001:4860:4860:0000:0000:0000:0000:8888\n203.0.113.1\n203.0.113.2\n8.8.8.8\n9.9.9.9' \
+  "$(tail -n +"$(($(wc -l <"$tmpdir/ct-table") + 1))" "$ct" | sort)" 'foreign resolvers and offloaded destinations once, no own address, no client, no plain flow'
+ # Without its own addresses the router cannot tell SSH and LuCI clients apart.
+ cp "$tmpdir/ct-table" "$ct"
+ own4=""
+ nft_flows_clear
+ assert_eq "$(cat "$tmpdir/ct-table")" "$(cat "$ct")" 'unknown own addresses: nothing is cleared'
+ own4='    inet 192.168.1.1/24'
+ # The kernel refuses the write: one attempt, no error.
+ (
+  ip() { printf '%s\n' "$own4"; }
+  echo() { printf 'try\n' >>"$tmpdir/ct-tries"; return 1; }
+  nft_flows_clear
+ ) || fail 'a refused write is no error'
+ assert_eq try "$(cat "$tmpdir/ct-tries")" 'stops at the first refused write'
+ rm "$ct"
+ assert_true 'no conntrack table' nft_flows_clear
+ assert_false 'a missing table is not created' test -e "$ct"
+ mkdir "$ct"
+ assert_eq '' "$(nft_flows_clear 2>&1)" 'an unusable table is silent'
+ assert_true 'an unusable table is no error' nft_flows_clear
+ rmdir "$ct"
+ # Time on a busy router's table.
+ awk 'BEGIN { for (i = 0; i < 10000; i++) printf "ipv4     2 udp      17 50 src=192.168.1.%d dst=10.%d.%d.8 sport=%d dport=%d packets=1 bytes=60 src=8.8.8.8 dst=10.0.0.2 sport=53 dport=%d packets=1 bytes=60 mark=0 zone=0 use=2\n", i % 250, i % 7, i % 5, i, (i % 10 ? 443 : 53), i }' >"$ct"
+ t0="$(date +%s%N)"
+ nft_flows_clear
+ echo "10000 conntrack lines: $((($(date +%s%N) - t0) / 1000000)) ms"
+ awk 'BEGIN { for (i = 0; i < 1000; i++) printf "ipv4     2 tcp      6 src=192.168.1.50 dst=203.0.%d.%d sport=%d dport=443 src=203.0.113.1 dst=10.0.0.2 sport=443 dport=%d [OFFLOAD] mark=0 use=3\n", i % 300 / 250, i % 300 % 250, i, i }' >"$ct"
+ t0="$(date +%s%N)"
+ nft_flows_clear
+ echo "1000 offloaded flows, 300 addresses: $((($(date +%s%N) - t0) / 1000000)) ms"
+ assert_eq 1300 "$(wc -l <"$ct" | tr -d ' ')" 'each offloaded destination once'
+)
+pass 'old direct DNS flows and offloaded flows are cleared by address'
+
+# Only a really loaded ruleset clears flows, once its rules are active.
+(
+ events="$tmpdir/clear.events" content=first load=0
+ rm -f "$NFT_APPLIED_FILE"
+ nft_input_hash() { echo "$content"; }
+ nft_render() { : >"$1"; }
+ nft_active() { return 0; }
+ nft() { [ "$1" != -f ] || { echo load >>"$events"; return "$load"; }; }
+ fw4() { :; }
+ nft_flows_clear() { echo clear >>"$events"; }
+ nft_apply
+ nft_apply
+ assert_eq $'load\nclear' "$(cat "$events")" 'cleared after a load, not after an unchanged apply'
+ content=second load=1
+ assert_false 'refused ruleset' nft_apply 2>/dev/null
+ assert_eq $'load\nclear\nload' "$(cat "$events")" 'a failed load clears nothing'
+ rm -f "$NFT_APPLIED_FILE"
+)
+pass 'flows are cleared only after a real load'

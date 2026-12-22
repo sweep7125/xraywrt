@@ -87,7 +87,7 @@ echo " OK"
 # xraywrt-core package, which core-update --file must not replace).
 if [ "${XRAY_TEST_CORE:-}" = installed ]; then
   echo "[smoke] Using the installed core (XRAY_TEST_CORE=installed)..."
-  VM "/usr/bin/xraywrt core-version-json" | tee "${LOG_DIR}/core-version.json" | grep -q '"installed":true' || fail "no installed core"
+  VM "/usr/bin/xraywrt status-json" | tee "${LOG_DIR}/core-version.json" | grep -q '"core_installed":true' || fail "no installed core"
 else
   CORE_APK="${DIST_DIR}/xraywrt-core_0.30.0-r1_x86_64.apk"
   [ -f "$CORE_APK" ] || fail "build the XrayWRT core 0.30.0-r1 x86_64 VM package first"

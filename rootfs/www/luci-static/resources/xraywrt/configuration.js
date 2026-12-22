@@ -42,10 +42,9 @@ function codeArea(content, options) {
 
 function renderEditor(sub) {
 	const readOnly = api.readOnly();
-	const apply = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-apply' }, text(_('Save config')));
-	const validate = E('button', { class: 'cbi-button', type: 'button' }, text(_('Validate')));
-	// Xray's own answer to Validate; announced, kept until the next check.
+	// Xray's own answer to Validate; announced, kept until the text is edited.
 	const checkResult = E('div', { 'aria-live': 'polite' });
+	let edits = 0;
 	// The config (up to 8 MiB) loads on the first opening of the editor.
 	const editorBody = E('div', {});
 	const editor = E('div', {}, [
@@ -61,35 +60,36 @@ function renderEditor(sub) {
 			e.returnValue = '';
 		}
 	};
-	if (typeof window !== 'undefined' && window.addEventListener)
-		window.addEventListener('beforeunload', onBeforeUnload);
-	const dropGuard = () => {
-		if (typeof window !== 'undefined' && window.removeEventListener)
-			window.removeEventListener('beforeunload', onBeforeUnload);
-	};
+	window.addEventListener('beforeunload', onBeforeUnload);
+	const dropGuard = () => window.removeEventListener('beforeunload', onBeforeUnload);
 	const uploadEdited = async () => {
 		if (new Blob([configArea.value]).size > CONFIG_MAX_BYTES)
 			throw new Error(_('The configuration is larger than 8 MiB.'));
 		return api.upload('xraywrt-config', configArea.value);
 	};
-	apply.addEventListener('click', () => api.busy(apply, async () => {
+	const apply = api.jobButton(_('Save configuration'), 'cbi-button-apply', async () => {
 		if (configArea.value === original)
 			return api.notify(configNotice('unchanged'));
 		const res = await api.job('save-config', await uploadEdited());
 		dropGuard();
 		api.reloadResult(res, configNotice(res.action));
-	}));
+	});
 	// config-check tests the edited config; missing geodata may be installed.
-	validate.addEventListener('click', () => api.busy(validate, async () => {
+	const validate = api.jobButton(_('Validate'), '', async () => {
 		checkResult.replaceChildren(E('p', { class: 'spinning' }, text(_('Checking…'))));
+		const checked = edits;
 		let res;
 		try {
 			res = await api.configCheck(await uploadEdited());
+			if (!res)
+				throw new Error(_('The check gave no result. Try again.'));
 		}
 		catch (e) {
 			checkResult.replaceChildren();
 			throw e;
 		}
+		if (checked !== edits)
+			return checkResult.replaceChildren(E('p', { class: 'mw-muted' }, text(_('The text was changed during the check. Press Validate again.'))));
 		const output = api.coreError(res.output || '');
 		checkResult.replaceChildren(res.ok
 			? E('div', { class: 'alert-message success' }, text(_('The configuration is valid: Xray accepts it.')))
@@ -97,21 +97,12 @@ function renderEditor(sub) {
 				E('p', text(api.errorText(res.error || _('The configuration is invalid.')))),
 				...(output ? [ E('pre', { class: 'mw-log' }, text(output)) ] : [])
 			]));
-	}));
-
-	const restore = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null,
-		class: 'cbi-button cbi-button-reset' }, text(_('Restore previous config')));
-	restore.addEventListener('click', async () => {
-		if (restore.disabled || api.jobRunning)
-			return;
-		if (!await api.confirm(_('Restore previous config'), _('Restore the previous config?'), _('Restore previous config'), { danger: true }))
-			return;
-		return api.busy(restore, async () => {
-			const res = await api.job('restore-config');
-			dropGuard();
-			api.reloadResult(res, configNotice(res.action));
-		});
 	});
+	const restore = api.jobButton(_('Restore previous configuration'), 'cbi-button-reset', async () => {
+		const res = await api.job('restore-config');
+		dropGuard();
+		api.reloadResult(res, configNotice(res.action));
+	}, () => api.confirm(_('Restore previous configuration'), _('Restore the previous configuration?'), _('Restore previous configuration'), { danger: true }));
 	const restoreNote = E('div', { class: 'cbi-value-description' },
 		text(_('Automatic updates will replace the restored configuration again.')));
 	// A locked interval updates even when the user chose Never.
@@ -123,12 +114,13 @@ function renderEditor(sub) {
 		loading = readConfig('read-config').then(config => {
 			const [ widget, area ] = codeArea(prettyIfSafe(config.content), { id: 'mw-config' });
 			configArea = area;
+			area.addEventListener('input', () => { edits++; checkResult.replaceChildren(); });
 			// The textarea normalises CRLF; compare against what it holds, not the stored bytes.
 			original = configArea.value;
 			editorBody.replaceChildren(
 				E('label', { class: 'cbi-value-title mw-label', for: 'widget.mw-config' }, text(_('config.json'))),
 				widget,
-				...(readOnly ? [] : [ E('p', { class: 'cbi-value-description' }, text(_('Use “Save config” to apply editor changes.'))),
+				...(readOnly ? [] : [ E('p', { class: 'cbi-value-description' }, text(_('Use “Save configuration” to apply editor changes.'))),
 					E('div', { class: 'mw-row' }, [ validate, apply, ...(sub.config_backup ? [ restore ] : []) ]), checkResult ]),
 				...(sub.config_backup && !readOnly ? [ restoreNote ] : []));
 		}).catch(e => {
@@ -164,15 +156,9 @@ return baseclass.extend({
 			// Read-only: what Xray actually runs with, re-read on every opening.
 			// The backend hides secrets (spec 15).
 			const runtime = E('div', {});
-			let runtimeRequest = 0;
 			const openRuntime = () => {
-				// Only the latest opening may fill the view.
-				const request = ++runtimeRequest;
 				loadingState(runtime);
 				readConfig('runtime-config').then(config => {
-					if (request !== runtimeRequest)
-						return;
-					runtime.removeAttribute('aria-busy');
 					const [ widget, area ] = codeArea(config.content, { id: 'mw-runtime', readonly: true });
 					area.setAttribute('aria-label', _('Configuration passed to Xray'));
 					runtime.replaceChildren(
@@ -180,11 +166,8 @@ return baseclass.extend({
 						...(config.generated === true ? [ E('p', { class: 'mw-muted' }, text(_('XrayWRT is not running; this is what it would pass at start.'))) ] : []),
 						widget);
 				}).catch(e => {
-					if (request !== runtimeRequest)
-						return;
-					runtime.removeAttribute('aria-busy');
 					runtime.replaceChildren(api.loadError(e, openRuntime, _('Cannot load the configuration: %s')));
-				});
+				}).finally(() => runtime.removeAttribute('aria-busy'));
 			};
 
 			return api.toggle(_('Running Xray configuration'), _('Hide running config'), runtime, openRuntime);
@@ -193,33 +176,10 @@ return baseclass.extend({
 		// Saved subscriptions; without any, the page is the first-link form. The backend keeps an active
 		// subscription exactly while the list is not empty, so sub.url is set only together with items.
 		const items = Array.isArray(sub.subscriptions) ? sub.subscriptions : [];
-		// type=text: some themes (openwrt-2020) style only text inputs.
-		const url = E('input', { id: 'mw-url', type: 'text', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
-			class: 'cbi-input-text', style: 'width: 100%', placeholder: 'https://provider.example/sub/…' });
-		const urlForm = E('form', { action: '', style: 'width: 100%' }, [ url ]);
-		urlForm.addEventListener('submit', e => {
-			e.preventDefault();
-			if (!readOnly)
-				connect.click();
+		const update = api.jobButton(_('Update the subscription in use'), 'cbi-button-action important', async () => {
+			const res = await api.job('update-subscription');
+			api.reloadResult(res, api.actionNotice(res.action));
 		});
-		const connect = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-save' }, text(_('Connect')));
-		const update = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-action important' }, text(_('Update now')));
-		// The same job as Connect on Home (download, check, enable and start).
-		connect.addEventListener('click', () => connect.disabled || api.jobRunning ? null
-			: api.busy(connect, () => api.connect(url.value.trim())));
-		update.addEventListener('click', () => update.disabled || api.jobRunning ? null
-			: api.busy(update, async () => {
-				const res = await api.job('update-subscription');
-				api.reloadResult(res, api.actionNotice(res.action));
-			}));
-
-
-		// A row's job; the page reloads with its notice.
-		const rowButton = (label, cls, run) => {
-			const button = E('button', { 'data-mw-job': '', type: 'button', disabled: api.jobRunning || null, class: 'cbi-button ' + cls }, text(label));
-			button.addEventListener('click', () => button.disabled || api.jobRunning ? null : run(button));
-			return button;
-		};
 		const labels = [ _('Name'), _('Status'), _('Data used'), _('Subscription expiry'), _('Updated') ];
 		if (!readOnly) labels.push(_('Actions'));
 		const subscriptionRow = item => {
@@ -227,19 +187,17 @@ return baseclass.extend({
 			const [ traffic, expires ] = api.subscriptionTexts(data);
 			const actions = [];
 			if (!item.active)
-				actions.push(rowButton(_('Use'), 'cbi-button-action', button => api.busy(button, async () => {
+				actions.push(api.jobButton(_('Use'), 'cbi-button-action', async () => {
 					const res = await api.job('use-subscription', item.id);
 					api.reloadResult(res, _('Subscription "%s" is now in use.').format(item.name));
-				})));
-			if (!item.active || items.length === 1)
-				actions.push(rowButton(_('Delete'), 'cbi-button-remove', async button => {
-					if (!await api.confirm(_('Delete the subscription?'), _('"%s" is removed from the router with its saved configuration and rule databases.').format(item.name), _('Delete'), { danger: true }))
-						return;
-					return api.busy(button, async () => {
-						const res = await api.job('delete-subscription', item.id);
-						api.reloadResult(res, _('Subscription deleted.'));
-					});
 				}));
+			if (!item.active || items.length === 1)
+				actions.push(api.jobButton(_('Delete'), 'cbi-button-remove', async () => {
+					const res = await api.job('delete-subscription', item.id);
+					api.reloadResult(res, _('Subscription deleted.'));
+				}, () => api.confirm(_('Delete the subscription?'), (items.length === 1
+					? _('“%s” is the only subscription. After you delete it, the VPN stops working and all traffic goes direct. The subscription settings, its configuration and rule databases are deleted too. To get the VPN back you will need a subscription link.')
+					: _('"%s" is removed from the router with its saved configuration and rule databases.')).format(item.name), _('Delete'), { danger: true })));
 			const values = [ item.name, item.active ? _('In use') : '', traffic, expires, item.updated ? api.formatDate(item.updated) : '—' ];
 			const cells = values.map((value, i) => E('td', { class: 'td', 'data-title': value ? labels[i] : null }, text(value)));
 			if (!readOnly)
@@ -247,44 +205,27 @@ return baseclass.extend({
 			return E('tr', { class: 'tr' }, cells);
 		};
 		const subscriptionTable = api.dataTable(labels, E('tbody', { class: 'tbody' }, items.map(subscriptionRow)));
-		const addUrl = E('input', { id: 'mw-add-url', type: 'text', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
-			class: 'cbi-input-text', style: 'width: 100%', placeholder: 'https://provider.example/sub/…' });
-		const addButton = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-add' }, text(_('Add')));
-		const addForm = E('form', { action: '', style: 'width: 100%' }, [ addUrl ]);
-		addForm.addEventListener('submit', e => {
-			e.preventDefault();
-			if (!readOnly)
-				addButton.click();
-		});
-		addButton.addEventListener('click', () => {
-			if (addButton.disabled || api.jobRunning)
-				return;
-			return api.busy(addButton, async () => {
-				const link = addUrl.value.trim();
-				if (!link)
-					throw new Error(_('Enter the subscription link.'));
-				const res = await api.job('add-subscription', link);
-				api.reloadResult(res, res.action === 'exists' ? _('This subscription is already in the list.')
-					: res.action === 'added' ? _('Subscription added. Press "Use" to switch to it.') : api.actionNotice(res.action));
-			});
-		});
-
-
-		return E('div', { class: 'mw-page' }, [
-			api.style(),
-
-			E('div', { class: 'cbi-section' }, [
-				...(items.length ? [ subscriptionTable,
-					...(readOnly ? [] : [ E('div', { class: 'cbi-value' }, [
-						E('label', { class: 'cbi-value-title', for: 'mw-add-url' }, text(_('Subscription link'))),
-						E('div', { class: 'cbi-value-field' }, [ addForm, E('div', { class: 'mw-row' }, [ addButton ]) ])
-					]) ]) ] : [ E('div', { class: 'cbi-value' }, [
-					E('label', { class: 'cbi-value-title', for: 'mw-url' }, text(_('Subscription link'))),
-					E('div', { class: 'cbi-value-field' }, [ urlForm,
-						E('div', { class: 'cbi-value-description' }, text(_('Subscription link. Not needed if you use your own configuration.'))) ])
-				]) ]),
-				...(readOnly ? [] : [ E('div', { class: 'mw-row' }, items.length ? [ update ] : [ connect ]) ])
-			])
+		const linkRow = (id, form, ...note) => E('div', { class: 'cbi-value' }, [
+			E('label', { class: 'cbi-value-title', for: id }, text(_('Subscription link'))),
+			E('div', { class: 'cbi-value-field' }, [ form, ...note ])
 		]);
+		const add = async link => {
+			if (!link)
+				throw new Error(_('Enter the subscription link.'));
+			const res = await api.job('add-subscription', link);
+			api.reloadResult(res, res.action === 'exists' ? _('This subscription is already in the list.')
+				: res.action === 'added' ? _('Subscription added. Press "Use" to switch to it.') : api.actionNotice(res.action));
+		};
+		const content = items.length ? [ subscriptionTable ] : [];
+		if (!readOnly && items.length > 1)
+			content.push(E('p', { class: 'cbi-value-description' }, text(_('To delete the subscription in use, switch to another one first.'))));
+		if (!readOnly && items.length)
+			content.push(E('div', { class: 'mw-row' }, [ update ]), linkRow('mw-add-url', api.linkForm('mw-add-url', _('Add'), 'cbi-button-add', add)));
+		// The same job as Connect on Home (download, check, enable and start).
+		else if (!readOnly)
+			content.push(linkRow('mw-url', api.linkForm('mw-url', _('Connect'), 'cbi-button-save', link => api.connect(link)),
+				E('div', { class: 'cbi-value-description' }, text(_('Paste the subscription link from your VPN provider. It starts with https://. vless:// links do not work: ask the provider for an Xray subscription in JSON format. The VPN turns on by itself. The link is not needed if you use your own configuration.')))));
+
+		return E('div', { class: 'mw-page' }, [ api.style(), E('div', { class: 'cbi-section' }, content) ]);
 	}
 });

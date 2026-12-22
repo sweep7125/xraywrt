@@ -56,7 +56,7 @@ assert_file_contains "$tmpdir/postinst.expanded" 'pgrep -f "$SUPERVISOR_PATTERN"
 		! echo "$line" | grep -Eq "$SUPERVISOR_PATTERN" || fail "supervisor pattern must not match: $line"
 	done
 	for f in Makefile core/Makefile; do
-		! grep -n 'pgrep -f "/usr/bin/xraywrt run-service"' "$ROOT_DIR/$f" || fail "$f uses an unanchored supervisor pgrep"
+		assert_true "$f uses an unanchored supervisor pgrep" absent -n 'pgrep -f "/usr/bin/xraywrt run-service"' "$ROOT_DIR/$f"
 	done
 ) || exit 1
 pass "list files consistent and postinst constants sourced"
@@ -312,7 +312,7 @@ assert_file_contains "$live_config" "new-config" "postinst should restore change
 # preinst makes that start a no-op (start_service consumes the marker), postinst decides.
 rm -f "$skip_start"
 IPKG_INSTROOT="" "$preinst_path"
-[[ -e "$skip_start" ]] || fail "preinst should skip the default postinst start"
+assert_eq "$$" "$(cat "$skip_start")" "preinst should skip the default postinst start of the apk that runs it"
 rm -f "$skip_start"
 IPKG_INSTROOT="" "$script_path"
 [[ ! -e "$skip_start" ]] || fail "postinst should clear the skip marker"
@@ -358,12 +358,16 @@ assert_false 'prerm falls back to the shipped include path without constants.sh'
 printf 'FW4_INPUT_INCLUDE="%s"\n' "$fw4_include" >"$prerm_constants"
 pass 'prerm reads the fw4 include path from constants.sh with a fallback'
 
-# A stale was-running marker from an earlier run is dropped by preinst.
+# A failed upgrade can leave no supervisor: its was-running marker counts for the retry,
+# but not for a fresh install (uninstall has removed the user's stop file).
 : >"$was_running_marker"
-touch -d '2024-01-01 00:00:00' "$was_running_marker"
+printf 'P:luci-app-xraywrt\nV:1\n' >"$tmpdir/apk-installed"
 PATH="$tmpdir/bin-stopped:$PATH" IPKG_INSTROOT="" "$preinst_path"
-[[ ! -e "$was_running_marker" ]] || fail "preinst should drop a stale was-running marker"
-pass "preinst drops a stale was-running marker"
+[[ -e "$was_running_marker" ]] || fail "preinst should keep the was-running marker of a failed upgrade"
+rm -f "$tmpdir/apk-installed"
+PATH="$tmpdir/bin-stopped:$PATH" IPKG_INSTROOT="" "$preinst_path"
+[[ ! -e "$was_running_marker" ]] || fail "a fresh install should drop a stale was-running marker"
+pass "was-running marker survives a failed upgrade only"
 
 # The package hooks are apk-only: no opkg path is left in the Makefile.
 assert_eq 0 "$(grep -ciE 'opkg|PKG_UPGRADE' "$ROOT_DIR/Makefile" || true)" "Makefile hooks have no opkg code"
@@ -409,7 +413,7 @@ for prefix in $upload_prefixes; do
 	assert_eq '["write"]' "$(jq -c --arg p "/tmp/$prefix.*" '."luci-app-xraywrt".write.file[$p]' "$acl_file")" "ACL allows LuCI upload $prefix"
 	case "$prefix" in
 	# geodata-update --file has its own /tmp check (spec 10).
-	xraywrt-geodata) grep -qF 'upload_path_allowed /tmp/ "$2"' "$ROOT_DIR/rootfs/usr/lib/xraywrt/geodata.sh" ;;
+	xraywrt-geodata) grep -rqF 'upload_path_allowed /tmp/ "$2"' "$ROOT_DIR/rootfs/usr/lib/xraywrt" ;;
 	*) grep -rqF "upload_path_allowed /tmp/$prefix. " "$ROOT_DIR/rootfs/usr/lib/xraywrt" ;;
 	esac || fail "backend accepts LuCI upload $prefix"
 done
@@ -435,11 +439,6 @@ assert_eq "null" "$(jq -c '."luci-app-xraywrt".write.file["/opt/xraywrt/lst/alwa
 assert_eq "null" "$(jq -c '."luci-app-xraywrt".write.file["/opt/xraywrt/lst/direct_dst.txt"] // null' "$acl_file")" "ACL should not allow direct policy list writes from LuCI"
 assert_eq '["write"]' "$(jq -c '."luci-app-xraywrt".write.file["/tmp/xraywrt-policy-list.*"]' "$acl_file")" "ACL should allow only temp policy list staging from LuCI"
 
-assert_file_contains "$ROOT_DIR/Makefile" "\$(1)/lib/upgrade/keep.d" "package should install sysupgrade keep directory"
-assert_file_contains "$ROOT_DIR/Makefile" './rootfs/usr/bin/xraywrt-read' "package should install read-only backend wrapper"
-assert_file_contains "$ROOT_DIR/Makefile" './rootfs/lib/upgrade/keep.d/xraywrt' "package should install XrayWRT sysupgrade keep list"
-assert_file_contains "$ROOT_DIR/Makefile" './rootfs/www/luci-static/resources/view/xraywrt/*' "package should install LuCI view assets on upgrade"
-assert_file_contains "$ROOT_DIR/Makefile" './rootfs/www/luci-static/resources/xraywrt/*' "package should install LuCI helper assets on upgrade"
 # The install step puts the package version into every LuCI resource path: no browser cache entry of
 # another version can serve it. Every menu view and every require must resolve to an installed file.
 install_root="$tmpdir/install-root"
@@ -458,6 +457,11 @@ assert_eq "$(ls "$src/xraywrt")" "$(ls "$res/$luci_token")" 'every library file 
 assert_eq "$(cat "$src"/view/xraywrt/*.js "$src"/xraywrt/*.js | grep -c "^'require xraywrt\.")" \
 	"$(cat "$res/view/$luci_token"/*.js "$res/$luci_token"/*.js | grep -c "^'require $luci_token\.")" 'every require rewritten'
 if grep -rn "^'require xraywrt\." "$res"; then fail 'require left unrewritten'; fi
+assert_eq "$(ls "$XRAYWRT_LIB_DIR")" "$(ls "$install_root/usr/lib/xraywrt")" 'every runtime module installed'
+for command in xraywrt xraywrt-read xraywrt-json; do
+	assert_true "$command installed" test -x "$install_root/usr/bin/$command"
+done
+assert_true 'sysupgrade keep list installed' cmp -s "$keep_file" "$install_root/lib/upgrade/keep.d/xraywrt"
 # The pages compare this with the backend's version-release (job-status .app) and reload once on a mismatch.
 app_version="$(sed -n 's/^PKG_VERSION:=//p' "$ROOT_DIR/Makefile")-r$(sed -n 's/^PKG_RELEASE:=//p' "$ROOT_DIR/Makefile")"
 assert_eq "const APP_VERSION = 'dev';" "$(grep '^const APP_VERSION = ' "$src/xraywrt/api.js")" 'source api.js keeps the version placeholder'
@@ -477,7 +481,6 @@ pass 'built package: versioned LuCI resource paths'
 assert_file_contains "$ROOT_DIR/Makefile" 'rm -f /tmp/luci-indexcache' "postinst should clear LuCI index cache after upgrade"
 assert_file_contains "$ROOT_DIR/Makefile" 'rm -rf /tmp/luci-modulecache' "postinst should clear LuCI module cache after upgrade"
 assert_file_contains "$tmpdir/conffiles" '/opt/xraywrt/lst/direct_dst.txt' "package conffiles should include direct destination list"
-assert_file_contains "$ROOT_DIR/Makefile" './rootfs/opt/xraywrt/lst/$$$$list.txt' "package should install direct destination list"
 assert_file_contains "$ROOT_DIR/Makefile" 'restore_xraywrt_backup_file $(PKG_CONFIG_BACKUP_FILE) /opt/xraywrt/config.json || exit 1' "postinst should fail if saved config cannot be restored"
 assert_file_contains "$ROOT_DIR/Makefile" 'restore_xraywrt_backup_file $(PKG_POLICY_LIST_BACKUP_DIR)/$$list.txt /opt/xraywrt/lst/$$list.txt || exit 1' "postinst should fail if saved policy lists cannot be restored"
 render_package_define postrm >"$tmpdir/postrm.expanded"
@@ -519,7 +522,7 @@ assert_file_not_contains "$ROOT_DIR/rootfs/etc/config/xraywrt" "policy_remote_up
 assert_file_not_contains "$ROOT_DIR/rootfs/etc/config/xraywrt" "route_table_id" "default UCI config should keep route table selection automatic"
 assert_file_not_contains "$ROOT_DIR/rootfs/etc/config/xraywrt" "route_rule_priority" "default UCI config should keep route rule selection automatic"
 assert_file_contains "$keep_file" "/etc/config/xraywrt" "sysupgrade keep list should preserve UCI config"
-assert_false "sysupgrade excludes the persistent state directory" grep -qxF /etc/xraywrt "$keep_file"
+assert_true "sysupgrade excludes the persistent state directory" absent -qxF /etc/xraywrt "$keep_file"
 for file in hwid subscription.json core.json; do
  assert_true "sysupgrade preserves $file" grep -qxF "/etc/xraywrt/$file" "$keep_file"
 done
@@ -543,25 +546,122 @@ XRAYWRT_CLI="$tmpdir/xraywrt"
 procd_open_instance() { printf 'procd:open\n' >>"$hook_log"; }
 procd_set_param() { :; }
 procd_close_instance() { :; }
-: >"$skip_start"
+WAS_RUNNING_FILE="$was_running_marker"
+rm -f "$skip_start"
 : >"$hook_log"
 start_service
-[[ ! -e "$skip_start" ]] || fail "start_service should consume the skip marker"
-assert_file_not_contains "$hook_log" "xraywrt:prepare" "skipped start should not prepare"
-: >"$skip_start"
-touch -d '2024-01-01 00:00:00' "$skip_start"
-start_service
-assert_file_contains "$hook_log" "xraywrt:prepare" "a stale marker (failed install) must not block Start"
-[[ ! -e "$skip_start" ]] || fail "stale marker removed"
-: >"$hook_log"
-start_service
-assert_file_contains "$hook_log" "xraywrt:prepare" "next start should run normally"
-assert_file_contains "$hook_log" "procd:open" "next start should launch the service"
-pass "default postinst start skipped once"
+assert_file_contains "$hook_log" "procd:open" "start without a marker should launch the service"
+pass "start without a skip marker"
+
+# An old supervisor (0.1.10, 0.2.0) removes the policy when procd stops it: the skipped start ends it first.
+(
+	SUPERVISOR_PATTERN='^sleep 7654[0-9]$'
+	USER_STOP_FILE="$tmpdir/skipped-stop"
+	(printf apk >/proc/self/comm; while sleep 1; do :; done) &
+	apk=$!
+	until [ "$(cat "/proc/$apk/comm")" = apk ]; do :; done
+	sleep 98764 &
+	core=$!
+	trap 'kill -9 "$apk" "$core" "$supervisor" 2>/dev/null || :' EXIT
+	# check_skip <case> <marker content> <skipped|started> <killed|alive>
+	check_skip() {
+		local got=started state=killed
+		sleep 76543 &
+		supervisor=$!
+		# Until exec the child still has the command line of this shell.
+		until pgrep -f "$SUPERVISOR_PATTERN" >/dev/null; do :; done
+		printf '%s' "$2" >"$skip_start"
+		: >"$hook_log"
+		start_service || fail "$1: start failed"
+		grep -q 'procd:open' "$hook_log" || got=skipped
+		sleep 0.1
+		kill -9 "$supervisor" 2>/dev/null && state=alive
+		wait "$supervisor" 2>/dev/null || :
+		assert_eq "$3 $4" "$got $state" "$1"
+		assert_true "$1: core untouched" kill -0 "$core"
+		assert_false "$1: marker consumed" test -e "$skip_start"
+	}
+	check_skip 'upgrade' "$apk" skipped killed
+	# Its cleanup is what the user asked for.
+	: >"$USER_STOP_FILE"
+	check_skip 'upgrade after a user Stop' "$apk" skipped alive
+	rm -f "$USER_STOP_FILE"
+	check_skip 'failed install of an older package' '' started alive
+	for pid in "$core" 1 -1 x; do
+		check_skip "marker without a live apk: $pid" "$pid" started alive
+	done
+	# The preinst's apk ended before its postinst: failed extraction or interrupted.
+	PATH="$tmpdir/bin-running:$PATH" IPKG_INSTROOT="" bash -c '"$1"; :' _ "$preinst_path"
+	check_skip 'Start after a failed upgrade' "$(cat "$skip_start")" started alive
+	printf '%s' "$apk" >"$skip_start"
+	assert_true 'fresh install has no supervisor to end' start_service
+)
+pass "skipped start ends the old supervisor only during a live upgrade"
+
+# One apk run: preinst, the start of default_postinst, postinst; real processes, own command line.
+(
+	SUPERVISOR_PATTERN="^$tmpdir/xraywrt run-service\$"
+	USER_STOP_FILE="$tmpdir/stopped"
+	supervisor=""
+	trap '[ -z "$supervisor" ] || kill -9 "$supervisor" 2>/dev/null || :' EXIT
+	printf 'while sleep 1; do :; done\n' >"$tmpdir/run-service"
+	mkdir "$tmpdir/bin-nomv"
+	printf '#!/bin/sh\nexit 1\n' >"$tmpdir/bin-nomv/mv"
+	chmod +x "$tmpdir/bin-nomv/mv"
+	sed "s|/usr/bin/xraywrt|$tmpdir/xraywrt|g" "$preinst_path" >"$tmpdir/run-preinst"
+	sed "s|; USER_STOP_FILE=|; SUPERVISOR_PATTERN='$SUPERVISOR_PATTERN' USER_STOP_FILE=|" "$script_path" >"$tmpdir/run-postinst"
+	chmod +x "$tmpdir/run-preinst" "$tmpdir/run-postinst"
+	printf 'P:luci-app-xraywrt\nV:1\n' >"$tmpdir/apk-installed"
+	export IPKG_INSTROOT=""
+	start_supervisor() {
+		(cd "$tmpdir" && exec -a "$tmpdir/xraywrt" bash run-service) &
+		supervisor=$!
+		until pgrep -f "$SUPERVISOR_PATTERN" >/dev/null; do :; done
+	}
+	# apk_run <rc of postinst> [command after preinst] [PATH prefix of postinst]
+	apk_run() {
+		local rc=0
+		: >"$hook_log"
+		printf 'user-config\n' >"$live_config"
+		${2:-:}
+		(
+			printf apk >/proc/self/comm
+			"$tmpdir/run-preinst" || exit 9
+			printf 'package-config\n' >"$live_config"
+			${3:-:}
+			start_service || exit 9
+			PATH="${4:-}$PATH" "$tmpdir/run-postinst"
+		) || rc=$?
+		assert_eq "$1" "$rc" 'apk run result'
+		assert_false 'old supervisor ended' pgrep -f "$SUPERVISOR_PATTERN"
+	}
+	restarted=$'init:stop\nxraywrt:migrate\ninit:start'
+
+	rm -f "$was_running_marker" "$USER_STOP_FILE"
+	apk_run 0 start_supervisor
+	assert_eq "$restarted" "$(cat "$hook_log")" 'upgrade restarts the service'
+
+	# procd was waiting to respawn it when preinst looked.
+	apk_run 0 '' start_supervisor
+	assert_eq "$restarted" "$(cat "$hook_log")" 'supervisor that appears after preinst is restarted'
+
+	apk_run 1 start_supervisor '' "$tmpdir/bin-nomv:"
+	assert_eq '' "$(cat "$hook_log")" 'failed restore ends postinst before the restart'
+	apk_run 0
+	assert_eq "$restarted" "$(cat "$hook_log")" 'retry after a failed restore restarts the service'
+
+	apk_run 1 start_supervisor '' "$tmpdir/bin-nomv:"
+	: >"$USER_STOP_FILE"
+	apk_run 0
+	assert_eq $'init:stop\nxraywrt:migrate' "$(cat "$hook_log")" 'a Stop after the failed upgrade wins'
+	assert_false 'marker used up' test -e "$was_running_marker"
+	rm -f "$USER_STOP_FILE"
+	apk_run 0
+	assert_eq 'xraywrt:migrate' "$(cat "$hook_log")" 'nothing to restart later'
+)
+pass "service state survives a whole, a failed and a repeated upgrade"
 
 assert_eq null "$(jq -c '."luci-app-xraywrt".read.file["/opt/xraywrt/lst/direct_src.txt"]' "$acl_file")" "fourth list read ACL"
-assert_file_not_contains "$ROOT_DIR/rootfs/www/luci-static/resources/view/xraywrt/traffic.js" LIST_FILES 'lists uses lists-json, not direct files'
-assert_file_contains "$ROOT_DIR/rootfs/www/luci-static/resources/view/xraywrt/traffic.js" "api.readLarge('lists-json')" 'lists reads large JSON through CGI helper'
 
 # Exercise the actual CLI/modules in ash, with all system paths in a fixture.
 uninstall_root="$tmpdir/uninstall"
@@ -651,9 +751,6 @@ for name in proxies rules; do
 done
 XRAYWRT_LIB_DIR="$uninstall_root/lib" ash "$uninstall_root/cli" uninstall
 assert_eq $'dns\nnft\nroute' "$(cat "$uninstall_root/opt/xraywrt/cleanup-calls" 2>/dev/null || true)" "lingering supervisor still restores DNS/nft/routes under lock"
-for marker in test-running test-pid; do
-	[[ ! -e "$uninstall_root/opt/xraywrt/$marker" ]] || fail "uninstall explicitly removes $marker"
-done
 for name in proxies rules; do
 	assert_file_contains "$uninstall_root/opt/xraywrt/$name/provider" 'legacy cache' "uninstall keeps a real $name directory with its files"
 done
@@ -664,16 +761,13 @@ cron_sync() { return 1; }
 EOF_STUBS
 mkdir -p "$uninstall_root/opt/xraywrt/share"
 touch "$uninstall_root/opt/xraywrt/bin/xray" "$uninstall_root/opt/xraywrt/share/geoip.dat"
-rc=0
-XRAYWRT_LIB_DIR="$uninstall_root/lib" ash "$uninstall_root/cli" uninstall || rc=$?
-assert_eq 1 "$rc" "uninstall reports cron cleanup failure"
+XRAYWRT_LIB_DIR="$uninstall_root/lib" ash "$uninstall_root/cli" uninstall
 [[ -e "$uninstall_root/opt/xraywrt/bin/xray" ]] || fail "uninstall must leave package files alone"
 [[ ! -e "$uninstall_root/opt/xraywrt/share" ]] || fail "cron failure must not skip geodata deletion"
 pass "uninstall continues deletions after cron failure"
 
 # Spec 3: XrayWRT owns /opt/xraywrt and /tmp/xraywrt; MihoWRT paths stay untouched.
-hits="$(grep -rnE '/opt/clash|/tmp/clash|\bCLASH_(BIN|DIR)\b|MIHOMO_(REPO|RELEASES_API)' "$ROOT_DIR/rootfs" "$ROOT_DIR/Makefile" "$ROOT_DIR/install.sh" "$ROOT_DIR/tools" "$ROOT_DIR/.github" || true)"
-assert_eq '' "$hits" 'no MihoWRT core paths or constants'
+assert_true 'no MihoWRT core paths or constants' absent -rnE '/opt/clash|/tmp/clash|\bCLASH_(BIN|DIR)\b|MIHOMO_(REPO|RELEASES_API)' "$ROOT_DIR/rootfs" "$ROOT_DIR/Makefile" "$ROOT_DIR/install.sh" "$ROOT_DIR/tools" "$ROOT_DIR/.github"
 (
 	source "$ROOT_DIR/rootfs/usr/lib/xraywrt/constants.sh"
 	assert_eq '/opt/xraywrt:/opt/xraywrt/bin/xray:/opt/xraywrt/lst' "$XRAY_DIR:$XRAY_BIN:$LIST_DIR" 'Xray paths'
@@ -686,7 +780,7 @@ core_hook="$tmpdir/core-postinst.sh"
 core_proc="$tmpdir/core-proc"
 core_state="$tmpdir/core-state"
 core_restarts="$tmpdir/core-restarts"
-printf '#!/bin/sh\necho restart >>"%s"\n' "$core_restarts" >"$tmpdir/core-init"
+printf '#!/bin/sh\n[ "$XRAYWRT_UPDATE_CONTROL" = 1 ] || exit 1\necho restart >>"%s"\n' "$core_restarts" >"$tmpdir/core-init"
 chmod +x "$tmpdir/core-init"
 awk '$0=="define Package/$(PKG_NAME)/postinst" { in_block=1; next } in_block && $0=="endef" { exit } in_block { print }' "$ROOT_DIR/core/Makefile" |
 	sed 's/\$\$/$/g' >"$tmpdir/core-postinst.raw"

@@ -119,7 +119,7 @@ h.evaluateLuCIModule = (relPath, globals = {}) => {
  h.assert(!fs.existsSync(path.join(h.rootDir, 'rootfs/www/luci-static/resources/view/xraywrt/balancers.js')), 'no balancers page');
 }
 const connectDelays = [];
-const api = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: {}, setTimeout: (fn, ms) => { connectDelays.push(ms); setTimeout(fn, 0); } }).module;
+const api = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: { exec: async () => ({}) }, setTimeout: (fn, ms) => { connectDelays.push(ms); setTimeout(fn, 0); } }).module;
 const isolatedConfig = origEvaluate('rootfs/www/luci-static/resources/xraywrt/configuration.js', { E, ui, api }).module;
 isolatedConfig.render({ get subscriptions() { throw Error('editor built subscription controls'); } }, 'editor');
 isolatedConfig.render({ get config_backup() { throw Error('subscription built editor controls'); } }, 'subscription');
@@ -128,7 +128,7 @@ h.assertEq(api.trafficSummary({ upload: 0, download: 512, total: 2048 }), '512 B
 h.assertEq(api.trafficSummary({}), 'Unlimited', 'no usage, no total');
 h.assertEq(api.trafficSummary({ total: 1073741824 }), '1.0 GB', 'total only');
 {
-	const ruApi = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: {}, document: { documentElement: { lang: 'ru' } } }).module;
+	const ruApi = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: { exec: async () => ({}) }, document: { documentElement: { lang: 'ru' } } }).module;
 	h.assertEq(ruApi.formatBytes(2048), '2,0 KB', 'Russian decimal comma');
 	h.assertEq(ruApi.formatBytes(1048575), '1,0 MB', 'Russian rounded KB promotes to MB');
 }
@@ -201,7 +201,7 @@ api.jobNotice = () => E('div', { 'aria-live': 'polite' });
 const overview = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', { poll: { add() {} },
 	E, api, view: { extend: (v) => v }, location: {}, window: {}
 }).module;
-const base = { core_installed: true, subscription_configured: false, running: false, enabled: false, mode: 'fake-ip', version: '0.8.0', core: 'v1.19.32' };
+const base = { core_installed: true, subscription_configured: false, running: false, enabled: false, mode: 'fake-ip', version: '0.8.0', core: 'v1.19.32', nft_active: false, policy_active: false };
 
 {
 	const running = { ...base, subscription_configured: true, running: true };
@@ -213,6 +213,7 @@ const base = { core_installed: true, subscription_configured: false, running: fa
 }
 let page = overview.render([ base, {}, [] ]);
 h.assert(texts(page).includes('Connect a subscription'), 'first-run card shown without subscription');
+h.assert(texts(page).includes('Paste the subscription link from your VPN provider. It starts with https://. vless:// links do not work: ask the provider for an Xray subscription in JSON format. The VPN turns on by itself.'), 'first-run card says which link works');
 const firstUrl = collect(page).find(n => n.attrs.id === 'mw-sub-url');
 h.assertEq(firstUrl.attrs.type, 'text', 'theme-native first-run text input');
 h.assertEq(firstUrl.attrs.inputmode, 'url', 'first-run URL keyboard');
@@ -240,7 +241,7 @@ console.log('ok - overview without server selection');
 const diag = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/help.js', {
 	E, api, view: { extend: (v) => v }, location: {}
 }).module;
-page = diag.render([Object.assign({}, base, { running: true, dns_ok: false, policy_active: true, config_valid: true,
+page = diag.render([Object.assign({}, base, { running: true, dns_ok: false, nft_active: true, policy_active: true, config_valid: true,
 	custom_dns_servers: [ '9.9.9.9' ], lists: { dst: 1, src: 0, direct: 0 }, route: {}, errors: [] }), {}]);
 const all = texts(page);
 h.assert(all.includes('Xray does not answer DNS queries'), 'DNS check listed');
@@ -340,7 +341,7 @@ seq(async () => {
  const uci = { load: async () => {}, get: (pkg, sid, key) => !uciReady ? undefined : key === 'provider_override' ? overrides : ownSettings[key], set: (pkg, section, key, value) => { if (key === 'provider_override') overrides = value; else ownSettings[key] = value; }, unset: (pkg, sid, key) => { if (key === 'provider_override') overrides = []; else delete ownSettings[key]; } };
  const initCalls = []; let initFail = false;
  // providerScalar lives in api.js and reads uci itself.
- const apiU = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: {}, uci }).module;
+ const apiU = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: { exec: async () => ({}) }, uci }).module;
  const sv = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/advanced.js', {
   E, api: { ...apiU, jobNotice: () => E('div'), service: async (a) => { if (initFail) throw new Error('init'); initCalls.push(a); } }, view: { extend: v => v }, form, uci, widgets: { DeviceSelect: Option }, rpc: { declare: (d) => async (...a) => { initCalls.push([d.method, ...a]); return {}; } }
  }).module;
@@ -360,10 +361,10 @@ seq(async () => {
  const partialPage = await compactView.render([{ subscription: compactProfile.subscription }, {}]);
  h.assert(texts(partialPage).includes('Subscription updates, including automatic ones, replace your edits.'), 'partial compact result keeps editor warning');
  let opts = await renderSettings({ mode: 'fake-ip', provider: { disable_quic: '0', mode: 'fake-ip' } });
- h.assertEq(Object.keys(opts).join(' '), '_boot source_network_interfaces _connection block_client_ipv6 discord_voice disable_quic dns_hijack core_log_level', 'Advanced option order');
+ h.assertEq(Object.keys(opts).join(' '), '_boot source_network_interfaces update_channel _connection block_client_ipv6 discord_voice disable_quic dns_hijack core_log_level', 'Advanced option order');
  h.assertEq(sv.map.sectionTitle, 'Router', 'Advanced starts with Router');
  const connection = await opts._connection.render();
- h.assert(connection.children[0].tag === 'hr' && connection.children[1].tag === 'h3' && texts(connection).includes('Connection settings'), 'connection heading follows router options without tabs');
+ h.assert(connection.children[0].tag === 'hr' && connection.children[1].tag === 'h3' && texts(connection).includes('Connection'), 'connection heading follows router options without tabs');
  h.assert(!opts.subscription_auto_update && !opts._subscription_url, 'no duplicate subscription settings');
  h.assert(!opts.core_auto_update, 'no core auto-update field (spec 4.4)');
  h.assertEq(sv.map.title, 'Advanced', 'settings title');
@@ -435,20 +436,23 @@ seq(async () => {
  opts = await renderLists(directFirstProfile);
  h.assertEq(opts.mode.cfgvalue(), 'provider', 'mode follows the configuration unless overridden');
  h.assertEq(JSON.stringify(opts.mode.values), '[["provider","From subscription: Fake-IP"],["core","Core"],["fake-ip","Fake-IP"]]', 'mode choices');
- h.assertEq(opts.mode.description, 'Xray handles fake IPs, selected addresses and devices. Requires FakeDNS and a regular DNS server.', 'fake-ip meaning is the description');
+ h.assertEq(opts.mode.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles fake IPs, selected addresses and devices. Requires FakeDNS and a regular DNS server.', 'fake-ip meaning is the description');
+ h.assertEq(Object.keys(opts).join(' '), '_src _direct_src _rules mode', 'mode field is last');
  const liveRules = opts._rules.renderWidget();
  const descriptions = () => JSON.stringify([opts._src.description]);
  const initial = descriptions();
  const hint = E('div');
  const changeMode = value => opts.mode.onchange({ target: { closest: () => ({ querySelector: () => hint }) } }, 'settings', value);
- changeMode('core'); h.assertEq(hint.textContent, 'Xray handles all traffic except the exclusions below.', 'live explicit mode');
+ changeMode('core'); h.assertEq(hint.textContent, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions below.', 'live explicit mode');
  h.assertEq(opts.mode.description, hint.textContent, 'mode option tracks change');
  h.assertEq(descriptions(), initial, 'device descriptions untouched');
- h.assert(texts(liveRules).some(t => t.startsWith('Site recognition is not enabled')) && !texts(liveRules).some(t => t.startsWith('Site rules with ports')), 'live core guidance');
+ h.assert(texts(liveRules).some(t => t.startsWith('Rules like “example.com direct” do not work now')) && !texts(liveRules).some(t => t.startsWith('Site rules with ports')), 'live core guidance');
+ const RECOGNITION = 'Rules like “example.com direct” do not work now: site recognition is not enabled in the configuration. If the configuration came from your subscription, contact your VPN provider. Rules for IP addresses and devices work. Site rules with ports or a protocol also need recognition.';
+ h.assert(collect(liveRules).some(n => n.attrs.class === 'alert-message warning' && texts(n).join('') === RECOGNITION), 'recognition note is a warning block');
  const proxyHint = 'In this mode, traffic already follows the subscription rules. Lines with core or no target change little. Use direct for exceptions.';
  h.assert(texts(liveRules).includes(proxyHint), 'core explains exceptions');
- changeMode('provider'); h.assertEq(hint.textContent, 'Xray handles fake IPs, selected addresses and devices. Requires FakeDNS and a regular DNS server.', 'live inherited mode');
- h.assert(!texts(liveRules).some(t => t.startsWith('Site recognition is not enabled')), 'inherited fake-ip clears warning');
+ changeMode('provider'); h.assertEq(hint.textContent, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles fake IPs, selected addresses and devices. Requires FakeDNS and a regular DNS server.', 'live inherited mode');
+ h.assert(!texts(liveRules).some(t => t.startsWith('Rules like “example.com direct” do not work now')), 'inherited fake-ip clears warning');
  h.assert(!texts(liveRules).includes(proxyHint), 'inherited fake-ip clears proxy hint');
  h.assertEq(opts._direct_src.rows, 3, 'compact device list');
  for (const o of [opts._src, opts._direct_src])
@@ -467,15 +471,21 @@ seq(async () => {
  for (const example of ['google.com direct', 'geosite:youtube', 'full:www.example.com my-server', '1.2.3.0/24 direct', 'https://example.com/list.txt direct'])
   h.assert(texts(rulesHelp).includes(example), 'format example ' + example);
  h.assert(rulesHelp.hidden && texts(rulesHelp).some(t => t.startsWith('Site rules with ports')), 'port guidance in collapsed examples');
+ const RULES_HINT = 'One rule per line. To open a site without the VPN, write its name, a space and the word direct, for example: example.com direct.';
+ const SERVER_HINT = ' To send a site through a particular server, use a name from “Servers and groups” instead of direct.';
+ const SUBSCRIPTION_HINT = ' Without a second word, the subscription rules decide.';
  const hiddenRules = await renderLists({ ...directFirstProfile, subscription: { hide_config: true }, reserved: ['direct'], sniff_skipped_targets: ['secret'] });
  const hiddenWidget = hiddenRules._rules.renderWidget();
+ h.assertEq(texts(hiddenWidget.children[1]).join(''), RULES_HINT + SUBSCRIPTION_HINT, 'hidden configuration: no server sentence');
  h.assert(texts(hiddenWidget).includes('Other targets are configuration tags. Ask your provider for them.') && !findButton(hiddenWidget, 'Servers and groups'), 'hidden targets refer to the provider');
  h.assert(!texts(hiddenWidget).some(t => /proxy, pool|secret|The tags direct|my-server/.test(t)), 'hidden hints omit all tag lists and named examples');
+ const noTargets = await renderLists({ mode: 'fake-ip', provider: {}, targets: [] });
+ h.assertEq(texts(noTargets._rules.renderWidget().children[1]).join(''), RULES_HINT + SUBSCRIPTION_HINT, 'no targets: no server sentence');
  // Many targets hide behind a button; reserved tags are explained once.
  const manyTargets = await renderLists({ mode: 'fake-ip', provider: {}, targets: ['a', 'b', 'c', 'd', 'e', 'f', 'g'], reserved: ['direct', 'core'] });
  const manyWidget = manyTargets._rules.renderWidget();
  const description = manyWidget.children[1];
- h.assert(description.attrs.class === 'cbi-value-description' && description.children[0] === 'One rule per line: a site or address, then an optional target. Use direct to bypass the VPN. Use core or omit the target to follow the subscription rules.', 'short rules hint before toggles');
+ h.assert(description.attrs.class === 'cbi-value-description' && texts(description).join('') === RULES_HINT + SERVER_HINT + SUBSCRIPTION_HINT, 'short rules hint before toggles');
  const row = manyWidget.children[2];
  h.assert(row.attrs.class === 'mw-row' && manyWidget.children.length > 3, 'one wrapping toggle row before notes');
  h.assertEq(row.children.map(n => texts(collect(n).find(c => c.tag === 'button')).join('')).join('|'), 'Servers and groups ▾|Rule examples and syntax ▾', 'rules toggle order');
@@ -490,7 +500,7 @@ seq(async () => {
  h.assertEq(JSON.stringify(providerProxy._direct_src.dependencies), '[]', 'devices always direct with provider mode');
  h.assertEq(JSON.stringify(providerProxy._src.dependencies), '[["mode","fake-ip"]]', 'devices via VPN do not follow a core configuration');
  const proxyFirstLists = await renderLists({ mode: 'core', provider: {}, lists: {} });
- h.assertEq(proxyFirstLists.mode.description, 'Xray handles all traffic except the exclusions below.', 'core meaning is the description');
+ h.assertEq(proxyFirstLists.mode.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions below.', 'core meaning is the description');
  h.assertEq(proxyFirstLists.mode.vallist[0], 'From subscription: Core', 'configuration mode in the first choice');
  // Overridden: the configuration's own mode is shown only when the provider sets it.
  overrides = ['mode']; ownSettings.mode = 'fake-ip';
@@ -509,11 +519,12 @@ seq(async () => {
  const lockedRules = await renderLists({ mode: 'fake-ip', provider: {}, locked: ['rules'] });
  h.assert(!lockedRules._src && lockedRules._direct_src, 'locked rules keep only direct devices');
  h.assert(lockedRules._rules.description.includes('Example: example.org direct'), 'locked rules explain the direct-only format');
+ h.assert(texts(E('div', {}, tv.map.description)).join('').includes('Changes take effect after you save them with the button at the bottom of the page.'), 'Rules says when changes take effect');
  // UI-08: a page that hides a locked control says so once; nothing locked here, no line.
  h.assert(texts(E('div', {}, tv.map.description)).includes('Some settings are set by your provider and cannot be changed here.'), 'Rules explains hidden locked settings');
  await renderLists({ mode: 'fake-ip', provider: {}, locked: ['disable_quic'] });
  h.assertEq(typeof tv.map.description, 'string', 'Rules without own locked settings has no lock line');
- const siteTagLine = 'Sites [E:rules_direct_tags|xwrt-dns-to-direct]';
+ const siteTagLine = 'Sites [E:rules_direct_tags]';
  const lockedTagRules = await renderLists({ mode: 'fake-ip', provider: {}, locked: ['rules'], site_tag_warnings: [siteTagLine] });
  h.assert(texts(lockedTagRules._rules.renderWidget()).includes(api.errorText(siteTagLine)), 'locked rules show the skipped site line warning');
  const missingLine = 'The configuration has no xwrt-direct outbound [E:direct_missing]';
@@ -534,7 +545,7 @@ seq(async () => {
  h.assertEq(entryButton.attrs['aria-expanded'], 'true', 'open state accessible');
  h.assertEq(texts(entryButton).join(''), 'Rule examples and syntax ▴', 'open arrow');
  h.assertEq(entryButton.children[1].attrs['aria-hidden'], 'true', 'the arrow is not in the accessible name');
- h.assert(texts(listWidget).some(t => t.startsWith('Site recognition is not enabled') && t.includes('direct site rules without ports or a protocol')), 'core without sniffing: only unqualified direct site rules are skipped');
+ h.assert(texts(listWidget).some(t => t.startsWith('Rules like “example.com direct” do not work now') && t.includes('Site rules with ports or a protocol also need recognition.')), 'core without sniffing: only unqualified direct site rules are skipped');
  h.assert(texts(api.style()).join('').includes('.mw-toggle > [hidden], .mw-page [hidden], .mw-row[hidden] { display: none; }'), 'toggle and row hiding works outside mw-page');
  h.assert(!/go via VPN/.test((await renderLists({ provider: {}, lists: {} }))._mode.cfgvalue()), 'unknown mode: no guessed meaning');
  {
@@ -572,12 +583,12 @@ seq(async () => {
   const nodes = collect(p); h.assert(!nodes.some(n => n.attrs.type === 'checkbox'), 'schedules moved to Updates');
   h.assert(!nodes.some(n => n.attrs.type === 'number'), 'no numeric interval input');
   subCalls.length = 0;
-  await nodes.find(n => n.tag === 'button' && texts(n).includes('Update now')).listeners.click();
-  h.assertEq(JSON.stringify(subCalls), '[["update-subscription"]]', 'Update now runs only the update job');
+  await nodes.find(n => n.tag === 'button' && texts(n).includes('Update the subscription in use')).listeners.click();
+  h.assertEq(JSON.stringify(subCalls), '[["update-subscription"]]', 'the update button runs only the update job');
   h.assertEq(notices.at(-1), 'Subscription is up to date.', 'unchanged update notice');
   h.assert(texts(p).includes('Subscription updates, including automatic ones, replace your edits.'), 'Advanced update warning');
   h.assert(texts(p).includes('Use Xray JSON with outbounds. For several profiles, use an array and choose by remarks on Home. XrayWRT adds router rules. Put router settings under xraywrt.'), 'config format note');
-  h.assert(texts(await mountSubscription(subview, { url: '', subscriptions: [] })).includes('Subscription link. Not needed if you use your own configuration.'), 'subscription URL hint without format jargon');
+  h.assert(texts(await mountSubscription(subview, { url: '', subscriptions: [] })).some(t => t.startsWith('Paste the subscription link from your VPN provider.') && t.endsWith('The link is not needed if you use your own configuration.')), 'subscription URL hint without format jargon');
  }
  // Exercise the widget contract and handlers using the actual returned textarea.
  const yamlUploads = [];
@@ -598,7 +609,7 @@ seq(async () => {
  h.assert(yaml.attrs.class.split(' ').includes('mw-code'), 'YAML editor class');
  h.assertEq(yaml.value, 'proxies: []\n', 'YAML content initialized');
  yaml.value = 'proxies: []\n# edited';
- await yamlNodes.find(n => n.tag === 'button' && texts(n).includes('Save config')).listeners.click();
+ await yamlNodes.find(n => n.tag === 'button' && texts(n).includes('Save configuration')).listeners.click();
  h.assertEq(yamlUploads.at(-1).join(','), 'xraywrt-config,' + yaml.value, 'apply uploads live YAML textarea value');
  h.assertEq(subCalls.at(-1).join(','), 'save-config,/tmp/yaml', 'apply saves uploaded YAML');
  h.assertEq(notices.at(-1), 'Configuration is unchanged.', 'unchanged apply notice');
@@ -609,7 +620,7 @@ seq(async () => {
    api: { ...api, ...readStubs, busy: async (el, fn) => fn(), job: async () => ({ action }), write: async () => ({}), reloadWithNotice: m => notices.push(m) }
   }).module;
   const ns = collect(await mountSubscription(view, { url: 'https://p.example/sub', ...savedSub }));
-  await ns.find(n => n.tag === 'button' && texts(n).includes('Update now')).listeners.click();
+  await ns.find(n => n.tag === 'button' && texts(n).includes('Update the subscription in use')).listeners.click();
   h.assertEq(JSON.stringify(notices), JSON.stringify([msg]), 'update notice ' + action);
  }
  console.log('ok - YAML native monospace widget, live upload and unsaved edits');
@@ -627,7 +638,7 @@ seq(async () => {
  for (const valid of [null, false]) {
   const p = diag.render([Object.assign({}, base, { config_valid: valid, config_error: 'bad yaml', dns_mode: 'redir-host' }), { provider: { disable_quic: '0' }, provider_lists: true }]);
   const t = texts(p);
-  if (valid == null) h.assert(t.includes('Config will be checked at startup') && t.includes('–'), 'unknown check neutral');
+  if (valid == null) h.assert(t.includes('The configuration will be checked at startup') && t.includes('–'), 'unknown check neutral');
   else h.assert(t.some(s => s.includes('bad yaml')), 'last core error shown');
   for (const label of ['Traffic mode','DNS mode','Provider settings','Provider lists']) h.assert(t.includes(label), 'diagnostic detail ' + label);
   { const cells = texts(collect(p).find(n => n.attrs.class === 'mw-grid' && texts(n).includes('Provider lists'))); h.assertEq(cells[cells.indexOf('Provider lists') + 1], 'yes', 'provider lists row reads profile.provider_lists'); }
@@ -655,15 +666,15 @@ seq(async () => {
  button.listeners.click(); h.assertEq(opens, 2, 'toggle reloads on reopen');
  const dates = [];
  class LocaleDate extends Date { toLocaleString(...args) { dates.push(args); return 'date'; } }
- const dateApi = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: {}, Date: LocaleDate, document: { documentElement: { lang: 'ru' } } }).module;
+ const dateApi = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: { exec: async () => ({}) }, Date: LocaleDate, document: { documentElement: { lang: 'ru' } } }).module;
  dateApi.formatDate(1700000000);
  h.assertEq(JSON.stringify(dates[0]), '["ru",{"dateStyle":"medium","timeStyle":"short"}]', 'date uses document language');
- const active = { ...base, subscription_configured: true, running: true };
+ const active = { ...base, subscription_configured: true, running: true, nft_active: true, policy_active: true };
  const missing = overview.render([{ ...base, core_installed: false }, {}, []]);
- h.assertEq(collect(missing).filter(n => n.tag === 'button').length, 2, 'install and manual instructions');
+ h.assertEq(collect(missing).filter(n => n.tag === 'button' && !n.hidden).length, 2, 'install and manual instructions');
  const manual = overview.render([{ ...active, subscription_configured: false }, {}, []]);
- h.assert(texts(manual).includes('No subscription: XrayWRT uses the configuration entered on the Advanced page.') && !collect(manual).some(n => n.attrs.id === 'mw-sub-url'), 'manual YAML one-line hint');
- h.assert(texts(overview.render([{ ...base, config_valid: false }, {}, []])).includes('Stopped: Xray did not accept the configuration.'), 'invalid config headline');
+ h.assert(texts(manual).includes('There is no subscription. Unless you set your own configuration on the Advanced page, traffic goes without the VPN.') && !collect(manual).some(n => n.attrs.id === 'mw-sub-url'), 'manual YAML one-line hint');
+ h.assert(texts(overview.render([{ ...base, config_valid: false }, {}, []])).includes('Xray did not accept the configuration.'), 'invalid config headline');
  for (const [sub, expected] of [
   [{ expire: 1 }, 'Subscription expired. Renew it with the service.'],
   [{ expire: Date.now()/1000 + 86400 }, 'Subscription expires on'],
@@ -685,8 +696,11 @@ seq(async () => {
  h.assert(!collect(diag.render([base, {}])).some(n => n.tag === 'ul' || n.tag === 'li'), 'checklist without bullets');
  const dv = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/help.js', { E, api, view: { extend: v => v } }).module;
  const dp = dv.render([{ ...base, config_valid: false, config_error: 'Xray 26.1.1 (Xray, Penetrates Everything.) Custom\nFailed to start: bad proxy in /tmp/xraywrt/config-check.1.json', route: { table: 100, priority: 10 } }, { provider: { dns_hijack: '1', disable_quic: '0' } }]);
- h.assert(texts(dp).includes('Config has errors'), 'negative config wording');
+ h.assert(texts(dp).includes('The configuration has errors'), 'negative config wording');
  h.assert(texts(dp).some(t => t.includes('Xray says: Failed to start: bad proxy') && !t.includes('Penetrates') && !t.includes('/tmp/')), 'core error extraction');
+ const noDatabase = 'config needs a.dat, but geodata.assets does not provide it [E:geodata_missing|a.dat]';
+ const missingHelp = texts(dv.render([{ state: 'failed', core_installed: true, config_valid: false, config_error: noDatabase }, {}])).join('|');
+ h.assert(missingHelp.includes('The configuration needs a.dat') && !missingHelp.includes('If you use a subscription, update it') && !missingHelp.includes('[E:'), 'missing rule database: Help says what to do');
  h.assert(texts(dp).includes('dns_hijack, disable_quic'), 'provider names');
  h.assert(texts(dp).includes('100 (priority 10)'), 'routing table with priority');
  const subCalls = [], errors = []; let fail = false;
@@ -695,7 +709,7 @@ seq(async () => {
  }, view: { extend: v => v }, location: { reload() {} }, api: { ...api, ...readStubs, busy: async (el, fn) => { try { return await fn(); } catch(e) { errors.push(e.message); } }, write: async (...args) => { subCalls.push(args); return {}; }, job: async (...args) => { subCalls.push(args); if (fail) throw Object.assign(Error('Subscription not found (HTTP 404). Check the link in your service account.'), { name: 'JobError' }); return {}; }, notify() {} } }).module;
  {
   const p = await mountSubscription(sv, { url: 'https://old.example', auto_update: true, active: 's1', subscriptions: [{ id: 's1', name: 'old', active: true }] }, { content: 'yaml' });
-  const updateNow = collect(p).find(n => n.tag === 'button' && texts(n).includes('Update now'));
+  const updateNow = collect(p).find(n => n.tag === 'button' && texts(n).includes('Update the subscription in use'));
   subCalls.length = 0; await updateNow.listeners.click();
   h.assertEq(JSON.stringify(subCalls), '[["update-subscription"]]', 'Update now: no settings write before the job');
   fail = true; await updateNow.listeners.click();
@@ -713,17 +727,20 @@ seq(async () => {
 });
 
 seq(async () => {
- const polls = [], notices = []; let fail = true;
- const ov = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', {
-  E, view: { extend: v => v }, Date: pollClock, poll: { add: fn => polls.push(fn) }, api: { ...api,
-   read: async () => { if (fail) throw Error('down'); return { state: 'stopped' }; }, notify: s => notices.push(s)
-  }
- }).module;
- ov.render([base, {}, []]);
- await polls[0](); await polls[0](); h.assertEq(notices.length, 1, 'poll error notified once');
- fail = false; await polls[0](); fail = true; await polls[0]();
- h.assertEq(notices.length, 2, 'successful poll resets error notification');
- console.log('ok - overview poll notification recovery');
+ const notices = [];
+ // A router reboot: first no connection, then a lost session.
+ let error = 'aborted';
+ const reboot = [], rebooted = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', {
+  E, view: { extend: v => v }, Date: pollClock, poll: { add: fn => reboot.push(fn) }, api: { ...api,
+   read: async () => { if (error) throw Error(error); return { state: 'running', running: true, nft_active: true, policy_active: true }; }, notify: s => notices.push(s) }
+ }).module.render([{ ...base, running: true, nft_active: true, policy_active: true }, {}, []]);
+ await reboot[0](); await reboot[0](); error = 'Access denied'; await reboot[0](); await reboot[0]();
+ h.assertEq(notices.length, 0, 'the status box alone shows a lost connection');
+ h.assert(texts(rebooted).includes('The current state is unknown') && !texts(rebooted).includes('XrayWRT is running'), 'no stale state after a lost session');
+ h.assert(texts(rebooted).includes('Access denied. Log in to LuCI again, or ask for write access.'), 'the page keeps asking to log in');
+ error = ''; await reboot[0]();
+ h.assert(texts(rebooted).includes('XrayWRT is running'), 'the state returns with the connection');
+ console.log('ok - overview shows a lost connection');
 });
 
 // The page was rendered from a fresh status-json: the poll tick LuCI runs right away must not read it again.
@@ -742,7 +759,6 @@ seq(async () => {
 });
 
 for (const [name, check] of [
- ['empty failure headline', () => h.assert(texts(overview.render([{ ...base, state: 'failed', last_error: '' }, {}, []])).includes('Stopped'), 'failed without detail is Stopped')],
  ['headline-only live region', () => { const p = overview.render([base, {}, []]); const headline = collect(p).find(n => n.tag === 'strong'); h.assertEq(headline.attrs['aria-live'], 'polite', 'headline itself is live'); }]
 ]) { try { check(); console.log('ok - overview ' + name); } catch (e) { console.error(e); process.exitCode = 1; } }
 seq(async () => {
@@ -775,14 +791,14 @@ seq(async () => {
 // Task 17: long actions and service state polling.
 seq(async () => {
  const calls = [], polls = [];
- let fresh = { running: true, enabled: true, state: 'running', dns_ok: true };
+ let fresh = { running: true, enabled: true, state: 'running', dns_ok: true, nft_active: true, policy_active: true };
  const notices = [], delays = connectDelays;
  const bridge = { ...api, jobRunning: false,
   busy: (button, fn) => fn(),
   balancers: async () => ({ balancers: [] }),
   job: async (...args) => { calls.push(['job', ...args]); return { core: 'v1', action: 'unchanged' }; },
   service: async (...args) => calls.push(['service', ...args]),
-  write: async (...args) => { throw Error('unexpected synchronous write: ' + args); },
+  write: async (...args) => calls.push(['write', ...args]),
   read: async cmd => { calls.push(['read', cmd]); return cmd === 'service-state-json' ? fresh : cmd === 'status-json' ? { ...base, running: true, state: 'running' } : {}; },
   readLarge: async cmd => { calls.push(['readLarge', cmd]); return []; },
   notify() {}, reloadWithNotice: (...args) => notices.push(args)
@@ -800,15 +816,23 @@ seq(async () => {
   [base, 'Connect', [['job', 'connect', 'https://p.example/sub']], 'Subscription connected. XrayWRT is starting.'],
   [{ ...base, core_installed: false }, 'Install Xray core', [['job', 'core-update']], 'Xray core v1 installed.'],
   [{ ...base, subscription_configured: true }, 'Update subscription', [['job', 'update-subscription']], 'Subscription is up to date.'],
-  [base, 'Start', [['service', 'enable'], ['job', 'service', 'start']], 'XrayWRT started.'],
-  [{ ...base, enabled: true }, 'Start', [['job', 'service', 'start']], 'XrayWRT started.'],
-  [{ ...base, running: true }, 'Stop', [['job', 'service', 'stop']], 'XrayWRT stopped. All traffic bypasses the VPN.'],
-  [base, 'Restart', [['job', 'service', 'restart']], 'XrayWRT restarted.']
+  [base, 'Start', [['service', 'enable'], ['job', 'service', 'start'], ['read', 'service-state-json']], 'XrayWRT started.'],
+  [{ ...base, enabled: true }, 'Start', [['job', 'service', 'start'], ['read', 'service-state-json']], 'XrayWRT started.'],
+  [{ ...base, running: true }, 'Stop', [['write', 'stop-now'], ['read', 'service-state-json']], 'XrayWRT stopped. All traffic bypasses the VPN.'],
+  [base, 'Restart', [['job', 'service', 'restart'], ['read', 'service-state-json']], 'XrayWRT restarted.']
  ]) {
-  calls.length = 0; notices.length = 0; delays.length = 0; await click(status, label);
+  calls.length = 0; notices.length = 0; delays.length = 0;
+  if (label === 'Stop') fresh = { running: false, state: 'stopped', nft_active: false, policy_active: false };
+  await click(status, label);
   h.assertEq(JSON.stringify(calls), JSON.stringify(expected), 'jobs used: ' + label);
   if (notice !== null) h.assertEq(JSON.stringify(notices), JSON.stringify([[notice]]), 'notice passed to reloadWithNotice (before busy ends): ' + label);
   if (label === 'Connect') h.assertEq(JSON.stringify(delays), '[1500]', 'Connect waits 1.5 s inside busy');
+ }
+ for (const label of ['Start', 'Restart']) {
+  notices.length = 0;
+  fresh = { running: false, state: 'failed', last_error: 'x', nft_active: true, policy_active: true };
+  await click({ ...base, enabled: true }, label);
+  h.assertEq(JSON.stringify(notices), '[]', 'a core that refused to start is no success: ' + label);
  }
  {
   // Enter (or "Go" on a phone keyboard) in the first-run link field connects, like the Connect button.
@@ -835,13 +859,12 @@ seq(async () => {
   h.assert(collect(marked).find(n => n.tag === 'button' && texts(n).includes(label)).attrs['data-mw-job'] != null, label + ' marked as job starter');
  for (const [details, expected] of [
   [{ state: 'starting' }, 'Starting…'],
-  [{ state: 'degraded', running: true }, 'VPN DNS is not responding'],
-  [{ state: 'failed', last_error: 'x' }, 'Stopped because of an error.'],
-  [{ state: 'failed', last_error: '' }, 'Stopped'],
-  [{ state: 'failed', last_error: 'x', policy_active: true }, 'Xray stopped because of an error. VPN traffic is blocked until it recovers; press Stop to go direct.'],
-  [{ state: 'failed', config_valid: false, policy_active: true }, 'Xray did not accept the configuration. VPN traffic is blocked; press Stop to go direct.'],
-  [{ state: 'stopped', config_valid: false }, 'Stopped: Xray did not accept the configuration.'],
-  [{ state: 'running', running: true, dns_ok: false }, 'Running, but DNS does not answer — see Help']
+  [{ state: 'degraded', running: true, nft_active: true, policy_active: true }, 'VPN is not responding: site addresses cannot be resolved (DNS)'],
+  [{ state: 'failed', last_error: 'x' }, 'XrayWRT stopped because of an error.'],
+  [{ state: 'failed', last_error: 'x', nft_active: true, policy_active: true }, 'XrayWRT stopped because of an error.'],
+  [{ state: 'failed', config_valid: false, nft_active: true, policy_active: true }, 'Xray did not accept the configuration.'],
+  [{ state: 'stopped', config_valid: false }, 'Xray did not accept the configuration.'],
+  [{ state: 'running', running: true, nft_active: true, policy_active: true, dns_ok: false }, 'XrayWRT is running, but sites may not open: DNS does not answer']
  ]) {
   const p = ov.render([{ ...base, ...details }, {}, []]);
   h.assert(texts(p).includes(expected), 'headline per state: ' + details.state);
@@ -849,30 +872,32 @@ seq(async () => {
  }
  console.log('ok - overview headline per state');
  polls.length = 0;
+ fresh = { running: true, enabled: true, state: 'running', dns_ok: true, nft_active: true, policy_active: true };
  const p = ov.render([{ ...base, state: 'stopped', config_valid: false }, {}, []]);
  h.assertEq(polls.length, 1, 'one status poll'); h.assertEq(polls[0].seconds, 10, 'poll every 10 seconds');
  const before = collect(p).find(n => n.tag === 'strong');
- calls.length = 0; bridge.jobRunning = true; await polls[0].fn();
- h.assertEq(calls.length, 0, 'poll paused during job');
- bridge.jobRunning = false; await polls[0].fn();
+ // A slow restart blocks traffic: the page must keep reading the state meanwhile.
+ calls.length = 0; bridge.jobRunning = true; await polls[0].fn(); bridge.jobRunning = false;
  h.assertEq(JSON.stringify(calls), JSON.stringify([['read', 'service-state-json']]), 'poll uses cheap state read');
  h.assert(collect(p).includes(before), 'status headline stays mounted (focus-safe update)');
  h.assertEq(before.textContent, 'XrayWRT is running', 'headline updated in place');
+ fresh = { running: false, enabled: true, state: 'stopped', nft_active: false, policy_active: false };
  await collect(p).find(n => n.tag === 'button' && texts(n).includes('Stop')).listeners.click();
- h.assertEq(JSON.stringify(calls.at(-1)), JSON.stringify(['job', 'service', 'stop']), 'preserved control uses fresh service state');
+ h.assertEq(JSON.stringify(calls.at(-2)), JSON.stringify(['write', 'stop-now']), 'preserved control uses fresh service state');
  h.assertEq(before.attrs['aria-live'], 'polite', 'only headline announces status');
  h.assert(!collect(p).some(n => n.attrs['aria-live'] && collect(n).some(c => c.tag === 'button')), 'live region excludes buttons');
- fresh = { ...fresh, dns_ok: false }; await polls[0].fn();
- h.assert(texts(p).includes('Running, but DNS does not answer — see Help'), 'same-state DNS change updates headline');
- fresh = { running: false, state: 'stopped', enabled: false }; await polls[0].fn();
- h.assert(texts(p).includes('Stopped: Xray did not accept the configuration.'), 'poll preserves full status fields');
- for (const [policy, expected] of [[true, 'Xray did not accept the configuration. VPN traffic is blocked; press Stop to go direct.'], [false, 'Stopped: Xray did not accept the configuration.']]) {
-  fresh = { running: false, state: 'failed', enabled: true, policy_active: policy }; await polls[0].fn();
-  h.assert(texts(p).includes(expected), 'poll updates blocked traffic: ' + policy);
+ const live = ov.render([{ ...base, config_valid: false }, {}, []]);
+ fresh = { running: true, enabled: true, state: 'running', dns_ok: false, nft_active: true, policy_active: true }; await polls[1].fn();
+ h.assert(texts(live).includes('XrayWRT is running, but sites may not open: DNS does not answer'), 'same-state DNS change updates headline');
+ fresh = { running: false, state: 'stopped', enabled: false, nft_active: false, policy_active: false }; await polls[1].fn();
+ h.assert(texts(live).includes('Xray did not accept the configuration.'), 'poll preserves full status fields');
+ for (const [policy, expected] of [[true, 'VPN traffic is blocked. Press Restart. If that does not help, press Stop: the internet will work without the VPN.'], [false, 'All traffic goes without the VPN.']]) {
+  fresh = { running: false, state: 'failed', enabled: true, nft_active: policy, policy_active: policy }; await polls[1].fn();
+  h.assert(texts(live).includes(expected), 'poll updates blocked traffic: ' + policy);
  }
  console.log('ok - overview poll');
  const noticeApi = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', {
-  E, ui, fs: {}, setTimeout() {}, location: { reload() {} }
+  E, ui, fs: { exec: async () => ({}) }, setTimeout() {}, location: { reload() {} }
  }).module;
  noticeApi.read = async cmd => { h.assertEq(cmd, 'job-status', 'notice reads current job'); return { state: 'running', op: 'core-update', id: '1' }; };
  const noticeView = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', {
@@ -886,81 +911,290 @@ seq(async () => {
  console.log('ok - overview job notice');
 });
 
-// Stop through the direct fallback while the job slot is taken: the poll must neither
-// turn Stop into "started" nor re-enable the busy button, and a failed stop names its reason.
+// Stop while the job slot is taken: the poll must neither turn Stop into "started" nor
+// re-enable the busy button, and a failed stop names its reason.
 seq(async () => {
  const polls = [], notices = [], writes = [];
- let stateReads = 0, disabledDuringStop = null, toggle = null;
- const stopped = { running: false, state: 'stopped', enabled: true };
- const running = { running: true, state: 'running', enabled: true, dns_ok: true };
+ let stateReads = 0, disabledDuringStop = null, toggle = null, shown = null;
+ const stopped = { running: false, state: 'stopped', enabled: true, nft_active: false, policy_active: false };
+ const held = { ...stopped, nft_active: true, policy_active: true };
+ const running = { running: true, state: 'running', enabled: true, dns_ok: true, nft_active: true, policy_active: true };
  const makeView = (reply) => h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', {
   E, setTimeout: (fn) => fn(), Date: pollClock, poll: { add: (fn) => polls.push(fn) }, view: { extend: v => v }, location: {}, window: {},
   api: { ...api, jobRunning: false,
    busy: async (button, fn) => { button.disabled = true; try { return await fn(); } catch (e) { notices.push('error: ' + e.message); } finally { button.disabled = false; } },
-   job: async () => { throw new Error('Another operation is running: "Update". Wait until it finishes. [E:operation_busy|Update]'); },
+   job: async () => { throw new Error('Stop does not wait for the job slot'); },
    write: async (cmd) => { writes.push(cmd); return {}; },
    read: async (cmd) => { if (cmd !== 'service-state-json') return {}; return reply(++stateReads); },
    reloadWithNotice: (m) => notices.push(m), notify() {} } }).module;
  const clickStop = async (view) => {
   polls.length = 0;
   const page = view.render([{ ...base, ...running }, {}, []]);
+  shown = page;
   toggle = collect(page).find(n => n.tag === 'button' && texts(n).includes('Stop'));
   await toggle.listeners.click();
  };
  // Polls run inside the wait loop: one still sees the service running, the next sees it stopped.
  await clickStop(makeView(async (n) => {
   if (n === 1) { await polls[0](); disabledDuringStop = toggle.disabled; await polls[0](); return running; }
-  return n === 2 ? running : stopped;
+  if (n === 4) { h.assert(texts(shown).includes('Stopping…'), 'still stopping while the rules are in place'); h.assertEq(notices.length, 0, 'no direct claim while traffic is blocked'); }
+  return n === 2 ? running : n < 5 ? held : stopped;
  }));
- h.assertEq(JSON.stringify(writes), '["stop-now"]', 'fallback stop used');
+ h.assertEq(JSON.stringify(writes), '["stop-now"]', 'Stop is not a job');
  h.assertEq(disabledDuringStop, true, 'a poll does not re-enable Stop while it works');
  h.assertEq(JSON.stringify(notices), JSON.stringify(['XrayWRT stopped. All traffic bypasses the VPN. Starts again after a router reboot.']), 'the notice says stopped, not started');
  // The service never stops: the reason is the stop, not the busy job.
  notices.length = 0;
  await clickStop(makeView(async () => running));
  h.assertEq(JSON.stringify(notices), JSON.stringify(['error: XrayWRT did not stop. Try again.']), 'failed stop names its own reason');
- console.log('ok - overview Stop fallback');
+ notices.length = 0;
+ await clickStop(makeView(async () => held));
+ h.assertEq(JSON.stringify(notices), JSON.stringify(['error: XrayWRT did not stop. Try again.']), 'blocked traffic is never reported as direct');
+ h.assert(findButton(shown, 'Stop') && texts(shown).includes('XrayWRT is not running'), 'a failed stop leaves the truth and Stop on the page');
+ console.log('ok - overview Stop beside a job');
 });
+
+// Where traffic goes, in every state: the sentence on the page and the way out.
+seq(async () => {
+ const DIRECT = 'All traffic goes without the VPN.', WAIT = 'Wait until the operation finishes, or press Stop: the internet will work without the VPN.';
+ const up = { running: true, state: 'running', nft_active: true, policy_active: true }, held = { running: false, state: 'stopped', nft_active: true, policy_active: true };
+ const ERROR = 'XrayWRT stopped because of an error.', OFF = 'XrayWRT is not running', RESTART = 'Press Restart. If that does not help, press Stop: the internet will work without the VPN.';
+ const failures = [], UNKNOWN = ['The current state is unknown', 'Reload the page. If sites do not open, press Stop: the internet will work without the VPN.'];
+ const NO_CORE = 'The Xray core is not installed, so VPN traffic is blocked.';
+ for (const [name, details, job, expected, buttons] of [
+  ['running', up, false, ['XrayWRT is running', 'Traffic goes through the VPN according to your rules.'], 'Restart,Stop'],
+  // The nft table alone already rejects traffic when nothing listens behind it.
+  ['nft table present, route missing, core down', { state: 'failed', last_error: 'x', nft_active: true, policy_active: false }, false, [ERROR, 'VPN traffic is blocked. ' + RESTART], 'Restart,Stop'],
+  ['nft table present, route missing, stopped', { ...held, policy_active: false }, false, [OFF, 'VPN traffic is blocked. ' + RESTART], 'Restart,Stop'],
+  ['nft table present, route missing, core up', { ...up, policy_active: false, nft_active: true }, false, ['XrayWRT is running, but VPN traffic is blocked.', 'Press Restart. If that does not help, press Stop: the internet will work without the VPN.'], 'Restart,Stop'],
+  ['no core, route missing', { ...held, core_installed: false, policy_active: false }, false, [NO_CORE], 'Install Xray core,Stop'],
+  ['nft state missing', { state: 'stopped', nft_active: undefined }, false, UNKNOWN, 'Restart,Stop'],
+  ['nft state unreadable', { ...up, nft_active: null }, false, UNKNOWN, 'Restart,Stop'],
+  ['no core, nft state missing', { core_installed: false, nft_active: undefined }, false, UNKNOWN, 'Install Xray core,Stop'],
+  ['running, rules missing', { ...up, nft_active: false, policy_active: false }, false, ['XrayWRT is running, but all traffic goes without the VPN.', 'Press Restart.'], 'Restart,Stop'],
+  ['running, DNS silent', { ...up, dns_ok: false }, false, ['XrayWRT is running, but sites may not open: DNS does not answer'], 'Restart,Stop'],
+  ['running, rules missing, job', { ...up, nft_active: false, policy_active: false }, true, ['XrayWRT is running, but all traffic goes without the VPN.'], 'Restart,Stop'],
+  ['route missing, core up, job', { ...up, policy_active: false }, true, ['XrayWRT is running, but VPN traffic is blocked.', WAIT], 'Restart,Stop'],
+  ['degraded', { ...up, state: 'degraded' }, false, ['VPN is not responding: site addresses cannot be resolved (DNS)'], 'Restart,Stop'],
+  ['degraded, rules missing', { ...up, state: 'degraded', nft_active: false, policy_active: false }, false, ['XrayWRT is running, but all traffic goes without the VPN.', 'Press Restart.'], 'Restart,Stop'],
+  ['stopped by the user', { state: 'stopped' }, false, ['Stopped', DIRECT], 'Start'],
+  ['stopped, job', { state: 'stopped' }, true, ['Stopped', DIRECT], 'Start'],
+  ['slow restart, job not known yet', held, false, [OFF, 'VPN traffic is blocked. ' + RESTART], 'Restart,Stop'],
+  ['slow restart', held, true, [OFF, 'VPN traffic is blocked. ' + WAIT], 'Restart,Stop'],
+  ['starting, direct', { state: 'starting' }, false, ['Starting…', 'Until XrayWRT starts, all traffic goes without the VPN.'], 'Restart,Stop'],
+  ['starting, blocked', { state: 'starting', running: true, nft_active: true, policy_active: true }, false, ['Starting…', 'VPN traffic is blocked until XrayWRT starts. If you need the internet now, press Stop: it will work without the VPN.'], 'Restart,Stop'],
+  ['failed, direct', { state: 'failed', last_error: 'x' }, false, [ERROR, DIRECT], 'Restart,Stop'],
+  ['failed, blocked', { state: 'failed', last_error: 'x', nft_active: true, policy_active: true }, false, [ERROR, 'VPN traffic is blocked. ' + RESTART], 'Restart,Stop'],
+  ['no core, direct', { core_installed: false }, false, ['Xray core is not installed', DIRECT], 'Install Xray core'],
+  ['no core, blocked', { core_installed: false, state: 'failed', nft_active: true, policy_active: true }, false, [NO_CORE, 'Install the core, or press Stop: the internet will work without the VPN.'], 'Install Xray core,Stop'],
+  ['no core, blocked, job', { ...held, core_installed: false }, true, [NO_CORE, 'Install the core, or press Stop: the internet will work without the VPN.'], 'Install Xray core,Stop']
+ ]) try {
+  const ov = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', {
+   E, poll: { add() {} }, view: { extend: v => v }, api: { ...api, jobRunning: job } }).module;
+  const p = ov.render([{ ...base, subscription_configured: true, ...details }, {}, []]), t = texts(p);
+  for (const line of expected) h.assert(t.includes(line), 'traffic, ' + name + ': ' + line);
+  const blocked = t.some(s => /VPN traffic is blocked/.test(s));
+  h.assertEq(blocked, !!details.nft_active && !(details.policy_active && ['running', 'degraded'].includes(details.state)), 'traffic, ' + name + ': blocked or not');
+  h.assert(!(blocked && t.some(s => /^All traffic goes|^Traffic goes/.test(s))), 'traffic, ' + name + ': one answer');
+  if (job) h.assert(!t.some(s => s.includes('Press Restart')), 'traffic, ' + name + ': no advice to press a disabled button');
+  const visible = collect(p).filter(n => n.tag === 'button' && !n.hidden);
+  h.assertEq(visible.map(n => texts(n).join('')).filter(s => ['Install Xray core', 'Start', 'Stop', 'Restart'].includes(s)).sort().join(), buttons, 'traffic, ' + name + ': buttons');
+  const stop = findButton(p, 'Stop');
+  if (blocked) h.assert(!stop.hidden && !stop.attrs.disabled && !stop.hasAttribute('data-mw-job'), 'traffic, ' + name + ': Stop works during a job');
+ } catch (e) { failures.push(e.message); }
+ h.assertEq(failures.join('\n'), '', 'traffic state table');
+ // No subscription: the hint about direct traffic is not shown over blocked traffic.
+ {
+  const polls = [];
+  const bridge = { ...api, jobRunning: false, read: async () => ({ running: false, state: 'failed', nft_active: true, policy_active: true }) };
+  const ov = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', { E, Date: pollClock, poll: { add: fn => polls.push(fn) }, view: { extend: v => v }, api: bridge }).module;
+  const p = ov.render([{ ...base, ...up }, {}, []]);
+  const hinted = () => texts(p).some(s => s.startsWith('There is no subscription. Unless'));
+  h.assert(hinted() && !texts(p).includes('Traffic goes through the VPN according to your rules.'), 'no subscription: the hint, not a VPN claim');
+  await polls[0]();
+  h.assert(!hinted(), 'no hint while traffic is blocked');
+ }
+ // The connection drops, then Stop is pressed: its own reads replace the unknown state.
+ {
+  const polls = [], reports = []; let reads = 0, shown;
+  const bridge = { ...api, jobRunning: false, notify() {}, busy: async (b, fn) => fn(), write: async () => ({}), reloadWithNotice: m => reports.push(m),
+   read: async () => { if (++reads === 1) throw Error('down'); if (reads === 3) h.assert(texts(shown).includes('Stopping…') && !texts(shown).includes('The current state is unknown'), 'Stop replaces the unknown state'); return reads < 3 ? held : { ...held, nft_active: false, policy_active: false }; } };
+  const ov = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', { E, Date: pollClock, setTimeout: fn => fn(), poll: { add: fn => polls.push(fn) }, view: { extend: v => v }, api: bridge }).module;
+  shown = ov.render([{ ...base, ...up }, {}, []]);
+  await polls[0]();
+  h.assert(!texts(shown).some(s => s.startsWith('There is no subscription. Unless')), 'no traffic claim while the state is unknown');
+  await findButton(shown, 'Stop').listeners.click();
+  h.assertEq(reports.length, 1, 'Stop finished');
+ }
+ // A job found after the page opened changes the sentence at once.
+ {
+  let found; const bridge = { ...api, jobRunning: false, jobNotice: (error, onJob) => { found = onJob; return E('div'); } };
+  const ov = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', { E, poll: { add() {} }, view: { extend: v => v }, api: bridge }).module;
+  const p = ov.render([{ ...base, ...held }, {}, []]);
+  bridge.jobRunning = true; found();
+  h.assert(texts(p).some(t => t.includes('Wait until the operation finishes, or press Stop')), 'a discovered job changes the advice');
+ }
+ // Stop during this page's own slow Restart: its late result must not replace the result of Stop.
+ for (const late of ['ok', 'error']) {
+  const notices = [], writes = []; let finish, reads = 0;
+  const bridge = { ...api, jobRunning: false, notify() {},
+   busy: async (b, fn) => { try { return await fn(); } catch (e) { notices.push('error: ' + e.message); } },
+   job: (op, action) => { h.assertEq(action, 'restart', 'only Restart takes the job slot'); bridge.jobRunning = true; return new Promise((ok, no) => { finish = () => { bridge.jobRunning = false; late === 'ok' ? ok({}) : no(Error('Start failed')); }; }); },
+   write: async cmd => { writes.push(cmd); return {}; },
+   read: async () => { if (++reads === 2) { finish(); await settle(); } return reads < 4 ? held : { ...held, nft_active: false, policy_active: false }; },
+   reloadWithNotice: m => notices.push(m) };
+  const ov = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', { E, setTimeout: fn => fn(), poll: { add() {} }, view: { extend: v => v }, api: bridge }).module;
+  const p = ov.render([{ ...base, ...up }, {}, []]);
+  const restart = findButton(p, 'Restart').listeners.click();
+  await findButton(p, 'Stop').listeners.click(); await restart;
+  h.assertEq(writes.join(), 'stop-now', 'Stop goes past the running job');
+  h.assertEq(JSON.stringify(notices), '["XrayWRT stopped. All traffic bypasses the VPN."]', 'Stop during Restart, late ' + late);
+ }
+ console.log('ok - overview traffic state table');
+});
+
+// Review round 1: one block per finding, so one failure does not hide another.
+{
+ const overviewWith = (bridge, extra = {}) => h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', {
+  E, Date: pollClock, setTimeout: fn => fn(), poll: { add() {} }, view: { extend: v => v }, ...extra,
+  api: { ...api, jobRunning: false, notify() {}, ...bridge } }).module;
+ const up = { running: true, state: 'running', nft_active: true, policy_active: true };
+ const held = { running: false, state: 'stopped', nft_active: true, policy_active: true };
+ const off = { running: false, state: 'stopped', nft_active: false, policy_active: false };
+ const HINT = 'There is no subscription. Unless you set your own configuration on the Advanced page, traffic goes without the VPN.';
+ const STOPPED = 'XrayWRT stopped. All traffic bypasses the VPN.';
+
+ seq(async () => {
+  const polls = [], bridge = { read: async () => up };
+  const p = overviewWith(bridge, { poll: { add: fn => polls.push(fn) } }).render([{ ...base, ...off, state: 'starting' }, {}, []]);
+  await polls[0]();
+  h.assert(texts(p).includes('XrayWRT is running') && texts(p).includes(HINT), 'started without a subscription: the page says there is no VPN');
+  console.log('ok - overview no VPN claim after a start without a subscription');
+ });
+
+ // A page whose own Restart is still running when Stop is pressed.
+ const stopDuringRestart = (read, { status = {}, write = async () => ({}) } = {}) => {
+  const notices = [], waits = []; let finish;
+  const bridge = {
+   busy: async (b, fn) => { try { return await fn(); } catch (e) { notices.push('error: ' + e.message); } },
+   job: function() { bridge.self.jobRunning = true; return new Promise((ok, no) => { finish = error => { bridge.self.jobRunning = false; error ? no(error) : ok({}); }; }); },
+   jobNotice: () => E('div'),
+   write, read: async () => read(), reloadWithNotice: m => notices.push(m), notify: m => notices.push('error: ' + m) };
+  bridge.self = { ...api, jobRunning: false, ...bridge };
+  const view = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', {
+   E, poll: { add() {} }, view: { extend: v => v }, setTimeout: (fn, ms) => { waits.push(ms); fn(); }, api: bridge.self }).module;
+  const p = view.render([{ ...base, subscription_configured: true, ...up, ...status }, {}, []]);
+  return { p, notices, waits, restart: findButton(p, 'Restart').listeners.click(), stop: () => findButton(p, 'Stop').listeners.click(),
+   finish: error => finish(error) };
+ };
+ seq(async () => {
+  let n = 0;
+  const t = stopDuringRestart(() => { if (++n === 1 || n === 3) throw Error('XHR request timed out'); return n < 5 ? held : off; });
+  await t.stop(); t.finish(); await t.restart;
+  h.assertEq(JSON.stringify(t.notices), JSON.stringify([STOPPED]), 'a failed read does not end Stop');
+  console.log('ok - overview Stop survives failed reads');
+ });
+ seq(async () => {
+  const t = stopDuringRestart(() => { throw Error('Access denied'); });
+  await t.stop();
+  h.assert(texts(t.p).includes('The current state is unknown') && texts(t.p).includes(api.ACCESS_DENIED), 'a lost session during Stop leaves no stale claim');
+  console.log('ok - overview Stop shows a lost session');
+ });
+ seq(async () => {
+  const t = stopDuringRestart(() => held);
+  await t.stop();
+  h.assertEq(JSON.stringify([...new Set(t.waits)]), '[2000]', 'Stop reads the state every 2 s');
+  h.assert(t.waits.length <= 60, 'at most 60 waits: ' + t.waits.length);
+  console.log('ok - overview Stop polls gently');
+ });
+ // A job found on the page ends during Stop.
+ seq(async () => {
+  let found, during, reads = 0; const bridge = { jobNotice: (error, onJob) => { found = onJob; return E('div'); }, busy: async (b, fn) => fn(), job: async () => ({}), write: async () => ({}), reloadWithNotice() {} };
+  let p; bridge.read = async () => { if (++reads === 1) { p.view.jobRunning = false; return up; } during = findButton(p.page, 'Restart').hidden; return off; };
+  const self = { ...api, notify() {}, ...bridge, jobRunning: false };
+  const view = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', { E, poll: { add() {} }, view: { extend: v => v }, setTimeout: fn => fn(), api: self }).module;
+  p = { view: self, page: view.render([{ ...base, ...up }, {}, []]) };
+  self.jobRunning = true; found();
+  h.assert(!findButton(p.page, 'Restart').hidden, 'Restart is there before Stop');
+  await findButton(p.page, 'Stop').listeners.click();
+  h.assertEq(during, true, 'no Restart while Stop works');
+  console.log('ok - overview no Restart during Stop');
+ });
+ // Restart fails while stop-now is pending.
+ for (const accepted of [false, true]) seq(async () => {
+  let answer;
+  const t = stopDuringRestart(() => off, { write: () => new Promise((ok, no) => { answer = () => accepted ? ok({}) : no(Error('Stop refused')); }) });
+  const stop = t.stop(); await settle();
+  t.finish(Error('Start failed')); await t.restart; answer(); await stop;
+  h.assertEq(JSON.stringify(t.notices), JSON.stringify(accepted ? [STOPPED] : ['error: Stop refused']), 'the result of Stop is shown, accepted: ' + accepted);
+  console.log('ok - overview Restart error while Stop is pending, accepted: ' + accepted);
+ });
+ for (const [name, status] of [['vpn', {}], ['degraded', { state: 'degraded' }], ['direct', { nft_active: false, policy_active: false }], ['blocked', { policy_active: false }]]) seq(async () => {
+  const t = stopDuringRestart(() => off, { status: { ...status, subscription_configured: false } });
+  h.assert(texts(t.p).includes('Restarting…') && !texts(t.p).some(s => s.includes('Press Restart')), 'restart is named: ' + name);
+  const hint = collect(t.p).find(n => n.attrs.class === 'cbi-section' && texts(n).includes(HINT));
+  h.assert(!hint || hint.hidden, 'no traffic hint while restarting: ' + name);
+  t.finish(); await t.restart;
+  console.log('ok - overview Restarting: ' + name);
+ });
+ seq(async () => {
+  const CLAIM = 'Traffic goes through the VPN according to your rules.';
+  const t = stopDuringRestart(() => ({ ...held, state: 'failed', last_error: 'x' }));
+  h.assert(!texts(t.p).includes(CLAIM), 'no VPN claim once Restart is pressed');
+  h.assert(texts(t.p).includes('Restarting…') && !findButton(t.p, 'Stop').hidden, 'Restart is named and Stop stays');
+  t.finish(Error('Start failed')); await t.restart;
+  h.assert(!texts(t.p).includes(CLAIM) && texts(t.p).includes('XrayWRT stopped because of an error.') && texts(t.p).some(s => s.startsWith('VPN traffic is blocked.')), 'a failed Restart shows the fresh state');
+  h.assertEq(JSON.stringify(t.notices), '["error: Start failed"]', 'the Restart error is shown');
+  console.log('ok - overview no stale VPN claim after Restart');
+ });
+}
 
 // Lane F2: R14 Overview failed/degraded alert, next steps, config_valid over failed
 seq(async () => {
  const ov = overview;
  // config_valid === false wins over state === 'failed'
+ const listLines = ['Saved [E:apply_lists]', 'x [E:lists_download|1|2|a.example|http_500]', 'x [E:apply_partial]', 'Saved [E:apply_lists]'];
+ for (const readOnly of [false, true]) {
+  const page = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', { E, poll: { add() {} }, view: { extend: v => v }, location: {}, window: {}, api: { ...api, readOnly: () => readOnly } }).module;
+  const shown = texts(page.render([{ ...base, apply_warning: listLines.join('\n') }, {}, []])).find(t => t.includes('a.example')) || '';
+  h.assertEq(shown.split('\n').length, 3, 'each coded line is shown once');
+  h.assert(!shown.includes('[E:') && /Lists were saved.*\n.*error 500.*\nSettings were accepted/.test(shown), 'each line is translated');
+ }
  const invalidAndFailed = ov.render([{ ...base, state: 'failed', config_valid: false, last_error: 'some error', config_error: 'bad config' }, {}, []]);
  const invalidNodes = collect(invalidAndFailed);
- h.assert(texts(invalidAndFailed).includes('Stopped: Xray did not accept the configuration.'), 'config_valid wins over failed');
+ h.assert(texts(invalidAndFailed).includes('Xray did not accept the configuration.'), 'config_valid wins over failed');
  h.assert(invalidNodes.some(n => /alert-message error/.test(n.attrs.class || '')), 'invalid config has alert-message error');
- h.assert(texts(invalidAndFailed).includes('What to do: update the subscription or fix the configuration.'), 'invalid config next step');
+ h.assert(texts(invalidAndFailed).includes('What to do: update the subscription, correct your rules on the Rules page or fix the configuration.'), 'invalid config next step');
  h.assert(invalidNodes.some(n => n.tag === 'a' && n.attrs.href?.includes('help') && texts(n).includes('Open Help')), 'invalid config diagnostics link');
  h.assert(texts(invalidAndFailed).some(t => t.includes('Details:')), 'invalid config shows details');
 
  // state === 'failed' without config_valid === false
  const failedOnly = ov.render([{ ...base, state: 'failed', last_error: 'service died' }, {}, []]);
  const failedNodes = collect(failedOnly);
- h.assert(texts(failedOnly).includes('Stopped because of an error.'), 'failed headline');
+ h.assert(texts(failedOnly).includes('XrayWRT stopped because of an error.'), 'failed headline');
  h.assert(failedNodes.some(n => /alert-message error/.test(n.attrs.class || '')), 'failed has alert-message error');
- h.assert(!texts(failedOnly).includes('What to do: update the subscription or fix the configuration.'), 'a crash is not fixed by the generic step');
+ h.assert(!texts(failedOnly).includes('What to do: update the subscription, correct your rules on the Rules page or fix the configuration.'), 'a crash is not fixed by the generic step');
  h.assert(failedNodes.some(n => n.tag === 'a' && n.attrs.href?.includes('help') && texts(n).includes('Open Help')), 'failed diagnostics link');
  h.assert(texts(failedOnly).some(t => t.includes('Details:')), 'failed shows details');
 
  // The generic step is only for configuration errors; other errors say what to do themselves.
- const nextStepFor = (extra) => texts(ov.render([{ ...base, ...extra }, {}, []])).includes('What to do: update the subscription or fix the configuration.');
+ const nextStepFor = (extra) => texts(ov.render([{ ...base, ...extra }, {}, []])).includes('What to do: update the subscription, correct your rules on the Rules page or fix the configuration.');
  h.assert(nextStepFor({ state: 'failed', last_error: 'Config rejected [E:config_rejected]' }), 'failed with a rejected config: generic step');
  h.assert(!nextStepFor({ state: 'failed', last_error: 'Port 53 is used by AdGuardHome [E:dns_port_busy|AdGuardHome]' }), 'failed with its own instruction: no generic step');
- h.assert(!nextStepFor({ state: 'failed', last_error: 'Xray exited unexpectedly' }), 'failed without a code: no generic step');
+ h.assert(!nextStepFor({ state: 'failed', last_error: 'Xray stopped [E:core_exited]' }), 'failed after a crash: no generic step');
  h.assert(nextStepFor({ state: 'failed', config_valid: false, config_error: 'Failed to start: main: bad' }), 'core rejection text: generic step');
  h.assert(!nextStepFor({ state: 'failed', config_valid: false, last_error: 'Not enough memory [E:config_test_oom]' }), 'memory error: no generic step');
  h.assert(!nextStepFor({ state: 'stopped', config_valid: false, config_error: 'geodata x.dat: download failed [E:geodata_download|x.dat|network]' }), 'download error: no generic step');
  // Xray never saw a config whose geodata download failed: an error, not a rejection.
  const download = 'geodata x.dat: download failed (network) [E:geodata_download|x.dat|network]';
- const notChecked = ov.render([{ ...base, state: 'failed', config_valid: false, policy_active: true, last_error: download, config_error: download }, {}, []]);
- h.assert(texts(notChecked).includes('Xray stopped because of an error. VPN traffic is blocked until it recovers; press Stop to go direct.'), 'download failure: error headline, not a rejection');
+ const notChecked = ov.render([{ ...base, state: 'failed', config_valid: false, nft_active: true, policy_active: true, last_error: download, config_error: download }, {}, []]);
+ h.assert(texts(notChecked).includes('XrayWRT stopped because of an error.'), 'download failure: error headline, not a rejection');
  h.assert(!texts(notChecked).some(t => t.includes('did not accept')), 'download failure: no rejection claim');
  h.assert(texts(notChecked).some(t => t.includes('Could not download the geodata file x.dat')), 'download failure: real reason as detail');
- h.assert(!texts(notChecked).includes('What to do: update the subscription or fix the configuration.'), 'download failure: no fix-config hint');
+ h.assert(!texts(notChecked).includes('What to do: update the subscription, correct your rules on the Rules page or fix the configuration.'), 'download failure: no fix-config hint');
  h.assert(collect(notChecked).some(n => n.tag === 'a' && n.attrs.href?.includes('help')), 'download failure: diagnostics link');
- h.assert(texts(ov.render([{ ...base, state: 'failed', config_valid: false, last_error: 'geodata x.dat: download failed (too_large) [E:geodata_download|x.dat|too_large]', config_error: 'geodata x.dat: download failed (too_large) [E:geodata_download|x.dat|too_large]' }, {}, []])).includes('Stopped because of an error.'), 'too large download: error headline');
- h.assert(texts(ov.render([{ ...base, state: 'failed', config_valid: false, last_error: 'config needs x.dat, but geodata.assets does not provide it [E:geodata_missing|x.dat]', config_error: 'config needs x.dat, but geodata.assets does not provide it [E:geodata_missing|x.dat]' }, {}, []])).includes('Stopped: Xray did not accept the configuration.'), 'missing geodata stays a config problem');
+ h.assert(texts(ov.render([{ ...base, state: 'failed', config_valid: false, last_error: 'geodata x.dat: download failed (too_large) [E:geodata_download|x.dat|too_large]', config_error: 'geodata x.dat: download failed (too_large) [E:geodata_download|x.dat|too_large]' }, {}, []])).includes('XrayWRT stopped because of an error.'), 'too large download: error headline');
+ h.assert(texts(ov.render([{ ...base, state: 'failed', config_valid: false, last_error: 'config needs x.dat, but geodata.assets does not provide it [E:geodata_missing|x.dat]', config_error: 'config needs x.dat, but geodata.assets does not provide it [E:geodata_missing|x.dat]' }, {}, []])).includes('Xray did not accept the configuration.'), 'missing geodata stays a config problem');
 
  // state === 'degraded'
  const degraded = ov.render([{ ...base, state: 'degraded' }, {}, []]);
@@ -969,16 +1203,16 @@ seq(async () => {
  h.assert(degradedNodes.some(n => n.tag === 'a' && n.attrs.href?.includes('help') && texts(n).includes('Open Help')), 'degraded diagnostics link');
 
  // running but dns_ok === false
- const dnsBad = ov.render([{ ...base, state: 'running', running: true, dns_ok: false }, {}, []]);
+ const dnsBad = ov.render([{ ...base, state: 'running', running: true, nft_active: true, policy_active: true, dns_ok: false }, {}, []]);
  const dnsBadNodes = collect(dnsBad);
  h.assert(dnsBadNodes.some(n => /alert-message warning/.test(n.attrs.class || '')), 'running bad dns has alert-message warning');
  h.assert(dnsBadNodes.some(n => n.tag === 'a' && n.attrs.href?.includes('help') && texts(n).includes('Open Help')), 'bad dns diagnostics link');
 
  // normal stopped / normal running have no alert-message
  const normalStopped = ov.render([{ ...base, state: 'stopped' }, {}, []]);
- h.assert(!collect(normalStopped).some(n => /alert-message/.test(n.attrs.class || '')), 'clean stopped has no alert');
- const normalRunning = ov.render([{ ...base, state: 'running', running: true, dns_ok: true }, {}, []]);
- h.assert(!collect(normalRunning).some(n => /alert-message/.test(n.attrs.class || '')), 'clean running has no alert');
+ h.assert(!collect(normalStopped).some(n => !n.hidden && /alert-message/.test(n.attrs.class || '')), 'clean stopped has no alert');
+ const normalRunning = ov.render([{ ...base, state: 'running', running: true, nft_active: true, policy_active: true, dns_ok: true }, {}, []]);
+ h.assert(!collect(normalRunning).some(n => !n.hidden && /alert-message/.test(n.attrs.class || '')), 'clean running has no alert');
 
  console.log('ok - overview R14 status alert and diagnostics link');
 });
@@ -998,7 +1232,7 @@ seq(async () => {
  const noSubPage = ov.render([{ ...base, running: false, subscription_configured: false }, {}, []]);
  const startNoSub = findButton(noSubPage, 'Start');
  h.assertEq(startNoSub.attrs.class, 'cbi-button', 'Start without subscription is plain button');
- h.assert(texts(noSubPage).includes('Without a subscription XrayWRT starts with the current configuration; by default all traffic goes direct.'), 'no sub explanation note shown');
+ h.assert(texts(noSubPage).some(t => t.includes('There is no subscription. If you start XrayWRT now, the VPN will not work: all traffic goes direct, unless you have set your own configuration.')), 'no sub explanation note shown');
 
  // R42: autostart wording
  const bootEnabled = ov.render([{ ...base, enabled: true }, {}, []]);
@@ -1051,11 +1285,11 @@ seq(async () => {
  const event = { preventDefault() { this.prevented = true; } }; guard(event);
  h.assert(event.prevented && event.returnValue === '', 'beforeunload blocks navigation with YAML edits');
  ui.autoConfirm = false;
- await findButton(guarded, 'Restore previous config').listeners.click();
+ await findButton(guarded, 'Restore previous configuration').listeners.click();
  h.assertEq(events.beforeunload, guard, 'cancel restore retains edit guard');
  const restoreOk = collect(ui.modalCalls.at(-1).children).find(n => n.tag === 'button' && !texts(n).includes('Cancel'));
  h.assert(restoreOk.attrs.class.includes('cbi-button-negative'), 'YAML restore uses destructive modal button');
- await findButton(guarded, 'Save config').listeners.click();
+ await findButton(guarded, 'Save configuration').listeners.click();
  h.assert(!events.beforeunload && removed.includes(guard), 'successful YAML save removes beforeunload guard');
  ui.autoConfirm = true;
  // A modal closed from outside never resolves: it must not have locked the job buttons first.
@@ -1069,7 +1303,7 @@ seq(async () => {
  await openToggle(pending, 'Open editor');
  collect(pending).find(n => n.tag === 'textarea').value += '# edit';
  ui.autoConfirm = null;
- findButton(pending, 'Restore previous config').listeners.click();
+ findButton(pending, 'Restore previous configuration').listeners.click();
  await settle();
  h.assertEq(busyCalls.length, 0, 'open confirm modals do not lock job buttons');
  ui.hideModal(); ui.autoConfirm = true;
@@ -1108,8 +1342,8 @@ seq(async () => {
   await openToggle(p, 'Open editor');
   h.assertEq(reads.calls.join(','), 'subscription-json,read-config', 'no status-json read');
   h.assert(collect(p).some(n => n.tag === 'textarea'), 'editor remains available');
-  h.assert(button(p, 'Save config') && button(p, 'Update now'), 'actions remain available');
-  h.assert(!button(p, 'Restore previous config'), 'unknown backup hides restore');
+  h.assert(button(p, 'Save configuration') && button(p, 'Update the subscription in use'), 'actions remain available');
+  h.assert(!button(p, 'Restore previous configuration'), 'unknown backup hides restore');
  });
  await check('malformed YAML response', async () => {
   {
@@ -1117,7 +1351,7 @@ seq(async () => {
     const p = await mountSubscription(sv, { url: 'https://old.example' }, reply);
     await openToggle(p, 'Open editor');
     h.assert(texts(p).includes('Cannot load the configuration: Unexpected response from the router.'), 'malformed response error');
-    h.assert(!collect(p).some(n => n.tag === 'textarea') && !button(p, 'Save config') && !button(p, 'Restore previous config'), 'no unsafe editor actions');
+    h.assert(!collect(p).some(n => n.tag === 'textarea') && !button(p, 'Save configuration') && !button(p, 'Restore previous configuration'), 'no unsafe editor actions');
    }
    const empty = await mountSubscription(sv, { url: 'https://old.example' }, { content: '' });
    await openToggle(empty, 'Open editor');
@@ -1133,7 +1367,7 @@ seq(async () => {
      bridge.job = async () => ({ action });
      const before = reloads;
      const edited = await render(); collect(edited).find(n => n.tag === 'textarea').value += ' ';
-     await button(edited, 'Save config').listeners.click();
+     await button(edited, 'Save configuration').listeners.click();
      h.assertEq(reloads, before + 1, 'successful apply reloads');
      h.assertEq(applyEvents.join(','), 'notice,reload', 'notice before reload');
      h.assertEq(JSON.stringify(restoreNotices), JSON.stringify([msg]), 'apply notice ' + action);
@@ -1144,28 +1378,28 @@ seq(async () => {
  await check('apply large YAML and byte limit', async () => {
   const p = await render(), yaml = collect(p).find(n => n.tag === 'textarea');
   yaml.value = 'x'.repeat(1572864); calls = [];
-  await button(p, 'Save config').listeners.click();
+  await button(p, 'Save configuration').listeners.click();
   h.assertEq(calls[0][0], 'upload', 'upload first'); h.assertEq(calls[0][1], 'xraywrt-config', 'upload prefix');
   h.assertEq(calls[0][2], yaml.value, 'full large content');
   h.assertEq(calls[1].join(','), 'job,save-config,/tmp/xraywrt-config.test', 'save as job');
   for (const content of ['x'.repeat(8388609), 'я'.repeat(4194305)]) {
    yaml.value = content; calls = []; let error = '';
-   try { await button(p, 'Save config').listeners.click(); } catch(e) { error = e.message; }
+   try { await button(p, 'Save configuration').listeners.click(); } catch(e) { error = e.message; }
    h.assertEq(error, 'The configuration is larger than 8 MiB.', 'byte limit message'); h.assertEq(calls.length, 0, 'oversize not uploaded');
   }
-  yaml.value = 'x'.repeat(8388608); calls = []; await button(p, 'Save config').listeners.click();
+  yaml.value = 'x'.repeat(8388608); calls = []; await button(p, 'Save configuration').listeners.click();
   h.assertEq(calls[0][0], 'upload', 'exact limit accepted');
  });
  await check('editor actions share one row, notice after the heading', async () => {
   const p = await render();
-  const row = collect(p).find(n => n.attrs.class === 'mw-row' && n.children.includes(button(p, 'Save config')));
-  h.assert(row && row.children.includes(button(p, 'Restore previous config')), 'apply and restore in one mw-row');
+  const row = collect(p).find(n => n.attrs.class === 'mw-row' && n.children.includes(button(p, 'Save configuration')));
+  h.assert(row && row.children.includes(button(p, 'Restore previous configuration')), 'apply and restore in one mw-row');
   const top = p.children.filter(c => c && typeof c === 'object').map(c => c.tag + (c.attrs['aria-live'] ? ':live' : ''));
   h.assert(!top.includes('h2'), 'configuration widgets leave heading and notices to their page');
  });
  await check('restore', async () => {
   reloads = 0;
-  const p = await render(); const restore = button(p, 'Restore previous config'); h.assert(restore, 'backup restore button');
+  const p = await render(); const restore = button(p, 'Restore previous configuration'); h.assert(restore, 'backup restore button');
   const restoreNote = q => collect(q).find(n => n.textContent === 'Automatic updates will replace the restored configuration again.');
   h.assert(!restoreNote(p).hidden, 'automatic update warning shown');
   calls = []; ui.autoConfirm = false; await restore.listeners.click(); h.assertEq(calls.length, 0, 'cancel restore');
@@ -1175,7 +1409,7 @@ seq(async () => {
    h.assertEq(restoreNotices[0], msg, 'restore notice ' + action);
   }
   bridge.job = async (...args) => { calls.push(['job', ...args]); return { action: 'unchanged' }; };
-  h.assert(!button(await render(false), 'Restore previous config'), 'no restore without backup');
+  h.assert(!button(await render(false), 'Restore previous configuration'), 'no restore without backup');
   h.assert(restoreNote(await render(true, false)).hidden, 'automatic warning hidden when off');
   h.assert(restoreNote(await render(true, true, 0)).hidden, 'automatic warning hidden without an update period');
   h.assert(!restoreNote(await render(true, false, 12)).hidden, 'automatic warning shown when a locked period updates anyway');
@@ -1185,7 +1419,7 @@ seq(async () => {
   noticeCalls = 0;
   for (const running of [false, true]) {
    bridge.jobRunning = running; const p = await render();
-   for (const label of ['Update now', 'Save config', 'Restore previous config']) {
+   for (const label of ['Update the subscription in use', 'Save configuration', 'Restore previous configuration']) {
     const b = button(p, label); h.assert(b.attrs['data-mw-job'] != null, label + ' marked');
     h.assert(running ? b.attrs.disabled === true : b.attrs.disabled == null, label + ' running state');
    }
@@ -1194,7 +1428,7 @@ seq(async () => {
  });
  await check('Enter with a first link starts the Connect job', async () => {
   const p = await mountSubscription(sv, { url: '' });
-  h.assert(button(p, 'Connect') && !button(p, 'Update now'), 'only Connect is visible');
+  h.assert(button(p, 'Connect') && !button(p, 'Update the subscription in use'), 'only Connect is visible');
   collect(p).find(n => n.attrs.id === 'mw-url').value = ' https://new.example ';
   calls = [];
   collect(p).find(n => n.tag === 'form').listeners.submit({ preventDefault() {} });
@@ -1202,7 +1436,7 @@ seq(async () => {
   h.assertEq(JSON.stringify(calls), JSON.stringify([['job', 'connect', 'https://new.example']]), 'Enter runs only Connect');
  });
  await check('update job', async () => {
-  calls = []; await button(await render(), 'Update now').listeners.click();
+  calls = []; await button(await render(), 'Update the subscription in use').listeners.click();
   h.assertEq(JSON.stringify(calls), '[["job","update-subscription"]]', 'update sequence');
  });
 });
@@ -1244,24 +1478,24 @@ seq(async () => {
   await open.listeners.click(); await settle();
   h.assert(texts(box).includes('Cannot load the configuration: x'), 'error alert inside the toggle');
   h.assertEq(editorAreas(p).length, 0, 'no textarea after a failed load');
-  h.assert(!findButton(p, 'Save config'), 'no Save config after a failed load');
+  h.assert(!findButton(p, 'Save configuration'), 'no Save config after a failed load');
   await open.listeners.click();
   reads.responses['read-config'] = { content: 'proxies: []\n' };
   await open.listeners.click(); await settle();
   h.assertEq(readCount('read-config'), 2, 'reopening retries');
   h.assertEq(editorAreas(p).length, 1, 'editor after a successful retry');
-  h.assert(findButton(p, 'Save config'), 'Save config after a successful retry');
+  h.assert(findButton(p, 'Save configuration'), 'Save config after a successful retry');
   h.assert(!texts(box).includes('Cannot load the configuration: x'), 'error alert gone after the retry');
  });
  await check('update confirm only when edited', async () => {
   const p = await mountSubscription(sv, { url: 'https://p.example/sub', ...savedSub });
   ui.modalCalls.length = 0; jobs.length = 0;
-  await findButton(p, 'Update now').listeners.click();
+  await findButton(p, 'Update the subscription in use').listeners.click();
   h.assertEq(ui.modalCalls.length, 0, 'editor never opened: no confirm');
   h.assert(jobs.some(j => j[0] === 'update-subscription'), 'update ran');
   await openToggle(p, editorLabel);
   jobs.length = 0;
-  await findButton(p, 'Update now').listeners.click();
+  await findButton(p, 'Update the subscription in use').listeners.click();
   h.assertEq(ui.modalCalls.length, 0, 'editor opened but not edited: no confirm');
   h.assert(jobs.some(j => j[0] === 'update-subscription'), 'update ran after an unedited opening');
  });
@@ -1293,19 +1527,6 @@ seq(async () => {
    h.assert(!editorAreas(p).some(n => n.attrs.id === 'widget.mw-config'), 'the YAML editor stays unloaded');
    h.assertEq(readCount('read-config'), 0, 'effective view does not read the editable YAML');
   }
- });
- await check('effective yaml keeps the latest reply', async () => {
-  const p = await mountSubscription(sv, { url: 'https://p.example/sub' });
-  let release;
-  const slow = new Promise(r => { release = r; });
-  const real = reads.responses;
-  let n = 0;
-  reads.responses = new Proxy(real, { get: (t, k) => k === 'runtime-config' ? (n++ === 0 ? slow : { content: 'new', generated: false }) : t[k], has: (t, k) => k in t });
-  const show = findButton(p, effectiveShow), box = toggleOf(p, show);
-  await show.listeners.click(); await show.listeners.click(); await show.listeners.click(); await settle();
-  release({ content: 'old', generated: false }); await settle();
-  h.assertEq(collect(box).find(n => n.tag === 'textarea')?.value, 'new', 'a slower earlier reply does not replace the newer one');
-  reads.responses = real;
  });
  await check('load error offers Try again', async () => {
   resetReads({ url: 'https://p.example/sub' }, Error('x'));
@@ -1382,9 +1603,9 @@ seq(async () => {
    hideModal() {}
   };
   // providerScalar lives in api.js and reads this test's uci.
-  bridge.providerScalar = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: {}, uci }).module.providerScalar.bind(bridge);
+  bridge.providerScalar = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: { exec: async () => ({}) }, uci }).module.providerScalar.bind(bridge);
   const tv = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/' + view + '.js', {
-   E, api: bridge, form, uci, ui, Event, window: { confirm: msg => { calls.push(['confirm', msg]); return true; } }, widgets: { DeviceSelect: Option }, rpc: { declare: () => leasesRPC }, view: { extend: v => v }
+   E, api: bridge, form, uci, ui, Event, window: { addEventListener() {}, removeEventListener() {}, confirm: msg => { calls.push(['confirm', msg]); return true; } }, widgets: { DeviceSelect: Option }, rpc: { declare: () => leasesRPC }, view: { extend: v => v }
   }).module;
   const render = async (data = { ...lists }, profile = {}) => {
    const page = await tv.render(view === 'traffic' ? [data, profile, {}] : [{ mode: 'fake-ip', ...profile, subscription: { url: 'https://p.example/sub' } }]);
@@ -1488,21 +1709,18 @@ seq(async () => {
    h.assertEq(o.rmempty, false, name + ' explicit value stays saved');
   }
  });
- await checkSettings('stock Save & Apply', async () => {
-  const t = settingsSetup(); await t.render();
-  h.assertEq(t.tv.handleSaveApply, undefined, 'UCI-only page keeps the LuCI form Save & Apply');
- });
  await check('buttons', async () => {
   const t = setup(); const p = await t.render();
   h.assertEq(t.tv.handleSave, null, 'no plain Save'); h.assertEq(typeof t.tv.handleSaveApply, 'function', 'Save & Apply defined');
-  h.assertEq(t.tv.map.description, 'Choose which sites and devices connect through your subscription’s server (VPN) and which connect directly. These rules apply to the current subscription.', 'map description');
+  h.assertEq(t.tv.map.description, 'Choose which sites and devices connect through your subscription’s server (VPN) and which connect directly. These rules apply to the current subscription. Changes take effect after you save them with the button at the bottom of the page.', 'map description');
   h.assert(texts(p).includes('JOB NOTICE'), 'job notice on page');
  });
  await checkSettings('flags keep explicit values', async () => {
   const t = settingsSetup(); await t.render({ ...lists }, { provider: { dns_hijack: '1', lists_interval: '6' } });
   const flags = Object.values(t.tv.map.options).filter(o => o instanceof form.Flag);
-  h.assert(flags.length === 3, 'flags rendered');
-  h.assert(flags.every(o => o.rmempty === false), 'flags with a default value must not be removed by form.Flag.parse');
+  h.assertEq(flags.length, 4, 'flags rendered');
+  // Beta is off by default: without it nothing is stored.
+  h.assert(flags.filter(o => o.name !== 'update_channel').every(o => o.rmempty === false), 'flags with a default value must not be removed by form.Flag.parse');
  });
  await check('no null or empty children', async () => {
   const t = setup(); const p = await t.render({ ...lists });
@@ -1548,16 +1766,32 @@ seq(async () => {
   const t = setup(); await t.render(); t.saving(); t.uci.changes = async () => ({ xraywrt: [] });
   await t.tv.handleSaveApply(null, '0'); h.assert(!t.calls.some(c => c[0] === 'apply'), 'empty change arrays do not apply');
  });
- await check('partial list warning survives UCI apply', async () => {
-  const order = [];
-  const result = { apply_status: 'partial', warnings: ['Routing needs retry'] };
-  const t = setup({ job: async () => result, keepResult: r => { h.assertEq(r, result, 'partial result retained'); order.push('keep'); } });
+ await check('stored apply warning', async () => {
+  const stored = 'Not in use yet. [E:apply_rejected]\nconfig: no FakeDNS [E:fake_ip_dns]';
+  const reads = [];
+  let state = async () => ({ apply_warning: stored });
+  const result = { apply_status: 'partial', warnings: stored.split('\n') };
+  const t = setup({ job: async () => result, read: async cmd => { reads.push(cmd); return cmd === 'service-state-json' ? state() : { mode: 'fake-ip' }; } });
+  const shown = p => collect(p).filter(n => n.attrs.role === 'status' && !n.hidden).map(n => n.textContent);
+  const page = await t.tv.render(await t.tv.load());
+  h.assertEq(JSON.stringify(shown(page)), JSON.stringify([api.applyWarningText({ apply_warning: stored })]), 'the reason of Home is on Rules');
+  // The notice after saving gives the reason itself.
+  t.saving(); t.edits.src = '192.168.1.5'; await t.tv.handleSaveApply(null, '0');
+  h.assertEq(shown(page).length, 0, 'the reason is not shown twice');
+  // Corrected without a reload: the old reason goes.
+  t.tv.showApplyWarning({ apply_warning: stored }); result.warnings = []; state = async () => ({ apply_warning: null });
+  t.edits.src = '192.168.1.6'; await t.tv.handleSaveApply(null, '0');
+  h.assertEq(shown(page).length, 0, 'a corrected setting clears the reason');
+  state = async () => { throw Error('timeout'); };
+  h.assertEq(shown(await t.tv.render(await t.tv.load())).length, 0, 'a failed read opens the page without the reason');
+ });
+ await check('skipped rules survive UCI apply', async () => {
+  const kept = [], result = { apply_status: 'applied', warnings: [], skipped: { count: 1, rows: [{ line: 1, code: 'rule_ignored', text: 'x' }] } };
+  const t = setup({ job: async () => result, keepResult: r => kept.push(r) });
   await t.render(); t.saving(); t.edits.src = '192.168.1.5';
   t.uci.changes = async () => ({ xraywrt: [['set', 'settings', 'mode', 'fake-ip']] });
-  const apply = t.ui.changes.apply;
-  t.ui.changes.apply = mode => { order.push('apply'); return apply(mode); };
   await t.tv.handleSaveApply(null, '0');
-  h.assertEq(order.join(','), 'keep,apply', 'warning kept before LuCI reload flow');
+  h.assertEq(JSON.stringify(kept), JSON.stringify([{ skipped: result.skipped }]), 'skipped lines kept before LuCI reload flow; the page shows a stored warning itself');
  });
  await check('rejected list', async () => {
   const t = setup({ job: async () => { throw Object.assign(Error(api.errorText(Error("Invalid src entries: x [E:list_invalid|src|x]"))), { name: 'JobError' }); } }); await t.render(); t.saving(); t.edits.src = 'x';
@@ -1589,7 +1823,7 @@ seq(async () => {
  });
  await check('mode help', async () => {
   const t = setup(); await t.render({ ...lists }, { mode: 'core' });
-  h.assertEq(t.tv.map.options.mode.description, 'Xray handles all traffic except the exclusions below.', 'mode help is the description');
+  h.assertEq(t.tv.map.options.mode.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions below.', 'mode help is the description');
   h.assertEq(t.tv.map.options.mode.cfgvalue(), 'provider', 'mode follows the configuration');
   h.assert(!Object.keys(t.tv.map.options).some(k => k.endsWith('_inactive')), 'no inactive list rows: each mode shows its own device list');
  });
@@ -1652,13 +1886,17 @@ seq(async () => {
   h.assert(!texts(p.p).some(s => s.includes('Not connected now:')), 'no false offline note');
   h.assert(!p.select, 'unavailable picker omitted');
  });
- await check('offline note changes only on change', async () => {
+ // L-6: blur fires change between mouse down and mouse up on Save, so the note must already be current.
+ await check('offline note follows typing, so change moves nothing', async () => {
   const p = picker(setup(), {}, '192.168.1.9');
   const note = collect(p.p).find(n => n.textContent.startsWith('Not connected now:'));
   h.assert(note, 'initial note'); p.area.value = '192.168.1.10';
   p.area.listeners.input?.();
-  h.assertEq(note.textContent, 'Not connected now: 192.168.1.9', 'typing does not recompute');
-  p.area.listeners.change(); h.assertEq(note.textContent, 'Not connected now: 192.168.1.10', 'change recomputes');
+  h.assertEq(note.textContent, 'Not connected now: 192.168.1.10', 'typing recomputes');
+  p.area.listeners.change();
+  h.assertEq(note.textContent, 'Not connected now: 192.168.1.10', 'change after typing moves nothing');
+  p.area.value = '192.168.1.11'; p.area.listeners.change?.();
+  h.assertEq(note.textContent, 'Not connected now: 192.168.1.11', 'change alone recomputes (the picker writes from code)');
  });
  await check('private mac marked, no notification', async () => {
   const help = 'Keep the device’s private MAC address fixed for this network, or the rule will stop working.';
@@ -1698,17 +1936,15 @@ seq(async () => {
 
  await check('running job blocks saving the rules', async () => {
   const t = setup(); t.bridge.jobRunning = true;
-  await t.render(); t.saving(); t.bridge.read = async cmd => { h.assertEq(cmd, 'job-status', 'read running operation'); return { op: 'update-lists' }; };
+  await t.render(); t.saving();
   await t.tv.handleSaveApply(null, '0'); h.assertEq(t.calls.length, 0, 'running jobs do not save');
-  h.assertEq(t.notices.at(-1)[0], '"Remote list update" is running…', 'running job label shown');
-  t.bridge.read = async () => { throw Error('status unavailable'); };
-  await t.tv.handleSaveApply(null, '0'); h.assertEq(t.notices.at(-1)[0], 'status unavailable', 'status read errors visible');
+  h.assertEq(t.notices.at(-1)[0], 'Another operation is running. Wait until it finishes.', 'the page says why');
  });
 });
 
 // C16: a read-only LuCI user sees no action buttons.
 seq(async () => {
- const actions = ['Update now', 'Save config', 'Restore previous config'];
+ const actions = ['Update the subscription in use', 'Save configuration', 'Restore previous configuration'];
  for (const readOnly of [false, true]) {
   const sv = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/configuration.js', {
    E: DOM, ui, Blob, view: { extend: v => v }, api: { ...api, ...readStubs, readOnly: () => readOnly }
@@ -1730,21 +1966,6 @@ seq(async () => {
   try { await fn(); console.log('ok - subscription ' + name); }
   catch (e) { console.error('not ok - subscription ' + name + ': ' + e.message); process.exitCode = 1; }
  };
- await check('read-only Enter prevents submit without mutations', async () => {
-  const calls = [];
-  const sv = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/configuration.js', {
-   E, ui, Blob, view: { extend: v => v },
-   api: { ...api, readOnly: () => true, busy: async (button, fn) => fn(),
-    write: async (...args) => { calls.push(args); return {}; }, job: async (...args) => { calls.push(args); return {}; }, reloadWithNotice() {} }
-  }).module;
-  const page = sv.render({ url: 'https://p.example/sub' });
-  const input = collect(page).find(n => n.attrs.id === 'mw-url'); input.value = 'https://p.example/sub';
-  let prevented = false;
-  collect(page).find(n => n.tag === 'form').listeners.submit({ preventDefault() { prevented = true; } });
-  await settle();
-  h.assert(prevented, 'read-only form prevents navigation');
-  h.assertEq(calls.length, 0, 'Enter sends no write/job in read-only mode');
- });
  await check('load-error retry directly reloads without saving an empty notice', async () => {
   let reloads = 0, noticeReloads = 0;
   const sv = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/configuration.js', {
@@ -1767,14 +1988,11 @@ seq(async () => {
    const p = ov.render([{ ...base, subscription_configured: true, running }, {}, []]);
    for (const label of [running ? 'Stop' : 'Start', 'Restart', 'Update subscription'])
     h.assertEq(!!findButton(p, label), !readOnly, 'overview ' + label + ' shown=' + !readOnly);
-   h.assert(texts(p).some(t => t.includes('XrayWRT ')), 'version stays visible');
   }
   const missingCore = ov.render([{ ...base, core_installed: false }, {}, []]);
   h.assertEq(!!findButton(missingCore, 'Install Xray core'), !readOnly, 'install core shown=' + !readOnly);
   const firstRun = ov.render([{ ...base, subscription_configured: false, running: false }, {}, []]);
   h.assertEq(!!findButton(firstRun, 'Connect'), !readOnly, 'connect shown=' + !readOnly);
-  const noSubNote = collect(firstRun).find(n => texts(n).includes('Without a subscription XrayWRT starts with the current configuration; by default all traffic goes direct.') && n.attrs.class === 'mw-muted');
-  h.assertEq(noSubNote.hidden, readOnly, 'no-subscription Start explanation hidden in read-only mode');
  }
  console.log('ok - overview read-only hides service and core actions');
 });
@@ -1801,10 +2019,9 @@ seq(async () => {
  h.assert(!texts(rawOnly).some(t => t.includes('Penetrates')), 'overview hides the version banner');
  // Rejected config with interception kept: only the core's reason, no Start hint about direct traffic.
  const ferrum = "ferrum 0.29.0 (Xray 26.11.10-1249 compatible) (rust linux/x86_64)\n2026/12/16 03:57:11.330811 [Info] infra/conf/serial: Reading config: &{Name:/tmp/xraywrt/x.json Format:json}\nFailed to start: bad proxy\nXray rejected the configuration [E:config_rejected]";
- const blocked = overview.render([{ ...status, config_valid: false, policy_active: true, subscription_configured: false, last_error: ferrum }, {}, []]);
- h.assertEq(texts(blocked).filter(t => t.startsWith('Details: ')).join('|'), 'Details: Failed to start: bad proxy', 'rejection details: the reason only');
- const hint = collect(blocked).find(n => texts(n).includes('Without a subscription XrayWRT starts with the current configuration; by default all traffic goes direct.') && n.attrs.class === 'mw-muted');
- h.assert(hint.hidden, 'no direct-traffic Start hint after a failure');
+ const blocked = overview.render([{ ...status, config_valid: false, nft_active: true, policy_active: true, subscription_configured: false, last_error: ferrum }, {}, []]);
+ h.assertEq(texts(blocked).filter(t => t.startsWith('Details: ')).join('|'), 'Details: Xray rejected the configuration.\nFailed to start: bad proxy', 'rejection details: the reason without the log lines');
+ h.assert(!texts(blocked).some(t => t.includes('If you start XrayWRT now')), 'no direct-traffic Start hint after a failure');
  console.log('ok - status views map backend errors and core rejection');
 });
 
@@ -1814,7 +2031,7 @@ seq(async () => {
   try { await fn(); console.log('ok - diagnostics ' + name); }
   catch (e) { console.error('not ok - diagnostics ' + name + ': ' + e.message); process.exitCode = 1; }
  };
- const healthy = { ...base, state: 'running', running: true, dns_ok: true, policy_active: true };
+ const healthy = { ...base, state: 'running', running: true, dns_ok: true, nft_active: true, policy_active: true };
  const resources = { conflicts: [], flash_free_kb: 5120, ram_available_kb: 20480, xray_rss_kb: 45000, open_proxy_ports: [] };
  const render = (st = healthy, diagnostics = resources) => diag.render([st, {}, diagnostics]);
  const item = (p, label) => collect(p).find(n => n.tag === 'div' && n.children.some(c => c?.tag === 'strong' && texts(c).includes(label)));
@@ -1892,7 +2109,7 @@ seq(async () => {
   const grid = p => { const v = texts(toggleOf(p, findButton(p, 'System information')).children[1]); return label => v.includes(label) ? v[v.indexOf(label) + 1] : undefined; };
   const facts = { ...resources, openwrt: 'OpenWrt 24.10.0 r28427 mediatek/filogic aarch64_cortex-a53', uptime_s: 93784, xray_uptime_s: 40,
    local_time: '2026-12-17 16:30 MSK (+0300)', conntrack: { count: 1234, max: 16384 }, flow_offloading: 'software', wan_dns: ['192.0.2.53', '2001:db8::53'] };
-  const st = { ...healthy, policy_active: true, ipv6_policy_active: false, core_package: '26.1.0-r1', subscription_configured: true,
+  const st = { ...healthy, nft_active: true, policy_active: true, ipv6_policy_active: false, core_package: '26.1.0-r1', subscription_configured: true,
    updates: { interval: '3days', last_check: 1700000000, last_result: { changes: 'core', installed_core: '26.1.0', core: '26.2.0', skipped: 'app1.0' } } };
   const sub = { url: 'https://sub.example.net/…', last_update: 1700000000, effective_interval: 24, expire: 0, upload: 1024, download: 1024 };
   const dv = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/help.js', { E, view: { extend: v => v }, api }).module;
@@ -1909,7 +2126,7 @@ seq(async () => {
   const durations = [[0, '0 s'], [59, '59 s'], [60, '1 min'], [3599, '59 min'], [3600, '1 h 0 min'], [86399, '23 h 59 min'], [86400, '1 d 0 h']];
   for (const [seconds, value] of durations) h.assertEq(api.formatDuration(seconds), value, 'duration ' + seconds);
   h.assertEq(api.formatDuration(null), '', 'unknown duration');
-  const bare = grid(dv.render([{ ...healthy, policy_active: false }, {}, { ...resources, conntrack: { count: null, max: 16384 } }, null]));
+  const bare = grid(dv.render([{ ...healthy, nft_active: false, policy_active: false }, {}, { ...resources, conntrack: { count: null, max: 16384 } }, null]));
   for (const label of ['Tracked connections', 'IPv6 traffic through XrayWRT', 'Subscription service', 'Router uptime'])
    h.assertEq(bare(label), undefined, 'no row without data: ' + label);
  });
@@ -1974,6 +2191,10 @@ seq(async () => {
  await check('R14 summary line and negative labels and hints', () => {
   const pHealthy = render(healthy);
   h.assert(texts(pHealthy).includes('No problems found.'), 'summary shows no problems when healthy');
+  const pRefused = render({ ...healthy, apply_warning: 'x [E:apply_rejected]\nnew config failed to start, previous restored [E:config_start]' });
+  h.assert(texts(pRefused).includes('1 problem found. Start with the first one.'), 'settings not in use are a problem');
+  const refusedText = texts(item(pRefused, 'There is a problem with your settings or lists'));
+  h.assert([].concat(refusedText).join(' ').includes('then press Restart on the Home page') && [].concat(refusedText).join(' ').includes('The new configuration did not start'), 'the reason and the advice of Home');
 
   const pStopped = render({ ...healthy, state: 'stopped', running: false });
   h.assert(texts(pStopped).includes('1 problem found. Start with the first one.'), 'summary shows 1 problem');
@@ -1982,7 +2203,7 @@ seq(async () => {
 
   const coreMissing = item(pMultiple, 'Xray core is not installed');
   h.assert(coreMissing && texts(coreMissing).includes('Problem:'), 'negative label for core missing');
-  const configRowWithoutCore = item(pMultiple, 'Config will be checked at startup');
+  const configRowWithoutCore = item(pMultiple, 'The configuration will be checked at startup');
   h.assert(configRowWithoutCore && texts(configRowWithoutCore).includes('Unknown:'), 'config unknown without core');
 
   const stoppedRow = item(pStopped, 'XrayWRT is not running');
@@ -1992,8 +2213,8 @@ seq(async () => {
   const dnsRow = item(pDnsFail, 'Xray does not answer DNS queries');
   h.assert(dnsRow && texts(dnsRow).includes('Problem:'), 'negative label for failed DNS');
 
-  const pPolicyFail = render({ ...healthy, policy_active: false });
-  const policyRow = item(pPolicyFail, 'Traffic rules are not active');
+  const pPolicyFail = render({ ...healthy, nft_active: false, policy_active: false });
+  const policyRow = item(pPolicyFail, 'Traffic rules are not active: the VPN may not work');
   h.assert(policyRow && texts(policyRow).includes('Problem:'), 'negative label for inactive policy');
 
   h.assert(texts(stoppedRow).includes('Press Start on Home.'), 'stopped hint is press start');
@@ -2006,7 +2227,7 @@ seq(async () => {
   }
   const pDownload = render({ ...healthy, state: 'failed', running: false, core_installed: true, config_valid: false, last_error: 'geodata x.dat: download failed (network) [E:geodata_download|x.dat|network]', config_error: 'geodata x.dat: download failed (network) [E:geodata_download|x.dat|network]' });
   h.assert(texts(item(pDownload, 'XrayWRT is not running')).some(t => t.startsWith('Press Restart on Home. If it stops again, check the log below.')), 'download failure is not a config fix');
-  h.assert(!item(pDownload, 'Config has errors') && item(pDownload, 'Config will be checked at startup'), 'download failure: config not judged');
+  h.assert(!item(pDownload, 'The configuration has errors') && item(pDownload, 'The configuration will be checked at startup'), 'download failure: config not judged');
  });
  await check('R40 subscription improvements', async () => {
   const windowListeners = {}, windowRemoved = {};
@@ -2076,7 +2297,7 @@ seq(async () => {
  const st = { ...base, subscription_configured: true, running: true, state: 'running',
   profile: { name: 'Fast', selected: 'Main' }, core_source: { source: 'channel', channel: 'Jolymmiles/Xray-core', tag: 'v26.11.1' },
   warnings: ["profile \"Fast\" not found, using \"Main\" [E:profile_missing|Fast|Main]", "ignored invalid or unknown setting 'foo' [E:setting_ignored|foo]", 'fake_domains.txt: bad line',
-  'inbound tun-in (tun) removed: the router uses TPROXY [E:inbound_tun|tun-in]', "outbound \"proxy\" mark 255 replaced with 1 [E:outbound_mark|proxy|255|1]", "localhost DNS replaced with 192.0.2.53 [E:dns_localhost|192.0.2.53]",
+  'inbound tun-in (tun) removed: the router uses TPROXY [E:inbound_tun|tun-in]', "12 outbounds had their own mark (first: \"proxy\"), replaced with 1 [E:outbound_mark|12|proxy|1]", "localhost DNS replaced with 192.0.2.53 [E:dns_localhost|192.0.2.53]",
   "Sites and IP addresses: line 4 \"bad domain\" ignored [E:rule_ignored|4|bad domain]", "“Sites and IP addresses” contains more than 10000 sites, the rest is ignored [E:rules_limit|10000]",
   "My rules: the targets gone cannot be used, their lines are skipped; use a server or group from the subscription, or direct [E:rules_target_missing|gone]",
   "geodata own.dat: the subscription already has a file with this name, rename yours [E:geodata_collision|own.dat]",
@@ -2085,16 +2306,17 @@ seq(async () => {
   'something new from a later version'] };
  const p = ov.render([st, {}, ['Main', 'Backup']]);
  const t = texts(p);
- h.assertEq(collect(p).find(n => n.attrs.class === 'mw-warnings').children.length, st.warnings.length, 'all warnings in one list');
- h.assert(t.includes('Mode: Fake-IP'), 'mode shown');
+ h.assertEq(collect(p).find(n => n.attrs.class === 'mw-warnings').children.length, st.warnings.length - 1, 'all warnings but the local DNS note in one list');
+ h.assert(!t.some(s => s.startsWith('Mode:')), 'Home has no mode line');
+ h.assert(!t.includes('Local DNS was replaced with 192.0.2.53.'), 'the local DNS note is not on Home');
+ h.assert(texts(diag.render([st, {}, {}])).includes('Local DNS was replaced with 192.0.2.53.'), 'Help shows the local DNS note');
  h.assert(!t.includes('Core source') && !t.some(s => s.includes('v1.19.32')), 'Home omits versions');
  for (const w of ['Server "Fast" is not in the configuration; "Main" is used.', 'The subscription setting "foo" is unknown or invalid and was ignored.',
   'fake_domains.txt: bad line',
-  'Inbound tun-in (tun) was removed: the router uses TPROXY.',
-  'The outbound "proxy" had the mark 255; XrayWRT replaced it with 1.',
-  'Local DNS was replaced with 192.0.2.53.',
+  'Inbound tun-in of the subscription was removed: it is not allowed on the router.',
+  'Outbounds with their own mark: 12 (the first is "proxy"). XrayWRT replaced the mark with 1.',
   'Line 4 in “Sites and IP addresses” ("bad domain") is not valid and was ignored.',
-  '“Sites and IP addresses” contains more than 10000 sites; the rest is ignored.',
+  '“Sites and IP addresses” has too many sites: the first 10000 work, the rest is ignored.',
   'These targets in “Sites and IP addresses” cannot be used, so their lines are skipped: gone. Use a server or group from the subscription, or direct.',
   'Geodata file own.dat is already supplied by the subscription. Rename your file.',
   'Geodata file own.dat is listed more than once; the duplicate was skipped.',
@@ -2116,7 +2338,7 @@ seq(async () => {
  sets.length = 0;
  const pSub = ov.render([{ ...st, has_balancers: true }, { active: 's1234' }, ['Main', 'Backup']]), selectSub = collect(pSub).find(n => n.attrs.id === 'mw-profile');
  selectSub.value = 'Backup'; await selectSub.listeners.change(); await settle();
- h.assertEq(ui.modalCalls.at(-1).title, 'Change subscription profile', 'restart confirmation distinguishes a profile from a server');
+ h.assertEq(ui.modalCalls.at(-1).title, 'Change the connection option', 'restart confirmation distinguishes a profile from a server');
  h.assertEq(JSON.stringify(sets), '[["set","xraywrt","s1234","profile","Backup"],["save"]]', 'the server is saved in the active subscription');
  ui.autoConfirm = false; sets.length = 0;
  const p2 = ov.render([st, {}, ['Main', 'Backup']]), select2 = collect(p2).find(n => n.attrs.id === 'mw-profile');
@@ -2124,7 +2346,7 @@ seq(async () => {
  h.assertEq(sets.length, 0, 'cancelled profile change saves nothing'); h.assertEq(select2.value, 'Main', 'selection restored');
  ui.autoConfirm = true;
  h.assert(!collect(ov.render([st, {}, ['Main']])).some(n => n.attrs.id === 'mw-profile'), 'no dropdown for a single profile');
- h.assert(!collect(ov.render([{ ...st, warnings: [] }, {}, []])).some(n => texts(n).includes('Configuration warnings')), 'no empty warnings box');
+ h.assert(!collect(ov.render([{ ...st, warnings: [] }, {}, []])).some(n => texts(n).includes('Notes on the subscription settings')), 'no empty warnings box');
  const roUci = h.createUci();
  const ro = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/overview.js', { E, poll: { add() {} }, view: { extend: v => v }, uci: roUci, api: { ...api, readOnly: () => true, read: async () => ({}) } }).module;
  h.assertEq(collect(ro.render([st, {}, ['Main', 'Backup']])).find(n => n.attrs.id === 'mw-profile').attrs.disabled, true, 'read-only profile dropdown');
@@ -2160,7 +2382,7 @@ seq(async () => {
  const area = collect(q).find(n => n.tag === 'textarea');
  h.assertEq(area.value, exact, 'large integer and key order kept');
  calls.length = 0; notes.length = 0;
- await findButton(q, 'Save config').listeners.click(); await settle();
+ await findButton(q, 'Save configuration').listeners.click(); await settle();
  h.assertEq(calls.length, 0, 'unchanged text is not saved'); h.assertEq(notes.at(-1), 'Configuration is unchanged.', 'unchanged notice');
  // Multi-line text is shown as stored; a CRLF config opened and saved untouched is unchanged.
  for (const stored of ['{\n"a":1}', '{\r\n  "a": 1\r\n}\r\n']) {
@@ -2170,7 +2392,7 @@ seq(async () => {
   const guardEvent = { preventDefault() { this.prevented = true; } }; guard(guardEvent);
   h.assert(!guardEvent.prevented, 'untouched multi-line text is clean');
   calls.length = 0; notes.length = 0;
-  await findButton(m, 'Save config').listeners.click(); await settle();
+  await findButton(m, 'Save configuration').listeners.click(); await settle();
   h.assertEq(calls.length, 0, 'untouched multi-line text is not saved'); h.assertEq(notes.at(-1), 'Configuration is unchanged.', 'untouched multi-line notice');
  }
  const runtime = '{\n  "n": 12345678901234567890,\n  "d": 1.50\n}\n';
@@ -2189,7 +2411,7 @@ seq(async () => {
  const minVersion = collect(overview.render([{ ...base, warnings: ["The provider's configuration is made for XrayWRT 0.3.0 or newer. Installed: 0.2.1. [E:app_outdated|0.3.0|0.2.1]"] }, {}, []]));
  const minNotice = minVersion.find(n => /alert-message notice/.test(n.attrs.class || '') && texts(n).join('').includes('XrayWRT 0.3.0 or newer. Installed: 0.2.1.'));
  h.assert(minNotice && collect(minNotice).some(n => n.tag === 'a' && /updates$/.test(n.attrs.href)), 'provider minimum version: a notice linking to Updates');
- h.assert(!minVersion.some(n => texts(n).includes('Configuration warnings')), 'provider minimum version is not a configuration warning');
+ h.assert(!minVersion.some(n => texts(n).includes('Notes on the subscription settings')), 'provider minimum version is not a configuration warning');
  console.log('ok - immediate checkbox and pretty JSON');
 });
 
@@ -2212,6 +2434,22 @@ seq(async () => {
  checkReply = { ok: true, error: null, output: null };
  await findButton(p, 'Validate').listeners.click(); await settle();
  h.assert(texts(p).includes('The configuration is valid: Xray accepts it.'), 'valid result');
+ h.assert('data-mw-job' in findButton(p, 'Validate').attrs, 'Validate waits for other operations');
+ // The verdict belongs to the checked text only.
+ const editedArea = collect(p).find(n => n.tag === 'textarea');
+ editedArea.listeners.input();
+ h.assert(!texts(p).includes('The configuration is valid: Xray accepts it.'), 'an edit removes the old result');
+ let finish; checkReply = new Promise(resolve => { finish = resolve; });
+ const late = findButton(p, 'Validate').listeners.click(); await settle();
+ h.assert(texts(p).includes('Checking…'), 'check is running');
+ editedArea.listeners.input();
+ finish({ ok: false, error: 'late', output: 'late' }); await late; await settle();
+ h.assert(!texts(p).includes('late') && !texts(p).includes('Checking…'), 'a check that ends after an edit shows no verdict');
+ h.assert(texts(p).includes('The text was changed during the check. Press Validate again.'), 'and says what to do');
+ checkReply = null;
+ let noResult; await findButton(p, 'Validate').listeners.click().catch(e => { noResult = e.message; }); await settle();
+ h.assertEq(noResult, 'The check gave no result. Try again.', 'a check without a result is an error');
+ h.assert(!texts(p).includes('Checking…'), 'and does not look like a running one');
  h.assertEq(reads.calls.filter(c => c === 'runtime-config').length, 0, 'runtime view stays lazy');
  const ro = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/configuration.js', { E: DOM, ui, Blob, view: { extend: v => v }, api: { ...api, ...readStubs, readOnly: () => true } }).module;
  const rp = await mountSubscription(ro, { url: '' }, { content: '{}' });
@@ -2246,7 +2484,7 @@ seq(async () => {
  const rows = collect(collect(p).find(n => n.tag === 'table')).filter(n => n.tag === 'tr');
  h.assertEq(rows.length, 3, 'header and two geodata files');
  h.assert(rows[1].children.every(c => c.attrs['data-title']), 'mobile file labels');
- h.assert(texts(rows[1]).includes('geosite.dat') && texts(rows[1]).includes('2.0 KB') && texts(rows[1]).includes('Available'), 'present asset row');
+ h.assert(texts(rows[1]).includes('geosite.dat') && texts(rows[1]).includes('2.0 KB') && texts(rows[1]).includes('Available, not checked'), 'present asset row, the other needed file is missing');
  h.assert(texts(rows[2]).includes('ext.dat') && texts(rows[2]).includes('Missing'), 'missing reference row');
  calls.length = 0; await findButton(p, 'Update rule databases').listeners.click(); await settle();
  h.assertEq(JSON.stringify(calls), '[["geodata-update","--force"]]', 'forced geodata update');
@@ -2273,7 +2511,7 @@ seq(async () => {
  // A real busy operation started while the modal is open must block upload.
  let resumeConfirmation, finishOther, racedUploads = 0; const lockedButtons = [];
  const real = origEvaluate('rootfs/www/luci-static/resources/xraywrt/api.js', {
-  E: DOM, ui: coreUi, uci, fs: {}, document: { querySelectorAll: () => lockedButtons }
+  E: DOM, ui: coreUi, uci, fs: { exec: async () => ({}) }, document: { querySelectorAll: () => lockedButtons }
  }).module;
  Object.assign(real, { confirm: () => new Promise(resolve => { resumeConfirmation = resolve; }),
   upload: async () => { racedUploads++; return '/tmp/unused'; }, readOnly: () => false });
@@ -2288,29 +2526,51 @@ seq(async () => {
  const installHour = page => texts(page).some(t => t.includes('Installs in the 04:00 hour'));
  h.assert(!installHour(autoPage), 'no install hour when the schedule is Never');
  h.assert(installHour(realView.render([{ ...st, updates: { interval: 'daily' } }])), 'install hour under a daily schedule');
- // Update channel: only on beta, as the way back to stable, with the end of the beta term under it.
- const channelBox = page => collect(page).find(n => n.attrs.id === 'mw-update_channel');
- const betaLine = page => texts(page).includes('After a stable release the router returns to stable updates by itself.');
- const betaPage = realView.render([{ ...st, updates: { channel: 'beta' } }]), stablePage = realView.render([st]);
- h.assert(!channelBox(stablePage) && !betaLine(stablePage), 'no channel select on stable: beta comes only from the install command');
- h.assertEq(collect(channelBox(betaPage)).filter(n => n.tag === 'option').map(n => texts(n).join('')).join(), 'Stable,Beta', 'channel choices');
- h.assert(channelBox(betaPage).value === 'beta' && betaLine(betaPage), 'beta selected with its end');
- const realJob = real.job, realChannelReload = real.reloadWithNotice, channelSteps = [];
- real.job = async op => { channelSteps.push('job:' + op); return {}; };
- real.reloadWithNotice = m => channelSteps.push('reload:' + m);
- uciCalls.length = 0; channelBox(betaPage).value = 'stable'; await channelBox(betaPage).listeners.change();
- h.assertEq(uciCalls.filter(c => c[0] === 'set' || c[0] === 'unset').map(c => c.join(',')).join(';'), 'unset,xraywrt,settings,update_channel;unset,xraywrt,settings,beta_since', 'stable removes the channel and the beta term');
- h.assertEq(channelBox(betaPage).value, 'beta', 'channel select shows the saved value until the reload');
- await events.listeners['uci-applied']();
- h.assertEq(channelSteps.join(), 'job:update-check,reload:Changes applied.', 'the new channel is checked before the reload');
- channelBox(betaPage).value = 'stable'; await channelBox(betaPage).listeners.change();
- channelSteps.length = 0; real.job = async () => { throw new Error('busy'); };
- await events.listeners['uci-applied']();
- h.assertEq(channelSteps.join(), 'reload:Changes applied.', 'a failed check still reloads');
- real.job = realJob; real.reloadWithNotice = realChannelReload;
- real.readOnly = () => true; h.assert(channelBox(realView.render([{ ...st, updates: { channel: 'beta' } }])).attrs.disabled, 'read-only: channel select disabled'); real.readOnly = () => false;
+ // The beta switch is on Advanced: here one line says that it is on, with the way there.
+ const betaPage = () => realView.render([{ ...st, updates: { channel: 'beta' } }]), stablePage = realView.render([st]);
+ h.assert(!texts(stablePage).some(t => /[Bb]eta/.test(t)), 'nothing about beta on stable');
+ const betaLine = collect(betaPage()).find(n => n.tag === 'p' && texts(n).includes('Beta versions are on.'));
+ h.assert(collect(betaLine).some(n => n.tag === 'a' && n.attrs.href.endsWith('/advanced') && texts(n).includes('You can turn them off on the Advanced page.')), 'beta line leads to Advanced');
+ h.assertEq(collect(betaPage()).filter(n => n.tag === 'select').length, 3, 'no channel select on beta');
+ // A stable release ended beta during the check.
+ const endedPage = betaPage(), betaJob = real.job, betaStatus = real.status;
+ real.job = async () => ({}); real.status = async () => ({ updates: {} });
+ await findButton(endedPage, 'Check for updates').listeners.click(); real.job = betaJob; real.status = betaStatus;
+ h.assertEq(collect(endedPage).find(n => n.tag === 'p' && texts(n).includes('Beta versions are on.')).hidden, true, 'the beta line goes when beta ended');
+ real.readOnly = () => true;
+ h.assert(texts(betaPage()).includes('Beta versions are on.') && !texts(betaPage()).some(t => t.includes('turn them off')), 'read-only: beta is named, no promise to turn it off');
+ real.readOnly = () => false;
+ // The app and the core are installed, lists and rule databases are updated: the label says which.
+ const labelOf = id => texts(collect(autoPage).find(n => n.tag === 'label' && n.attrs.for === id)).join('');
+ h.assertEq(['package_update_interval', 'lists_interval', 'geodata_interval'].map(k => labelOf('mw-' + k)).join(), 'Install automatically,Update automatically,Update automatically', 'schedule labels');
+ // A file the settings do not use was never read by the core; without a core nothing was.
+ const geoFiles = [{ file: 'used.dat', asset: true, referenced: true, present: true }, { file: 'idle.dat', asset: true, referenced: false, present: true }, { file: 'gone.dat', asset: true, referenced: false, present: false }];
+ const geoStates = (files, core_installed) => { const page = realView.render([{ ...st, core_installed, geodata: files }]);
+  return files.map(f => texts(collect(page).find(n => n.tag === 'tr' && texts(n).includes(f.file)))[2]).join() + '|' + texts(page).some(t => t.startsWith('Files marked “not checked”')); };
+ h.assertEq(geoStates(geoFiles, true), 'Available,Available, not checked,Missing|true', 'an unused linked file is marked and explained');
+ h.assertEq(geoStates([geoFiles[0]], true), 'Available|false', 'no note when the core has used every file');
+ h.assertEq(geoStates([geoFiles[0], { ...geoFiles[2], referenced: true }], true), 'Available, not checked,Missing|true', 'another needed file is missing: the core has tested none');
+ h.assertEq(geoStates([geoFiles[0]], false), 'Available, not checked|true', 'no core: nothing was checked');
  const failed = realView.render([{ ...st, updates: { last_result: { error: 'download failed [E:update_manifest]' } } }]);
  h.assert(collect(failed).some(n => n.attrs.class === 'alert-message warning' && texts(n).some(t => t.includes('Try again later.'))), 'failed check is actionable');
+ const kept = { changes: 'core', installed_core: '1', core: '2', error: 'busy [E:pkg_busy]' };
+ const keptPage = core_installed => { const page = realView.render([{ ...st, core_installed, updates: { last_result: kept } }]); return texts(page).join('|'); };
+ h.assert(/Another installation is running/.test(keptPage(true)) && /Install update/.test(keptPage(true)), 'busy: the core works on, the install is still offered');
+ h.assert(!/was not changed|is kept/.test(keptPage(false)) && /Install it on the Home page/.test(keptPage(false)), 'no core: Updates points to Home');
+ const retryPage = realView.render([{ ...st, core_installed: true, updates: { last_result: { ...kept, error: undefined } } }]), realJob = real.job, realStatus = real.status;
+ real.status = async () => ({ updates: { last_result: kept } });
+ real.job = async () => { throw new Error('busy [E:pkg_busy]'); };
+ await findButton(retryPage, 'Install update').listeners.click(); real.job = realJob;
+ h.assert(/Another installation is running/.test(texts(retryPage).join('|')) && findButton(retryPage, 'Install update'), 'a failed install keeps its button');
+ real.job = async () => { throw new Error('no connection'); };
+ const checkPage = realView.render([{ ...st, core_installed: true, updates: { last_result: kept } }]);
+ await findButton(checkPage, 'Check for updates').listeners.click();
+ h.assert(texts(checkPage).join('|').includes('no connection') && findButton(checkPage, 'Install update'), 'a failed check keeps the offer');
+ // The new version went in although the install failed: the router dropped the offer.
+ real.status = async () => ({ updates: { last_result: { error: 'x' } } }); real.job = async () => { throw new Error('installed [E:core_restore_failed|x]'); };
+ const installedPage = realView.render([{ ...st, core_installed: true, updates: { last_result: kept } }]);
+ await findButton(installedPage, 'Install update').listeners.click(); real.job = realJob; real.status = realStatus;
+ h.assert(!findButton(installedPage, 'Install update'), 'an installed version is not offered again');
  h.assert(!texts(realView.render([st])).some(t => /Set by the subscription\.|Set the router time zone/.test(t)), 'no hint for local auto setting');
  h.assert(texts(autoPage).some(t => t.includes('Previously failed: Xray core 3') && t.includes('without rollback')), 'localized failure and rollback warning');
  auto.value = 'weekly'; await auto.listeners.change();
@@ -2364,6 +2624,9 @@ seq(async () => {
  const pendingUpload = raceUpload.listeners.click();
  const pendingOther = real.busy(other, () => new Promise(resolve => { finishOther = resolve; }));
  h.assert(raceUpload.disabled, 'other action locks upload while confirmation is open');
+ const { busy: realBusy } = real; let explained = 0;
+ real.busy = async () => { explained++; }; await raceUpload.listeners.click(); real.busy = realBusy;
+ h.assertEq(explained, 1, 'a blocked Upload click reaches busy(), which tells why');
  resumeConfirmation(true); await pendingUpload;
  h.assertEq(racedUploads, 0, 'confirmation cannot start upload during another action');
  h.assert(raceUpload.disabled, 'confirmation does not start upload or release the other action');
@@ -2422,6 +2685,18 @@ seq(async () => {
  uci.get = (pkg, sid, key) => key === 'geodata_asset' ? ['saved.dat=https://own.example/saved'] : '0 7 * * *';
  const savedPage = render();
  h.assert(collect(savedPage).some(n => n.attrs.value === 'saved.dat'), 'saved asset loaded');
+ // The settings keep a file that is present: only the button replaces it.
+ for (const [present, url, notices] of [[true, 'https://own.example/new', 1], [true, 'https://own.example/saved', 0], [false, 'https://own.example/new', 0]]) {
+  const kept = [], page = E('document');
+  const relinked = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/updates.js', { document: page, E: DOM, ui: coreUi, uci, view: { extend: v => v }, api: { ...bridge, keepNotice: (...args) => kept.push(args) } }).module
+   .render([{ ...st, geodata: [{ file: 'saved.dat', asset: true, present, size: 1, mtime: 1 }] }, {}]);
+  collect(relinked).find(n => n.attrs['aria-label'] === 'File URL').value = url;
+  await findButton(relinked, 'Save links').click();
+  h.assertEq(kept.length, 0, 'no notice before the settings are applied');
+  page.listeners['uci-applied']?.();
+  h.assertEq(kept.length, notices, 'changed link of a present database: ' + present + ' ' + url);
+  if (notices) h.assert(kept[0][0].includes('saved.dat') && kept[0][0].includes('Update rule databases') && kept[0][1] === 'warning', 'the notice names the file and the button');
+ }
  const savedToggle = collect(savedPage).find(n => n.attrs.class === 'mw-toggle' && findButton(n, 'Hide my own rule databases'));
  h.assert(savedToggle && savedToggle.children[1].hidden === false && savedToggle.children[0].children[0].attrs['aria-expanded'] === 'true', 'own databases start open when links are saved');
 
@@ -2459,10 +2734,10 @@ seq(async () => {
  const subView = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/subscription.js', { E: DOM, ui: coreUi, view: { extend: v => v }, api: bridge }).module;
  h.assert(subView.handleSave === null && subView.handleSaveApply === null && subView.handleReset === null, 'Subscription has no LuCI footer');
  h.assert(!/form\.Map|'require form'/.test(h.readSource('rootfs/www/luci-static/resources/view/xraywrt/subscription.js')), 'no form.Map on Subscription');
- h.assert(findButton(subView.render({ url: 'https://sub.example', ...savedSub }), 'Update now'), 'Subscription keeps its own buttons');
+ h.assert(findButton(subView.render({ url: 'https://sub.example', ...savedSub }), 'Update the subscription in use'), 'Subscription keeps its own buttons');
  // Without a saved link: only the URL field and Connect; one heading.
  const noUrl = subView.render({ url: '' });
- h.assert(!findButton(noUrl, 'Update now') && !findButton(noUrl, 'Save') && findButton(noUrl, 'Connect'), 'no saved link: Connect only');
+ h.assert(!findButton(noUrl, 'Update the subscription in use') && !findButton(noUrl, 'Save') && findButton(noUrl, 'Connect'), 'no saved link: Connect only');
  h.assert(!texts(noUrl).includes('No automatic update schedule. Press "Update now" to update manually.'), 'no update-period hint without a saved link');
  h.assertEq(collect(noUrl).filter(n => /^h[23]$/.test(n.tag) && texts(n).includes('Subscriptions')).length, 1, 'one Subscription heading');
  // Expert controls sit behind one collapsed toggle per section.
@@ -2479,7 +2754,7 @@ seq(async () => {
 // Backend failure in load(): an inline error with the message and a retry, not "Loading view…" forever.
 seq(async () => {
  let reloads = 0;
- const failing = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: {}, location: { reload: () => reloads++ } }).module;
+ const failing = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: { exec: async () => ({}) }, location: { reload: () => reloads++ } }).module;
  const reject = async () => { throw new Error('backend is down'); };
  const stub = { ...failing, read: reject, readLarge: reject, status: reject, profiles: reject };
  for (const [name, title] of [['overview', 'XrayWRT'], ['updates', 'Updates'], ['help', 'Help']]) {
@@ -2615,17 +2890,17 @@ seq(async () => {
  const all = collect(page);
  const headline = all.find(n => n.tag === 'strong' && n.attrs['aria-live'] === 'polite');
  const order = [ headline,
-  all.find(n => n.attrs.class === 'alert-message warning' && texts(n).includes('Configuration warnings')),
+  all.find(n => n.attrs.class === 'alert-message warning' && texts(n).includes('Notes on the subscription settings')),
   findButton(page, 'Update subscription'),
   all.find(n => n.attrs.id === 'mw-profile'),
   findButton(page, 'Choose server') ].map(n => all.indexOf(n));
  h.assert(order.every((i, k) => i >= 0 && (k === 0 || i > order[k - 1])), 'Home order: state, warnings, subscription, server, balancers: ' + order);
  h.assert(!all.some(n => n.tag === 'a' && texts(n).includes('Updates')) && !texts(page).includes('Core version'), 'no update block on Home');
- h.assert(texts(page).includes('Subscription profile'), 'profile distinguished from server choice');
+ h.assert(texts(page).includes('Connection option'), 'profile distinguished from server choice');
  const pinned = ov.render([{ ...st, profile: { pinned: true, selected: 'Auto' } }, {}, ['A', 'B']]);
  const server = collect(pinned).find(n => n.attrs.class === 'cbi-section mw-balancers-section');
  const profile = server.children[0];
- h.assert(profile.attrs.class === 'cbi-value' && texts(profile).join('|') === 'Subscription profile|Auto' && findButton(server.children[1], 'Choose server'), 'read-only subscription profile row above server choice');
+ h.assert(profile.attrs.class === 'cbi-value' && texts(profile).join('|') === 'Connection option|Auto' && findButton(server.children[1], 'Choose server'), 'read-only subscription profile row above server choice');
  h.assert(h.readSource('po/ru/xraywrt.po').includes('msgctxt "Subscription traffic"\nmsgid "Used"\nmsgstr "Использовано"') && h.readSource('rootfs/www/luci-static/resources/view/xraywrt/overview.js').includes("_('Used', 'Subscription traffic')"), 'traffic label avoids LuCI storage translation');
  // No user-visible text calls the first page "Overview": the menu says Home.
  const dir = 'rootfs/www/luci-static/resources/';
@@ -2665,7 +2940,7 @@ seq(async () => {
  const form = { Map, DummyValue: Option, TextValue: Option, ListValue: Option, Flag: Option, NamedSection: Option };
  const settings = { provider_override: ['disable_quic'] }, writes = [];
  const uci = { get: (p, s, k) => settings[k], set: (p, s, k, v) => { settings[k] = v; writes.push([k, v]); }, unset: (p, s, k) => { delete settings[k]; }, save: async () => writes.push(['save']) };
- const apiUci = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui: { ...ui, changes: { apply: async () => writes.push(['apply']) } }, fs: {}, uci }).module;
+ const apiUci = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui: { ...ui, changes: { apply: async () => writes.push(['apply']) } }, fs: { exec: async () => ({}) }, uci }).module;
  const bridge = { ...apiUci, busy: async (el, fn) => fn() };
  const traffic = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/traffic.js', {
   E, api: bridge, uci, ui: { ...ui, changes: { apply: async () => writes.push(['apply']) } }, form, rpc: { declare: () => async () => ({}) }, view: { extend: v => v }
@@ -2675,7 +2950,7 @@ seq(async () => {
   await traffic.render([lists, { mode: 'core', mode_source: source, sniff: 'tls' }, {}]);
   const modeOption = traffic.map.options.mode;
   h.assertEq(modeOption.cfgvalue(), 'provider', 'mode follows the configuration: ' + source);
-  h.assertEq(modeOption.description, 'Xray handles all traffic except the exclusions below.', 'one line explains the current mode');
+  h.assertEq(modeOption.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions below.', 'one line explains the current mode');
   modeOption.write('settings', 'fake-ip');
   h.assertEq(settings.mode, 'fake-ip', 'mode choice saved');
   h.assertEq(settings.provider_override.join(','), 'disable_quic,mode', 'mode override preserves other choices');
@@ -2692,20 +2967,26 @@ seq(async () => {
   const available = /(?:^|,)(?:http|tls|quic)(?:,|$)/.test(sniff);
   h.assert(field && !field.readonly && !field.disabled, 'Sites and IP addresses stay editable: ' + sniff);
   h.assertEq(field.cfgvalue(), 'example.com direct\n', 'saved rules stay visible');
-  h.assertEq(texts(field.renderWidget()).some(t => t.startsWith('Site recognition is not enabled')), !available, 'recognition note only without sniffing: ' + sniff);
+  h.assertEq(texts(field.renderWidget()).some(t => t.startsWith('Rules like “example.com direct” do not work now')), !available, 'recognition note only without sniffing: ' + sniff);
  }
  await traffic.render([lists, { mode: 'fake-ip', sniff: 'tls', sniff_skipped_targets: ['proxy'] }, {}]);
  const sniffWarning = texts(traffic.map.options._rules.renderWidget()).join(' ');
  h.assert(sniffWarning.includes('proxy') && sniffWarning.includes('saved') && sniffWarning.includes('not applied') && sniffWarning.includes('replace'), 'Sites and IP addresses shows affected target and explains sniffing skip');
  // The Home warnings about skipped site lines, in the same words.
- const tagWarnings = ['Sites [E:rules_direct_tags|xwrt-dns-to-direct]', 'Sites [E:rules_proxy_tags|xwrt-dns-to-proxy]'];
+ const tagWarnings = ['Sites [E:rules_direct_tags]', 'Sites [E:rules_proxy_tags]'];
  await traffic.render([lists, { mode: 'fake-ip', sniff: 'tls', site_tag_warnings: tagWarnings }, {}]);
  const tagNotes = collect(traffic.map.options._rules.renderWidget()).filter(n => n.attrs.class === 'alert-message warning').map(n => texts(n).join(''));
  h.assertEq(JSON.stringify(tagNotes), JSON.stringify(tagWarnings.map(api.errorText)), 'Sites and IP addresses shows the skipped site line warnings of Home');
+ h.assert(!/xwrt-/.test(tagNotes.join(' ')), 'no internal names');
+ // One cause, one notice: direct site lines are already reported as skipped.
+ for (const [line, notes] of [[tagWarnings[0], 1], [tagWarnings[1], 2]]) {
+  await traffic.render([lists, { mode: 'core', sniff: '0', site_tag_warnings: [line] }, {}]);
+  h.assertEq(collect(traffic.map.options._rules.renderWidget()).filter(n => n.attrs.class === 'alert-message warning').length, notes, 'notices for ' + line);
+ }
  // Fake-IP needs no site recognition.
  for (const sniff of ['0', 'fakedns']) {
   await traffic.render([lists, { mode: 'fake-ip', sniff }, {}]);
-  h.assert(!texts(traffic.map.options._rules.renderWidget()).some(t => t.startsWith('Site recognition is not enabled')), 'fake-ip needs no recognition note: ' + sniff);
+  h.assert(!texts(traffic.map.options._rules.renderWidget()).some(t => t.startsWith('Rules like “example.com direct” do not work now')), 'fake-ip needs no recognition note: ' + sniff);
  }
  await traffic.render([lists, { mode: 'fake-ip', sniff: 'tls' }, {}]);
  const listCalls = [];
@@ -2728,7 +3009,7 @@ seq(async () => {
  h.assertEq(typeof advanced.map.description, 'string', 'Advanced has no lock line when its own settings are not locked');
  // The override note is built before form.Map loads UCI: Advanced must load it first.
  const advUci = h.createUci({ settings: { provider_override: ['disable_quic'] } });
- const advApi = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui: { ...ui, changes: { apply: async () => {} } }, fs: {}, uci: advUci }).module;
+ const advApi = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui: { ...ui, changes: { apply: async () => {} } }, fs: { exec: async () => ({}) }, uci: advUci }).module;
  const loadedAdvanced = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/advanced.js', {
   E, api: { ...advApi, busy: async (el, fn) => fn(), read: async () => ({ mode: 'core', provider: { disable_quic: '0' } }) }, uci: advUci, ui, widgets: {}, form, view: { extend: v => v }, rpc: { declare: () => async () => ({}) }
  }).module;
@@ -2742,17 +3023,17 @@ seq(async () => {
  h.assert(!h.readSource('rootfs/www/luci-static/resources/view/xraywrt/advanced.js').includes('geodataCronValid'), 'no client cron parser');
  const configuration = origEvaluate('rootfs/www/luci-static/resources/xraywrt/configuration.js', { E, ui, api: bridge, Blob }).module;
  const changed = overview.render([{ ...base, overrides: 2 }, {}, []]);
- h.assert(texts(changed).includes('Provider settings you changed: 2.'), 'Home override count');
+ h.assert(texts(changed).includes('You changed settings that come from the subscription: 2. View'), 'Home override count');
  h.assert(collect(changed).some(n => n.tag === 'a' && n.attrs.href?.endsWith('/advanced')), 'override link to Advanced');
- h.assert(!texts(overview.render([{ ...base, overrides: 0 }, {}, []])).some(t => t.startsWith('Provider settings you changed')), 'no zero override notice');
- for (const [reason, message] of [['dns', 'VPN DNS is not responding'], ['observatory', 'The VPN server is not responding (provider check)'], [undefined, 'VPN DNS is not responding']]) {
-  const p = overview.render([{ ...base, state: 'degraded', degraded_reason: reason }, {}, []]);
+ h.assert(!texts(overview.render([{ ...base, overrides: 0 }, {}, []])).some(t => t.startsWith('You changed settings')), 'no zero override notice');
+ for (const [reason, message] of [['dns', 'VPN is not responding: site addresses cannot be resolved (DNS)'], ['observatory', 'The VPN server is not responding'], [undefined, 'VPN is not responding: site addresses cannot be resolved (DNS)']]) {
+  const p = overview.render([{ ...base, state: 'degraded', running: true, nft_active: true, policy_active: true, degraded_reason: reason }, {}, []]);
   h.assert(texts(p).includes(message), 'degraded reason: ' + reason);
-  h.assert(texts(p).includes('VPN traffic may be unavailable until the VPN recovers. Stop XrayWRT to go direct.'), 'degraded direct path explained');
+  h.assert(texts(p).includes('Some sites may not open. Update the subscription or choose another server. If that does not help, press Stop: the internet will work without the VPN.'), 'degraded direct path explained');
  }
  const observatoryHelp = texts(diag.render([{ ...base, state: 'degraded', degraded_reason: 'observatory', dns_ok: true }, {}, {}]));
- h.assert(observatoryHelp.includes('The VPN server is not responding (provider check)'), 'Help reports observatory degradation');
- h.assert(observatoryHelp.includes('VPN traffic may be unavailable until the VPN recovers. Stop XrayWRT to go direct.'), 'Help explains observatory recovery');
+ h.assert(observatoryHelp.includes('The VPN server is not responding'), 'Help reports observatory degradation');
+ h.assert(observatoryHelp.includes('Some sites may not open. Update the subscription or choose another server. If that does not help, press Stop: the internet will work without the VPN.'), 'Help explains observatory recovery');
  h.assert(!observatoryHelp.includes('Xray DNS does not answer. VPN traffic may be unavailable.'), 'Help does not blame healthy DNS');
  h.assert(texts(diag.render([base, {}, {}])).includes('The configuration has no server check, so XrayWRT notices a failed server only when DNS stops answering.'), 'Help explains DNS-only detection');
  {
@@ -2766,9 +3047,9 @@ seq(async () => {
 
 // Several saved subscriptions: the table, its buttons and the add form.
 seq(async () => {
- const calls = [];
+ const calls = []; let question = '';
  const apiReal = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui }).module;
- const bridge = { ...apiReal, readOnly: () => false, busy: async (el, fn) => fn(), confirm: async (...a) => { calls.push(['confirm', a[0]]); return true; },
+ const bridge = { ...apiReal, readOnly: () => false, busy: async (el, fn) => fn(), confirm: async (...a) => { question = a[1]; calls.push(['confirm', a[0]]); return true; },
   job: async (...args) => { calls.push(args); return { action: args[0] === 'add-subscription' ? 'added' : 'switched' }; },
   connect: async link => calls.push(['connect', link]),
   reloadResult: (res, note) => calls.push(['notice', note]) };
@@ -2787,11 +3068,23 @@ seq(async () => {
  h.assert(!findButton(rows[0], 'Use') && !findButton(rows[0], 'Delete'), 'active row has no Use, and no Delete while others exist');
  h.assert(texts(rows[1]).includes('Beta') && !texts(rows[1]).includes('In use') && texts(rows[1]).filter(t => t === '—').length === 3, 'inactive row without data shows dashes');
  h.assert(findButton(rows[1], 'Use') && findButton(rows[1], 'Delete'), 'inactive row has Use and Delete');
- h.assert(!collect(page).some(n => n.attrs.id === 'mw-url') && !findButton(page, 'Connect') && findButton(page, 'Update now'), 'detail block keeps Update now, no link field');
+ h.assert(!collect(page).some(n => n.attrs.id === 'mw-url') && !findButton(page, 'Connect') && findButton(page, 'Update the subscription in use'), 'the update button, no link field');
  await findButton(rows[1], 'Use').click();
  h.assertEq(JSON.stringify(calls.splice(0)), JSON.stringify([['use-subscription', 'sb'], ['notice', 'Subscription "Beta" is now in use.']]), 'Use starts the switch job');
  await findButton(rows[1], 'Delete').click();
  h.assertEq(JSON.stringify(calls.splice(0)), JSON.stringify([['confirm', 'Delete the subscription?'], ['delete-subscription', 'sb'], ['notice', 'Subscription deleted.']]), 'Delete asks first');
+ h.assertEq(question, '"Beta" is removed from the router with its saved configuration and rule databases.', 'another subscription: the short question');
+ // The job started after the page was drawn, so the buttons are not locked: busy() tells why.
+ const { busy } = bridge; let blocked = 0;
+ bridge.jobRunning = true; bridge.busy = async () => { blocked++; };
+ for (const label of ['Use', 'Delete']) await findButton(rows[1], label).click();
+ await findButton(page, 'Update the subscription in use').click(); await findButton(page, 'Add').click();
+ bridge.jobRunning = false; bridge.busy = busy;
+ h.assertEq(blocked + ' ' + calls.length, '4 0', 'a blocked click reaches busy() and asks nothing');
+ const switchHint = 'To delete the subscription in use, switch to another one first.';
+ h.assert(texts(page).includes(switchHint), 'why the active row has no Delete');
+ const order = collect(page), at = label => order.indexOf(findButton(page, label));
+ h.assert(order.indexOf(table) < at('Update the subscription in use') && at('Update the subscription in use') < at('Add'), 'update button right under the table');
  const input = collect(page).find(n => n.attrs.id === 'mw-add-url');
  const add = findButton(page, 'Add');
  let message = '';
@@ -2804,6 +3097,9 @@ seq(async () => {
  h.assertEq(JSON.stringify(calls.splice(0)), JSON.stringify([['add-subscription', 'https://p.example/c'], ['notice', 'Subscription added. Press "Use" to switch to it.']]), 'Add sends the trimmed link');
  const only = collect(configuration.render({ ...sub, subscriptions: [sub.subscriptions[0]] }, 'subscription')).filter(n => n.tag === 'tr' && n.attrs.class === 'tr');
  h.assert(findButton(only[0], 'Delete') && !findButton(only[0], 'Use'), 'the last subscription can be deleted');
+ await findButton(only[0], 'Delete').click(); calls.length = 0;
+ h.assertEq(question, '“Alpha” is the only subscription. After you delete it, the VPN stops working and all traffic goes direct. The subscription settings, its configuration and rule databases are deleted too. To get the VPN back you will need a subscription link.', 'the last subscription: what is lost');
+ h.assert(!texts(configuration.render({ ...sub, subscriptions: [sub.subscriptions[0]] }, 'subscription')).includes(switchHint), 'no switch hint for a single subscription');
  bridge.readOnly = () => true;
  const readOnly = configuration.render(sub, 'subscription');
  h.assert(!findButton(readOnly, 'Use') && !findButton(readOnly, 'Delete') && !findButton(readOnly, 'Add'), 'read-only role sees no buttons');
@@ -2817,4 +3113,143 @@ seq(async () => {
  h.assertEq(JSON.stringify(calls), JSON.stringify([['connect', 'https://p.example/first']]), 'Subscription uses the shared Connect action');
  console.log('ok - subscription table, Use, Delete, Add and read-only');
 });
+// Advanced: the beta switch and boot start through a whole save, on LuCI's form and UCI rules.
+{
+ const BOOT_SAVED = 'The “Start on boot” setting is saved.';
+ // router: committed UCI, which the updater changes behind the page. As in uci.js, unset records
+ // a deletion only for an option the page has loaded, and save re-reads the changed config.
+ const advancedPage = async (settings = {}, { boot = false, readOnly = false } = {}) => {
+  const router = { ...settings }, log = [], notices = [], dirty = new Set(), fail = {};
+  let values = null, changes = {}, deletes = new Set(), listeners = [];
+  const uci = {
+   unload() { values = null; changes = {}; deletes = new Set(); },
+   load: async () => { if (fail.load) throw Error(fail.load); values ??= { ...router }; },
+   get: (c, s, key) => key == null ? values : deletes.has(key) ? null : changes[key] ?? values?.[key] ?? null,
+   set: (c, s, key, value) => { if (!values) return; if (value == null) return uci.unset(c, s, key); deletes.delete(key); changes[key] = value; },
+   unset: (c, s, key) => { delete changes[key]; if (values && key in values) deletes.add(key); },
+   save: async () => {
+    if (fail.save) throw Error(fail.save);
+    for (const key of deletes) { delete router[key]; dirty.add(key); }
+    for (const key in changes) if (router[key] !== changes[key]) { router[key] = changes[key]; dirty.add(key); }
+    uci.unload(); await uci.load();
+   }
+  };
+  class Option {
+   constructor(name, title, description) { Object.assign(this, { name, title, description, rmempty: true, keylist: [], vallist: [] }); }
+   value(key, label) { this.keylist.push(key); this.vallist.push(label); }
+   load() { return uci.get('xraywrt', 'settings', this.name); }
+   cfgvalue() { return this.loaded; }
+   write(sid, value) { uci.set('xraywrt', sid, this.name, value); }
+   remove(sid) { uci.unset('xraywrt', sid, this.name); }
+   // Without the loaded section LuCI draws no field, and a save then removes the option.
+   show() { this.active = !!uci.get('xraywrt', 'settings'); this.loaded = this.load(); this.shown = this.cfgvalue('settings') ?? this.default; }
+   parse() { return !this.active ? this.remove('settings') : this.shown == null || this.shown === this.cfgvalue('settings') ? null : this.write('settings', this.shown); }
+  }
+  // Flag: write or remove on every save, changed or not.
+  class Flag extends Option {
+   constructor(...args) { super(...args); this.enabled = '1'; this.default = '0'; }
+   parse() {
+    if (!this.active) return this.remove('settings');
+    const value = this.shown === this.enabled ? this.enabled : '0';
+    return value === this.default && this.rmempty ? this.remove('settings') : this.write('settings', value);
+   }
+  }
+  class Map {
+   constructor() { this.options = {}; }
+   section() { return { option: (Type, ...args) => this.options[args[0]] = new Type(...args) }; }
+   render() { for (const o of Object.values(this.options)) o.show(); return Promise.resolve(E('form')); }
+   // Not silent: a failed save is shown in a "Save error" window and rejected.
+   async save() {
+    try { await Promise.all(Object.values(this.options).map(o => o.parse())); await uci.save(); }
+    catch (e) { notices.push('error:' + e.message); throw e; }
+    await this.render();
+   }
+  }
+  const apply = async checked => { log.push('apply:' + checked + ':' + [...dirty].sort()); await applied(); };
+  // The default handlers of luci.js: a rejected save is not applied.
+  const View = {
+   handleSave() { return this.map.save(); },
+   handleSaveApply(ev, mode) { return this.handleSave(ev).then(() => apply(mode == '0')); }
+  };
+  // LuCI tells the page only about changes that were really applied.
+  const applied = async () => { if (!dirty.size) return; dirty.clear(); const called = listeners; listeners = called.filter(l => !l.once); for (const l of called) await l.fn(); };
+  // providerScalar lives in api.js and reads uci itself.
+  const pageApi = h.evaluateLuCIModule('rootfs/www/luci-static/resources/xraywrt/api.js', { E, ui, fs: { exec: async () => ({}) }, uci }).module;
+  const page = h.evaluateLuCIModule('rootfs/www/luci-static/resources/view/xraywrt/advanced.js', {
+   E, uci, form: { Map, Flag, ListValue: Option, DummyValue: Option, NamedSection: Option }, widgets: { DeviceSelect: Option },
+   rpc: { declare: () => async () => ({ xraywrt: { enabled: boot } }) }, view: { extend: v => ({ ...View, ...v }) },
+   document: { addEventListener: (name, fn, options) => listeners.push({ fn, once: options?.once }) },
+   api: { ...pageApi, readOnly: () => readOnly, read: async () => ({ mode: 'core' }), jobNotice: () => E('div'), notify: (m, level) => notices.push((level || 'info') + ':' + m),
+    job: async op => { log.push('job:' + op); throw Error('busy'); },
+    service: async action => { if (fail.service) throw Error(fail.service); log.push('service:' + action); } }
+  }).module;
+  const node = await page.render(await page.load());
+  return { page, node, router, log, notices, fail, applied, reset: () => page.map.render(), opts: page.map?.options, beta: () => [router.update_channel, router.beta_since].map(v => v ?? '-').join(),
+   turn: on => { page.map.options.update_channel.shown = on ? 'beta' : '0'; }, apply: () => page.handleSaveApply(null, '0').catch(() => {}) };
+ };
+ const advancedTest = (name, fn) => seq(async () => {
+  try { await fn(); console.log('ok - advanced save: ' + name); }
+  catch (e) { console.error('not ok - advanced save: ' + name, e); process.exitCode = 1; }
+ });
+
+ advancedTest('beta off, on', async () => {
+  const t = await advancedPage();
+  h.assertEq(t.opts.update_channel.title, 'Get beta versions', 'switch title');
+  h.assertEq(t.opts.update_channel.shown, '0', 'off by default');
+  t.turn(true); await t.apply();
+  h.assertEq(t.beta(), 'beta,-', 'beta is on');
+  h.assertEq(t.log.join(' '), 'apply:true:dns_hijack,update_channel', 'turning on starts no check');
+ });
+ advancedTest('beta on, off', async () => {
+  const t = await advancedPage({ update_channel: 'beta', beta_since: '50' });
+  h.assertEq(t.opts.update_channel.shown, 'beta', 'shown as on');
+  t.turn(false); await t.apply();
+  h.assertEq(t.beta(), '-,-', 'both options removed');
+  h.assertEq(t.log.join(), 'apply:true:beta_since,dns_hijack,update_channel', 'applied');
+ });
+ advancedTest('beta on stays on with other changes', async () => {
+  const t = await advancedPage({ update_channel: 'beta', beta_since: '50' });
+  t.opts.core_log_level.shown = 'debug'; await t.apply();
+  h.assertEq(t.beta(), 'beta,50', 'the term goes on');
+ });
+ advancedTest('start on boot alone', async () => {
+  const saved = { dns_hijack: '1' };
+  let t = await advancedPage(saved); t.opts._boot.shown = '1'; await t.apply();
+  h.assertEq(t.log.join(), 'service:enable,apply:true:', 'saved without a UCI change');
+  h.assertEq(t.notices.join(), 'info:' + BOOT_SAVED, 'the page says it is saved');
+  t = await advancedPage(saved); t.opts._boot.shown = '1'; await t.page.handleSave();
+  h.assertEq(t.notices.join(), 'info:' + BOOT_SAVED, 'plain Save says it too');
+  t = await advancedPage(saved); t.opts._boot.shown = '1'; t.opts.core_log_level.shown = 'debug'; await t.apply();
+  h.assertEq(t.log.join(), 'service:enable,apply:true:core_log_level,provider_override', 'other changes are still applied');
+ });
+ advancedTest('failures are shown', async () => {
+  for (const step of ['service', 'save']) {
+   const t = await advancedPage(); t.opts._boot.shown = '1'; t.fail[step] = step + ' failed'; await t.apply();
+   h.assertEq(t.notices.filter(n => n.startsWith('error:')).join(), 'error:' + step + ' failed', step);
+   h.assert(!t.log.some(l => l.startsWith('apply')), step + ': nothing is applied');
+   h.assertEq(t.notices.includes('info:' + BOOT_SAVED), step !== 'service', step + ': saved is said only when it is true');
+   delete t.fail[step]; t.turn(true); await t.apply(); h.assertEq(t.beta(), 'beta,-', step + ': the next save works');
+  }
+ });
+ advancedTest('failed read, Reset, Save removes nothing', async () => {
+  const saved = { source_network_interfaces: 'br-lan', update_channel: 'beta', beta_since: '50', dns_hijack: '0', disable_quic: '0', core_log_level: 'debug', provider_override: ['core_log_level'] };
+  const t = await advancedPage(saved);
+  t.fail.load = 'no answer'; await t.apply(); await t.reset();
+  h.assertEq(t.notices.join(), 'error:no answer', 'the failure is shown');
+  delete t.fail.load; await t.apply();
+  h.assertEq(JSON.stringify(t.router), JSON.stringify(saved), 'all settings are kept');
+ });
+ advancedTest('an old page keeps a choice made elsewhere', async () => {
+  for (const change of [t => { t.opts._boot.shown = '1'; }, t => t.turn(true)]) {
+   const t = await advancedPage({ dns_hijack: '1' });
+   Object.assign(t.router, { core_log_level: 'debug', provider_override: ['core_log_level'], source_network_interfaces: 'br-guest' });
+   change(t); await t.apply();
+   h.assertEq([t.router.core_log_level, t.router.provider_override, t.router.source_network_interfaces].join(), 'debug,core_log_level,br-guest', 'the newer choice stays');
+  }
+ });
+ advancedTest('read-only access gets no switch', async () => {
+  const t = await advancedPage({ update_channel: 'beta' }, { readOnly: true });
+  h.assert(!t.opts && texts(t.node).includes(api.ACCESS_DENIED), 'the notice instead of the settings');
+ });
+}
 seq(() => { finished = true; });

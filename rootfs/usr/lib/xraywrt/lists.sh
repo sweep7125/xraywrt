@@ -158,18 +158,16 @@ lists_rule_targets() {
 # as in the generator.
 lists_rules_entries() (
 	set -o pipefail
-	[ -e "$RULES_FILE" ] || return 0
-	[ -r "$RULES_FILE" ] || return 1
 	[ -s "$RULES_FILE" ] || return 0
+	[ -r "$RULES_FILE" ] || return 1
 	if [ "$1" = direct ] && [ "$(profile_get skip-direct)" = 1 ]; then return 0; fi
 	lists_rule_targets | lists_rules entries "$RULES_FILE" "$1"
 )
 
 # Every list link of My rules, whatever its target.
 lists_rules_urls() {
-	[ -e "$RULES_FILE" ] || return 0
-	[ -r "$RULES_FILE" ] || return 1
 	[ -s "$RULES_FILE" ] || return 0
+	[ -r "$RULES_FILE" ] || return 1
 	lists_rules urls "$RULES_FILE"
 }
 
@@ -344,7 +342,9 @@ lists_classify() {
 # Rows of a fetched list without comments and without the @tags of geosite
 # sources after the first word; words are joined by one space.
 lists_remote_rows() {
-	sed 's/#.*//' "$@" | awk '
+	sed 's/#.*//' "$@" | LC_ALL=C awk '
+		# A byte order mark is no row.
+		NR == 1 { sub(/^\357\273\277/, "") }
 		{ gsub(/[[:space:]]/, " "); out = $1; for (i = 2; i <= NF; i++) if (substr($i, 1, 1) != "@") out = out " " $i }
 		NF { print out }
 	'
@@ -526,39 +526,56 @@ lists_remote_due() {
 	[ -n "$(find "$checked" -mmin +$((LISTS_INTERVAL * 60 - 5)) 2>/dev/null)" ]
 }
 
-# Record a failure in the caller's first_error and failed (dynamic scope).
+# All remote list URLs when the hourly tick has to fetch one of them, else nothing.
+lists_due_urls() (
+	[ "$LISTS_INTERVAL" -gt 0 ] || return 0
+	urls="$(lists_urls)" || return 1
+	count=0
+	set -f
+	for url in $urls; do
+		[ "$count" -lt "$LISTS_REMOTE_MAX_URLS" ] || break
+		count=$((count + 1))
+		if ! cache="$(lists_cache_file "$url")" || lists_remote_due "$cache"; then
+			printf '%s\n' "$urls"
+			break
+		fi
+	done
+)
+
+# lists_remote_fail <message> <code> <host>
+# Record a failure in the caller's first_error, first_code, first_host and failed (dynamic scope).
 lists_remote_fail() {
 	warn "$1"
-	[ -n "$first_error" ] || first_error="$1"
+	[ -n "$first_error" ] || { first_error="$1"; first_code="$2"; first_host="$3"; }
 	failed=$((failed + 1))
 }
 
 # A regexp the installed core rejects would stop it at the next start: new
 # regexp rows are tested with a config of one rule before they reach the cache.
-# Prints the reason when they cannot be used.
+# Prints the error code and the reason when they cannot be used.
 lists_regexps_check() {
 	local new="$1" cache="$2" config="$PKG_TMP_DIR/list-regexp.$$.json" domains="" rc=0
 
 	grep -q '^regexp:' "$new" || return 0
 	[ "$(grep '^regexp:' "$new" | sha256sum)" != "$(grep '^regexp:' "$cache" 2>/dev/null | sha256sum)" ] || return 0
-	[ -x "$XRAY_BIN" ] || { echo "the core is missing to check its regexp rows"; return 1; }
+	[ -x "$XRAY_BIN" ] || { echo "lists_core_missing the core is missing to check its regexp rows"; return 1; }
 	if ! domains="$(grep '^regexp:' "$new" | xraywrt-json lines)" ||
 		! printf '{"routing":{"rules":[{"domain":%s,"outboundTag":"direct"}]},"outbounds":[{"protocol":"freedom","tag":"direct"}]}\n' "$domains" >"$config"; then
 		rm -f "$config"
-		echo "its regexp rows could not be checked"
+		echo "lists_unread its regexp rows could not be checked"
 		return 1
 	fi
 	xray_config_test_run "$config" "$XRAY_BIN" "$XRAY_SHARE_DIR" || rc=$?
 	rm -f "$config"
 	# Killed (OOM, like config_test_oom): the regexp is not to blame.
-	[ "$rc" -le 128 ] || { echo "not enough memory to check its regexp rows"; return 1; }
-	[ "$rc" = 0 ] || { echo "the core does not accept a regexp in it"; return 1; }
+	[ "$rc" -le 128 ] || { echo "lists_unread not enough memory to check its regexp rows"; return 1; }
+	[ "$rc" = 0 ] || { echo "lists_regexp the core does not accept a regexp in it"; return 1; }
 }
 
 # Fetch due remote lists into the cache. Prints "changed" or "unchanged".
 lists_update_remote() {
-	local force="${1:-0}" urls="" url="" cache="" tmp="" reason="" count=0 changed=0 failed=0 first_error=""
-	local total="" next_total="" rule_urls="" old_sites=""
+	local force="${1:-0}" urls="" url="" cache="" tmp="" reason="" count=0 changed=0 failed=0 first_error="" first_code="" first_host="" first_detail="" host=""
+	local total="" rule_urls="" old_sites=""
 
 	urls="${2-$(lists_urls)}" || return 1
 	rule_urls="$(lists_rules_urls)" || return 1
@@ -574,13 +591,12 @@ lists_update_remote() {
 			break
 		}
 		count=$((count + 1))
-		if ! cache="$(lists_cache_file "$url")"; then
-			lists_remote_fail "Remote list cache key failed: $(url_host "$url")"
-			continue
-		fi
+		host="$(url_host "$url")"
+		cache="$(lists_cache_file "$url")" || return 1
 		[ "$force" = "1" ] || lists_remote_due "$cache" || continue
 		if ! http_fetch "$url" "$tmp" "$LISTS_REMOTE_MAX_BYTES" "$LISTS_REMOTE_TIMEOUT" 0; then
-			lists_remote_fail "Remote list fetch failed: $(url_host "$url") ($FETCH_ERROR)"
+			[ -n "$first_error" ] || first_detail="$FETCH_ERROR"
+			lists_remote_fail "Remote list fetch failed: $host ($FETCH_ERROR)" lists_download "$host"
 			continue
 		fi
 		lists_remote_rows "$tmp" >"$tmp.rows"
@@ -592,44 +608,34 @@ $rule_urls
 " in *"
 $url
 "*) lists_site_rows "$tmp.rows" >>"$tmp.clean" || {
-			lists_remote_fail "Remote list not used, its sites could not be read, previous copy kept: $(url_host "$url")"
+			lists_remote_fail "Remote list not used, its sites could not be read: $host" lists_unread "$host"
 			continue
 		} ;; esac
-		# An error page or empty body must not wipe a working list.
-		if ! grep -qv '^include:' "$tmp.clean" && [ -s "$cache" ]; then
-			lists_remote_fail "Remote list has no valid entries, previous copy kept: $(url_host "$url")"
+		# An error page is no list, and an empty body must not wipe a working one.
+		if ! grep -qv '^include:' "$tmp.clean" && { [ -s "$tmp.rows" ] || [ -s "$cache" ]; }; then
+			lists_remote_fail "Remote list has no valid entries, not used: $host" lists_refused "$host"
 			continue
 		fi
 		if cmp -s "$tmp.clean" "$cache"; then
 			: >"$(lists_stamp_file "$cache")" && touch "$PKG_STATE_DIR/lists-stamp"
 		elif ! reason="$(lists_regexps_check "$tmp.clean" "$cache")"; then
-			lists_remote_fail "Remote list not used, $reason, previous copy kept: $(url_host "$url")"
+			lists_remote_fail "Remote list not used, ${reason#* }: $host" "${reason%% *}" "$host"
 		else
-			# Count once, only when a fetch would change a cache. Failed writes
-			# do not consume space; replacing a cache releases its old bytes.
-			if [ -z "$total" ]; then
-				# Globbing is off for provider URLs; re-enable it only in this subshell.
-				# (OpenWrt BusyBox may lack find -exec {} +.)
-				total="$(set +f; { cat "$POLICY_CACHE_DIR"/*.txt 2>/dev/null || true; } | wc -c)"
-				total="${total##* }"
-			fi
-			if ! next_total="$({ wc -c "$tmp.clean" "$cache" 2>/dev/null || true; } | awk -v total="$total" -v max="$LISTS_CACHE_MAX_TOTAL" '
-				NR == 1 { size = $1 }
-				NR == 2 && $2 != "total" { old = $1 }
-				END { n = total + size - old; if (n > max) exit 1; printf "%.0f", n }
-			')"; then
-				lists_remote_fail "$(code_message lists_large "Remote lists exceed 8 MiB in total")"
+			# All caches with the new one, less the one it replaces. Globbing is off for
+			# provider URLs; on again only in this subshell.
+			total="$(set +f; { cat "$tmp.clean" "$POLICY_CACHE_DIR"/*.txt 2>/dev/null || :; } | wc -c)"
+			if [ $((total - $({ cat "$cache" 2>/dev/null || :; } | wc -c))) -gt "$LISTS_CACHE_MAX_TOTAL" ]; then
+				lists_remote_fail "Remote lists exceed 8 MiB in total" lists_large "$host"
 				continue
 			fi
 			old_sites="$(lists_site_lines "$cache" | sha256sum)"
 			if atomic_copy "$tmp.clean" "$cache"; then
-				total="$next_total"
 				changed=1
 				# Sites live in the runtime config: lists_policy_apply rebuilds it.
 				[ "$old_sites" = "$(lists_site_lines "$cache" | sha256sum)" ] || : >"$PKG_STATE_DIR/lists-sites-changed"
 				: >"$(lists_stamp_file "$cache")" && touch "$PKG_STATE_DIR/lists-stamp"
 			else
-				lists_remote_fail "Remote list cache write failed: $(url_host "$url")"
+				lists_remote_fail "Remote list cache write failed: $host" lists_storage "$host"
 			fi
 		fi
 	done
@@ -641,15 +647,16 @@ $url
 		echo unchanged
 	fi
 	if [ "$failed" -gt 0 ]; then
-		err_code lists_update "Failed to update %s of %s remote lists: %s" "$failed" "$count" "${first_error% \[E:*}"
+		reason="${first_error%: *}"
+		set -- "$failed" "$count" "$first_host"
+		case "$first_code" in
+		lists_download) err_code lists_download "Failed to update %s of %s remote lists: $reason: %s (%s)" "$@" "$first_detail" ;;
+		lists_large) err_code lists_large "Failed to update %s of %s remote lists: $first_error" "$failed" "$count" ;;
+		*) err_code "$first_code" "Failed to update %s of %s remote lists: $reason: %s" "$@" ;;
+		esac
 		return 1
 	fi
 	return 0
-}
-
-# Entries that apply (provider and/or own, per the list source).
-lists_count() {
-	lists_source "$1" | wc -l | tr -d ' '
 }
 
 # The coded error for the first bad line of My rules (lists_rules check
@@ -666,6 +673,7 @@ lists_rules_error() {
 	limit) err_code rules_too_many "My rules has more than %s sites." "$RULES_SITES_LIMIT" ;;
 	https) err_code rules_https "Line %s of My rules (%s): the link must start with https://." "$line" "$text" ;;
 	qualified_domain_core) err_code rules_qualified_domain_core "Line %s of My rules (%s): for a site with ports or a protocol, add direct or a named target." "$line" "$text" ;;
+	geodata) err_code rules_geodata "Line %s of My rules (%s) needs the rule database %s, which is not on the router. Upload this file on the Updates page and save again, or remove the line." "$line" "$text" "$target" ;;
 	unknown_target) err_code rules_unknown_target "Line %s of My rules (%s): there is no target \"%s\". Use one of: %s." "$line" "$text" "$target" "$tags" ;;
 	*) err_code rules_bad_entry "Line %s of My rules (%s) is not a site, an IP address, a subnet or a list link optionally followed by a target." "$line" "$text" ;;
 	esac
@@ -679,7 +687,7 @@ rules_locked_error() {
 }
 
 lists_install() {
-	local kind="" tmp="" bad="" changed=0 dst="" size="" failed=0 kinds="rules src direct_src"
+	local kind="" tmp="" bad="" changed=0 dst="" size="" files="" rc=0 kinds="rules src direct_src"
 
 	settings_load >/dev/null 2>&1 || :
 	if [ "$2" != - ] && provider_locked rules; then rules_locked_error; return 1; fi
@@ -700,7 +708,12 @@ lists_install() {
 		if [ "$kind" = rules ]; then
 			# Targets come from the installed configuration's profile, built with the saved settings.
 			profile_ensure 2>/dev/null || :
-			bad="$(lists_rule_targets | lists_rules check "$tmp")" || {
+			# Rule databases on the router or with a link; never empty, so that a router without any is checked too.
+			[ ! -f "$PROFILE_FILE" ] || files=".
+$(profile_entries geodata | sed 's/ .*//')
+$(uci_get geodata_asset | tr ' ' '\n' | sed 's/=.*//')
+$(ls "$XRAY_SHARE_DIR" 2>/dev/null)"
+			bad="$(lists_rule_targets | lists_rules check "$tmp" ${files:+"$files"})" || {
 				err "My rules could not be checked"
 				return 1
 			}
@@ -720,9 +733,23 @@ lists_install() {
 			return 1
 		}
 	done
+	lists_unstage
+	lists_publish || rc=1
+	lists_unstage
+	[ "$rc" = 0 ] || return 1
+	settings_load && cron_update
+	echo "$changed"
+}
+
+# Copies of an install, also of an interrupted one.
+lists_unstage() {
 	for kind in $kinds; do
 		rm -f "$(lists_file "$kind").new."*
 	done
+}
+
+# Second half of lists_install (its variables): stage every checked list, then rename.
+lists_publish() {
 	for kind in $kinds; do
 		eval "tmp=\"\$LIST_TMP_$kind\""
 		[ "$tmp" != - ] || continue
@@ -745,8 +772,7 @@ lists_install() {
 				}
 			' "$tmp" >"$tmp.normalized" && mv -f "$tmp.normalized" "$tmp"; }; then
 				rm -f "$tmp.normalized"
-				failed=1
-				break
+				return 1
 			fi
 			;;
 		esac
@@ -755,28 +781,20 @@ lists_install() {
 			if ! { lists_rules merge-direct "$tmp" "$dst" >"$tmp.merged" &&
 				[ "$(wc -c <"$tmp.merged")" -le "$LISTS_OWN_MAX_BYTES" ] && mv -f "$tmp.merged" "$tmp"; }; then
 				rm -f "$tmp.merged"
-				failed=1
-				break
+				return 1
 			fi
 		fi
 		if ! cmp -s "$tmp" "$dst"; then
-			cp "$tmp" "$dst.new.$$" || { failed=1; break; }
+			cp "$tmp" "$dst.new.$$" || return 1
 			changed=1
 		fi
 	done
-	if [ "$failed" -eq 0 ]; then
-		for kind in $kinds; do
-			dst="$(lists_file "$kind")"
-			[ -f "$dst.new.$$" ] || continue
-			mv -f "$dst.new.$$" "$dst" || { failed=1; break; }
-		done
-	fi
+	# After a power loss a new name must not point to data that never reached the flash.
+	[ "$changed" -eq 0 ] || sync
 	for kind in $kinds; do
-		rm -f "$(lists_file "$kind").new.$$"
+		dst="$(lists_file "$kind")"
+		[ ! -f "$dst.new.$$" ] || mv -f "$dst.new.$$" "$dst" || return 1
 	done
-	[ "$failed" -eq 0 ] || return 1
-	settings_load && cron_update
-	echo "$changed"
 }
 
 # Fetched lists changed: changed sites or a list that feeds a routing rule
@@ -792,23 +810,40 @@ lists_policy_apply() {
 	fi
 }
 
-lists_fetch_warning() {
-	code_message apply_lists 'Lists were saved, but some remote lists could not be fetched. Retry Update remote lists.'
+# lists_fetch <what was saved> [arguments of lists_update_remote]: its result goes to the caller's
+# remote; a failure returns 1 and sets warning, whose second line is the one with the reason.
+lists_fetch() {
+	local errors="$PKG_TMP_DIR/lists-update.$$.err" saved="$1" rc=0
+
+	shift
+	remote="$(lists_update_remote "$@" 2>"$errors")" || {
+		rc=1
+		if [ "$saved" = subscription ]; then
+			warning="$(code_message subscription_lists 'The subscription was saved, but some remote lists could not be loaded. Retry Update remote lists.')"
+		else
+			warning="$(code_message apply_lists 'Lists were saved, but some remote lists could not be fetched. Retry Update remote lists.')"
+		fi
+		warning="$warning
+$(grep -E "$LISTS_WARNING_PATTERN" "$errors" | error_text)"
+	}
+	cat "$errors" >&2
+	rm -f "$errors"
+	return "$rc"
 }
 
-# Apply the result; a stale fetch warning is dropped once nothing fails.
+# Apply the result; stale list warnings are dropped once nothing fails.
 lists_result() {
-	[ -n "$2" ] || ! grep -q '\[E:apply_lists' "$APPLY_WARNING_FILE" 2>/dev/null || rm -f "$APPLY_WARNING_FILE"
+	[ -n "$2" ] || apply_warning_lists -Ev
 	apply_result "$1" "$2"
 }
 
 # apply-lists: install under the lock, fetch new remote URLs without it,
 # then rebuild nft (and the config, when My rules changed) under the lock.
 lists_apply() {
-	local changed="" remote="" rc=0 tmp="" warning="" rules="${1:--}"
+	local changed="" remote="" rc=0 tmp="" warning="" rules="${1:--}" skipped=""
 
-	# My rules change the generated config, not only nft.
-	if [ "$rules" != - ] && [ -f "$rules" ] && cmp -s "$rules" "$RULES_FILE"; then
+	# My rules change the generated config, not only nft. The same rules are applied again if that failed before.
+	if [ "$rules" != - ] && [ -f "$rules" ] && cmp -s "$rules" "$RULES_FILE" && ! apply_warning_pending; then
 		rules=-
 	fi
 	changed="$(with_lock lists_install "$@")" || rc=1
@@ -818,9 +853,11 @@ lists_apply() {
 	[ "$rc" -eq 0 ] || return 1
 	if service_live; then
 		if settings_load; then
-			remote="$(lists_update_remote 0)" || warning="$(lists_fetch_warning)"
+			ensure_dir "$PKG_TMP_DIR"
+			lists_fetch lists 0 || :
 			if [ "$rules" != - ]; then
-				with_lock service_reload || rc=1
+				# The new profile names the lines that are not in the config.
+				if with_lock service_reload; then skipped="$(profile_get skipped-rules)"; else rc=1; fi
 			elif service_ready; then
 				if [ "$remote" = changed ]; then
 					with_lock lists_policy_apply || rc=1
@@ -832,22 +869,23 @@ lists_apply() {
 			rc=1
 		fi
 	fi
-	[ "$rc" -eq 0 ] || warning="$(apply_partial_message)"
-	lists_result "$(xraywrt-json build changed --arg c "$changed")" "$warning"
+	[ "$rc" -eq 0 ] || warning="$(apply_failed_message)"
+	changed="$(xraywrt-json build changed --arg c "$changed")"
+	[ -z "$skipped" ] || changed="$(printf '%s\n' "$changed" | xraywrt-json merge object --argjson skipped "$skipped")"
+	lists_result "$changed" "$warning"
 }
 
 lists_refresh() {
-	local result="" rc=0 warning=""
+	local remote="" rc=0 warning=""
 
-	settings_load || return 1
-	result="$(lists_update_remote 1)" || rc=1
-	if [ "$result" = changed ]; then
+	settings_load && ensure_dir "$PKG_TMP_DIR" || return 1
+	lists_fetch lists 1 || rc=1
+	if [ "$remote" = changed ]; then
 		if service_ready; then
-			with_lock lists_policy_apply || warning="$(apply_partial_message)"
+			with_lock lists_policy_apply || warning="$(apply_failed_message)"
 		fi
-		[ "$rc" -eq 0 ] || [ -n "$warning" ] || warning="$(lists_fetch_warning)"
 	else
 		[ "$rc" -eq 0 ] || return 1
 	fi
-	lists_result "$(xraywrt-json build changed --arg r "$result")" "$warning"
+	lists_result "$(xraywrt-json build changed --arg r "$remote")" "$warning"
 }

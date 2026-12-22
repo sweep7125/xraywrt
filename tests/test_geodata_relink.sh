@@ -105,7 +105,7 @@ assert_file_contains "$tmpdir/err" 'config_rejected' 'the rejection is reported'
 cmp -s "$XRAY_CONFIG" "$tmpdir/installed" || fail 'old config kept after a rejection'
 share_is geosite.dat old
 share_is geoip.dat old
-assert_false 'no backup or journal left' test -e "$XRAY_SHARE_DIR/geosite.dat.old" -o -e "$XRAY_SHARE_DIR/.geodata-transaction"
+assert_false 'no backup left' test -e "$XRAY_SHARE_DIR/geosite.dat.old"
 pass 'a rejected new set publishes nothing'
 
 # --- a router stuck on 0.2.2 (old file, profile from before the upgrade) heals on the next update
@@ -225,7 +225,7 @@ state() {
 	echo "$c config, $f file"
 }
 no_leftovers() {
-	assert_eq '' "$(find "$XRAY_SHARE_DIR" -name '*.old' -o -name '*.new' -o -name '.geodata-transaction*')" "$1: no backup or journal left"
+	assert_eq '' "$(find "$XRAY_SHARE_DIR" -name '*.old' -o -name '*.new')" "$1: no backup left"
 }
 base() {
 	cp "$tmpdir/installed" "$XRAY_CONFIG"
@@ -275,12 +275,8 @@ cut() {
 	no_leftovers "$2"
 	assert_eq "$3" "$(state)" "$2"
 }
-cut 'geodata_settle() { [ "$1" != hold ] || exit 9; }' 'cut before the commit' 'old config, old file'
+cut 'geodata_settle() { [ "$1" != hold ] || exit 9; }' 'cut before config.json' 'old config, new file'
 cut 'config_profile_content() { exit 9; }' 'cut after the commit, before config.json' 'old config, new file'
 geodata_relinked "$PROFILE_FILE" geosite.dat https://geo.example.com/late/geosite.dat || fail 'the next update downloads the file again'
 cut 'config_check_record() { exit 9; }' 'cut after config.json' 'new config, new file'
-cut 'runtime_publish() { return 1; }; geodata_install_rollback() { exit 9; }' \
-	'cut in the rollback before the stage flip' 'old config, new file'
-cut 'runtime_publish() { return 1; }; geodata_recover() { [ "$(sed -n 1p "$XRAY_SHARE_DIR/.geodata-transaction" 2>/dev/null)" != published ] || exit 9; geodata_recover_files; }' \
-	'cut in the rollback after the stage flip' 'old config, old file'
 pass 'a power cut never leaves the new config on the old file'

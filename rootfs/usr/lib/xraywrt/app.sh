@@ -26,7 +26,8 @@ app_install() {
 		app_install_error="$output"
 		# preinst armed the marker for a postinst that did not run.
 		rm -f "$SKIP_START_FILE"
-		err "Cannot install app: $(core_apk_text "$output")"
+		if pkg_busy_error "$output"; then err_code pkg_busy 'another installation is running, nothing was installed'
+		else err "Cannot install app: $(core_apk_text "$output")"; fi
 		return 1
 	fi
 	app_clear_cache
@@ -39,16 +40,8 @@ app_versions_match() {
 		actual="$(pkg_version luci-i18n-xraywrt-ru)" && [ "$actual" = "$2" ]
 }
 
-app_restore_service() {
-	if service_running; then
-		core_wait_ready
-	else
-		core_service_start
-	fi
-}
-
 app_upgrade() {
-	local dir="$1" version="$2" old="$3" ru="" running=0 no_rollback="$4" warning="" warnings='[]'
+	local dir="$1" version="$2" old="$3" ru="" running=0 no_rollback="$4"
 	local app_install_error="" app=luci-app-xraywrt lang=luci-i18n-xraywrt-ru
 
 	ru="$(pkg_version "$lang")" || return 1
@@ -60,9 +53,8 @@ app_upgrade() {
 		no_rollback=true
 	fi
 	if [ "$no_rollback" = true ]; then
-		warning="$(code_message app_no_rollback 'No verified rollback package was available.')"
-		warnings="$(printf '%s\n' "$warning" | xraywrt-json lines)" || return 1
-		warn "$warning"
+		app_warning="$(code_message app_no_rollback 'No verified rollback package was available.')"
+		warn "$app_warning"
 	fi
 	service_running && running=1
 	# postinst restarts only a running service. An apk script failure can
@@ -72,11 +64,7 @@ app_upgrade() {
 	elif ! app_versions_match "$version" "${ru:+$version}"; then
 		err 'Installed app version does not match the release'
 	elif [ "$running" = 0 ] || [ -f "$USER_STOP_FILE" ] || core_wait_ready; then
-		xraywrt-json build object --argjson updated true --arg version "$version" --argjson warnings "$warnings"
-		return
-	elif [ "$no_rollback" = true ]; then
-		err_code app_start_no_rollback 'The new app failed to start and no rollback package was available.'
-		return 1
+		return 0
 	else
 		err 'New XrayWRT failed to start'
 	fi
@@ -85,9 +73,9 @@ app_upgrade() {
 		err_code app_failed_no_rollback 'The app update failed and no rollback package was available.'
 	elif ! app_install "$dir/old" || ! app_versions_match "$old" "$ru"; then
 		err_code app_restore_failed 'The app update failed and the previous app could not be restored.'
-	elif [ "$running" = 1 ] && [ ! -f "$USER_STOP_FILE" ] && ! app_restore_service; then
-		err_code app_restore_unhealthy 'The previous app was restored but the service is not ready.'
 	else
+		# The old package's postinst restarts only a running service.
+		[ "$running" = 0 ] || { service_running && supervisor_alive; } || core_service_start || :
 		err_code app_restored 'The app update failed. The previous app was restored.'
 	fi
 	return 1

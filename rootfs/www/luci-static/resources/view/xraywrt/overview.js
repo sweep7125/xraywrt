@@ -5,31 +5,6 @@
 'require ui';
 'require xraywrt.api as api';
 
-// Pin, reset and stale removal: one request at a time per row.
-function balancerAction(tag, setBusy, restore) {
-	let pending = false;
-	return (control, target) => {
-		if (api.readOnly() || pending)
-			return;
-		return api.busy(control, async () => {
-			pending = true;
-			setBusy(true);
-			try {
-				await api.balancerSet(tag, target);
-				api.reloadWithNotice(_('Server choice saved.'));
-			}
-			catch (e) {
-				restore?.();
-				throw e;
-			}
-			finally {
-				pending = false;
-				setBusy(false);
-			}
-		});
-	};
-}
-
 function balancerState(balancer) {
 	if (balancer.error === 'timeout')
 		return _('Not checked: the time limit was reached.');
@@ -46,8 +21,17 @@ function canChoose(b) {
 function balancerRow(b, index, rows) {
 	const controls = [];
 	let select;
-	const apply = balancerAction(b.tag, busy => controls.forEach(el => el.disabled = busy || api.readOnly()),
-		() => { if (select) select.value = b.override || ''; });
+	const apply = (control, target) => api.busy(control, async () => {
+		try {
+			await api.balancerSet(b.tag, target);
+		}
+		catch (e) {
+			if (select)
+				select.value = b.override || '';
+			throw e;
+		}
+		api.reloadWithNotice(_('Server choice saved.'));
+	});
 	const id = 'mw-server-' + index;
 	const children = [];
 	if (canChoose(b)) {
@@ -68,9 +52,8 @@ function balancerRow(b, index, rows) {
 	else if (!select && b.saved)
 		children.push(E('div', { class: 'cbi-value-description' }, text(_('Currently in use: %s').format(b.saved))));
 	if ((b.stale || (!select && b.saved)) && !api.readOnly()) {
-		const reset = E('button', { class: 'cbi-button cbi-button-remove', type: 'button',
-			'aria-label': _('Reset server choice for %s').format(b.tag) }, text(_('Reset')));
-		reset.addEventListener('click', () => apply(reset, ''));
+		const reset = api.button(_('Reset'), 'cbi-button-remove', () => apply(reset, ''));
+		reset.setAttribute('aria-label', _('Reset server choice for %s').format(b.tag));
 		controls.push(reset);
 	}
 	if (controls.length)
@@ -85,24 +68,19 @@ function balancerRow(b, index, rows) {
 // Xray's API can take 10 s, so the list is read only when the block is opened.
 function balancersSection(profile) {
 	const content = E('div', {});
-	let request = 0;
 	const open = () => {
-		const mine = ++request;
 		content.replaceChildren(E('p', { class: 'spinning' }, text(_('Loading…'))));
 		api.balancers().then(data => {
 			const rows = (data.balancers || []).filter(b => canChoose(b) || b.stale || (b.saved && b.saved === b.override));
 			for (const entry of data.stale || [])
 				rows.push({ tag: entry.tag, saved: entry.target, stale: true });
-			if (!rows.length) {
-				if (mine === request) (profile ? disclosure : section).remove();
-				return;
-			}
-			return E('div', { class: 'mw-balancers' }, [
+			if (!rows.length)
+				return (profile ? disclosure : section).remove();
+			content.replaceChildren(E('div', { class: 'mw-balancers' }, [
 				...rows.map(balancerRow),
 				rows.some(canChoose) ? E('p', { class: 'cbi-value-description', id: 'server-choice-hint' }, text(_('Automatic: the subscription chooses the server. Pick one to always use it.'))) : ''
-			]);
-		}).catch(() => E('div', { class: 'alert-message warning' }, text(_('Cannot read server choice from Xray.'))))
-			.then(node => { if (mine === request && node) content.replaceChildren(node); });
+			]));
+		}).catch(() => content.replaceChildren(E('div', { class: 'alert-message warning' }, text(_('Cannot read server choice from Xray.')))));
 	};
 	const disclosure = api.toggle(_('Choose server'), _('Hide server selection'), content, open);
 	const section = E('section', { class: 'cbi-section mw-balancers-section' }, [ profile, disclosure ]);
@@ -115,53 +93,22 @@ function pageLink(page, label) {
 }
 
 function firstRunCard() {
-	const url = E('input', {
-		// type=text: some themes (openwrt-2020) style only text inputs.
-		id: 'mw-sub-url', type: 'text', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
-		class: 'cbi-input-text', style: 'flex: 1 1 16em; min-width: 0; width: auto',
-		placeholder: 'https://provider.example/sub/…', 'aria-label': _('Subscription link')
-	});
-	const connect = E('button', { 'data-mw-job': '', type: 'button', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-action important' }, text(_('Connect')));
-	// A form makes Enter (and "Go" on a phone keyboard) connect.
-	const form = E('form', { action: '', class: 'mw-row' }, [ url, !api.readOnly() ? connect : '' ]);
-	form.addEventListener('submit', e => {
-		e.preventDefault();
-		if (!api.readOnly())
-			connect.click();
-	});
-
-	connect.addEventListener('click', () => api.busy(connect, async () => {
-		await api.connect(url.value.trim());
-	}));
-
 	return E('div', { class: 'cbi-section' }, [
 		E('h3', text(_('Connect a subscription'))),
-		E('p', text(_('Paste your subscription link. Settings are applied automatically.'))),
+		E('p', text(_('Paste the subscription link from your VPN provider. It starts with https://. vless:// links do not work: ask the provider for an Xray subscription in JSON format. The VPN turns on by itself.'))),
 		E('label', { for: 'mw-sub-url' }, text(_('Subscription link'))),
-		form
-	]);
-}
-
-// Running on a configuration entered by hand: no big card, just a pointer.
-function subscriptionHint() {
-	return E('div', { class: 'cbi-section' }, [
-		E('p', { class: 'mw-muted' }, [
-			text(_('No subscription: XrayWRT uses the configuration entered on the Advanced page.'))[0], ' ',
-			pageLink('subscription', _('Connect a subscription'))
-		])
+		api.linkForm('mw-sub-url', _('Connect'), 'cbi-button-action important', link => api.connect(link))
 	]);
 }
 
 // Updating the subscription helps only with a configuration error; other errors name their own step.
-const CONFIG_ERROR = /\[E:(config_(rejected|invalid|json|share|yaml|outbounds|empty|large)|profile_invalid)[|\]]/;
+const CONFIG_ERROR = /\[E:(config_(rejected|invalid|json|share|web_page|yaml|outbounds|empty|large)|profile_invalid)[|\]]/;
 
 function coreMissingCard() {
-	const install = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-action important' }, text(_('Install Xray core')));
-
-	install.addEventListener('click', () => api.busy(install, async () => {
+	const install = api.jobButton(_('Install Xray core'), 'cbi-button-action important', async () => {
 		const res = await api.coreUpdate();
 		api.reloadWithNotice(_('Xray core %s installed.').format(res.core || ''));
-	}));
+	});
 	return E('div', { class: 'cbi-section' }, [
 		E('h3', text(_('Xray core is not installed'))),
 		E('p', text(_('XrayWRT needs the Xray core. Download it once from GitHub: about 17 MB on the router with the default core.'))),
@@ -173,182 +120,172 @@ function coreMissingCard() {
 	]);
 }
 
-function statusSection(status) {
-	// Stop works during any other operation: a slow download must not hold the internet.
-	// "starting" also covers a supervisor still building the config, before Xray runs.
-	const canStop = () => status.running || status.state === 'failed' || status.state === 'starting';
-	const toggle = E('button', canStop() ? { class: 'cbi-button' } : { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button' },
-		text(canStop() ? _('Stop') : _('Start')));
-	const restart = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button' }, text(_('Restart')));
-	const noSubNote = E('div', { class: 'mw-muted' }, text(_('Without a subscription XrayWRT starts with the current configuration; by default all traffic goes direct.')));
+// Where the traffic goes now: 'vpn', 'direct', 'blocked' or 'unknown'.
+// The nft table alone rejects traffic while the core is down (fail-closed): that is blocked, not direct.
+function trafficState(status) {
+	if (status.pollError || typeof status.nft_active !== 'boolean')
+		return 'unknown';
+	if (!status.nft_active)
+		return 'direct';
+	return status.policy_active && status.running && status.state !== 'starting' ? 'vpn' : 'blocked';
+}
 
-	toggle.addEventListener('click', () => api.busy(toggle, async () => {
-		// A status poll may replace `status` while the stop waits.
-		const wasRunning = canStop();
-		if (!wasRunning && !status.enabled)
-			await api.service('enable');
-		if (wasRunning) {
-			let failed = api.jobRunning;
-			// A job this page did not see (cron update) also holds the slot: fall back to the direct stop.
-			if (!failed) try { await api.job('service', 'stop'); } catch (e) { failed = e; }
-			if (failed) {
-				await api.write('stop-now');
-				let fresh = status;
-				for (let i = 0; i < 30 && (fresh = await api.read('service-state-json')).running; i++)
-					await new Promise(r => setTimeout(r, 1000));
-				if (fresh.running)
-					throw new Error(_('XrayWRT did not stop. Try again.'));
-			}
+// What the status box says: [ headline, what happens to the traffic and what to do, alert class ].
+// working: the button pressed on this page that is still at work, 'restart' or 'stop'.
+function describe(status, working) {
+	const state = status.state || (status.running ? 'running' : 'stopped');
+	const up = state === 'running' || state === 'degraded';
+	const traffic = trafficState(status), blocked = traffic === 'blocked';
+	const direct = _('All traffic goes without the VPN.');
+	// Another operation disables Restart: no advice to press it.
+	const advice = api.jobRunning ? _('Wait until the operation finishes, or press Stop: the internet will work without the VPN.')
+		: _('Press Restart. If that does not help, press Stop: the internet will work without the VPN.');
+	const stopped = blocked ? _('VPN traffic is blocked.') + ' ' + advice : direct;
+	// The first row that applies wins.
+	return [
+		[ traffic === 'unknown', _('The current state is unknown'),
+			status.pollError || _('Reload the page. If sites do not open, press Stop: the internet will work without the VPN.'), 'warning' ],
+		[ working === 'stop', _('Stopping…'),
+			blocked ? _('VPN traffic is blocked until XrayWRT stops. After that the internet will work without the VPN.') : '' ],
+		[ working === 'restart', _('Restarting…'),
+			_('VPN traffic may be blocked until the restart finishes. If you need the internet now, press Stop: it will work without the VPN.') ],
+		[ blocked && !status.core_installed, _('The Xray core is not installed, so VPN traffic is blocked.'),
+			_('Install the core, or press Stop: the internet will work without the VPN.'), 'warning' ],
+		[ state === 'starting', _('Starting…'), blocked
+			? _('VPN traffic is blocked until XrayWRT starts. If you need the internet now, press Stop: it will work without the VPN.')
+			: _('Until XrayWRT starts, all traffic goes without the VPN.') ],
+		[ up && blocked, _('XrayWRT is running, but VPN traffic is blocked.'), advice, 'warning' ],
+		[ up && traffic === 'direct', _('XrayWRT is running, but all traffic goes without the VPN.'), api.jobRunning ? '' : _('Press Restart.'), 'warning' ],
+		[ state === 'degraded', status.degraded_reason === 'observatory' ? _('The VPN server is not responding')
+			: _('VPN is not responding: site addresses cannot be resolved (DNS)'),
+			_('Some sites may not open. Update the subscription or choose another server. If that does not help, press Stop: the internet will work without the VPN.'), 'warning' ],
+		[ up && status.dns_ok === false, _('XrayWRT is running, but sites may not open: DNS does not answer'), '', 'warning' ],
+		[ up, _('XrayWRT is running'), status.subscription_configured ? _('Traffic goes through the VPN according to your rules.')
+			: [ _('There is no subscription. Unless you set your own configuration on the Advanced page, traffic goes without the VPN.'), ' ',
+				pageLink('subscription', _('Connect a subscription')) ] ],
+		[ api.configValid(status.config_valid, status.config_error) === false, _('Xray did not accept the configuration.'), stopped, 'error' ],
+		[ state === 'failed', _('XrayWRT stopped because of an error.'), stopped, 'error' ],
+		[ blocked, _('XrayWRT is not running'), stopped, 'warning' ],
+		[ true, _('Stopped'), status.subscription_configured || !status.core_installed ? direct
+			: direct + ' ' + _('There is no subscription. If you start XrayWRT now, the VPN will not work: all traffic goes direct, unless you have set your own configuration.') ]
+	].find(([ applies ]) => applies).slice(1);
+}
+
+// The reason of a failure and the next step.
+function errorDetails(status) {
+	const error = status.last_error || status.config_error || '';
+	const fixConfig = CONFIG_ERROR.test(error) || (status.config_valid === false && !/\[E:/.test(error));
+	return [
+		error ? E('div', { class: 'mw-muted' }, text(_('Details: %s').format(api.errorText(api.coreError(error))))) : '',
+		fixConfig ? E('div', text(_('What to do: update the subscription, correct your rules on the Rules page or fix the configuration.'))) : ''
+	];
+}
+
+function statusSection(status) {
+	let working = '';
+	const canStop = () => working === 'stop' || status.running || [ 'failed', 'starting' ].includes(status.state) || trafficState(status) !== 'direct';
+
+	const refresh = async () => {
+		try {
+			update({ ...await api.read('service-state-json'), pollError: '' });
 		}
-		else
-			await api.job('service', 'start');
-		const stopNotice = status.enabled
-			? _('XrayWRT stopped. All traffic bypasses the VPN. Starts again after a router reboot.')
-			: _('XrayWRT stopped. All traffic bypasses the VPN.');
-		api.reloadWithNotice(wasRunning ? stopNotice : _('XrayWRT started.'));
-	}));
-	restart.addEventListener('click', () => api.busy(restart, async () => {
-		await api.job('service', 'restart');
-		api.reloadWithNotice(_('XrayWRT restarted.'));
+		catch (e) {
+			update({ pollError: api.errorText(e) });
+		}
+	};
+	const serviceJob = async (action, notice) => {
+		let error;
+		try {
+			const job = api.job('service', action);
+			update();
+			await job;
+		}
+		catch (e) {
+			error = e;
+		}
+		// Stop was pressed meanwhile: only its result counts.
+		if (working === 'stop')
+			return;
+		working = '';
+		await refresh();
+		if (error)
+			throw error;
+		// The job also ends well when the core refused to start.
+		if (status.state !== 'failed')
+			api.reloadWithNotice(notice);
+	};
+	const start = api.jobButton(_('Start'), status.subscription_configured ? 'cbi-button-action' : '', async () => {
+		if (!status.enabled)
+			await api.service('enable');
+		await serviceJob('start', _('XrayWRT started.'));
+	});
+	const restart = api.jobButton(_('Restart'), '', () => {
+		working = 'restart';
+		return serviceJob('restart', _('XrayWRT restarted.'));
+	});
+	// Not a job: a slow download must not hold the internet.
+	const stop = api.button(_('Stop'), 'cbi-button-reset', () => api.busy(stop, async () => {
+		working = 'stop';
+		update();
+		try {
+			await api.write('stop-now');
+			// The traffic rules may outlive the core while a slow Restart finishes.
+			for (let i = 0; i < 60; i++) {
+				await refresh();
+				if (!status.running && trafficState(status) === 'direct')
+					return api.reloadWithNotice(status.enabled
+						? _('XrayWRT stopped. All traffic bypasses the VPN. Starts again after a router reboot.')
+						: _('XrayWRT stopped. All traffic bypasses the VPN.'));
+				await new Promise(r => setTimeout(r, 2000));
+			}
+			throw new Error(_('XrayWRT did not stop. Try again.'));
+		}
+		catch (e) {
+			working = '';
+			update();
+			throw e;
+		}
 	}));
 
 	const headline = E('strong', { 'aria-live': 'polite' });
-	const boot = E('span', { class: 'mw-muted' });
-	const modeSpan = E('span', { class: 'mw-muted' });
-	const details = E('div', { class: 'mw-muted' });
-	const nextStep = E('div', {});
-	const applyWarning = E('div', { role: 'status' });
-	const statusBox = E('div', { class: 'mw-status' }, [
-		headline,
-		details,
-		nextStep,
-		applyWarning,
-		modeSpan,
-		boot
-	]);
-	const block = E('div', { class: 'cbi-section' }, [
-		statusBox,
-		api.readOnly() ? '' : E('div', { class: 'mw-row' }, [ restart, toggle ]),
-		noSubNote
-	]);
-	const diagnosticsLink = () => [ pageLink('help', _('Open Help')) ];
-	const fixHint = () => [ _('What to do: update the subscription or fix the configuration.'), ' ', ...diagnosticsLink() ];
+	const details = E('div', {});
+	const statusBox = E('div', {}, [ headline, details ]);
+	const applyWarning = E('div', { role: 'status', class: 'alert-message warning', style: 'white-space: pre-line' });
+	const boot = E('div', { class: 'mw-muted' });
 	const update = fresh => {
 		status = Object.assign({}, status, fresh);
-		applyWarning.textContent = api.errorText(status.apply_warning || '');
-		applyWarning.hidden = !status.apply_warning;
-		applyWarning.setAttribute('class', status.apply_warning ? 'alert-message warning' : '');
-		const state = status.state || (status.running ? 'running' : 'stopped');
-		let label = _('Stopped');
-		let alertClass = null;
-		let detailText = '';
-		let nextStepContent = null;
-
-		if (state === 'starting') {
-			label = _('Starting…');
-		}
-		else if (state === 'running') {
-			if (status.dns_ok === false) {
-				label = _('Running, but DNS does not answer — see Help');
-				alertClass = 'warning';
-				nextStepContent = diagnosticsLink();
-			}
-			else {
-				label = _('XrayWRT is running');
-			}
-		}
-		else if (state === 'degraded') {
-			label = status.degraded_reason === 'observatory' ? _('The VPN server is not responding (provider check)') : _('VPN DNS is not responding');
-			detailText = _('VPN traffic may be unavailable until the VPN recovers. Stop XrayWRT to go direct.');
-			alertClass = 'warning';
-			nextStepContent = diagnosticsLink();
-		}
-		else if (api.configValid(status.config_valid, status.config_error) === false) {
-			// Fail-closed: a failed restart keeps interception, so traffic is blocked, not direct.
-			label = status.policy_active
-				? _('Xray did not accept the configuration. VPN traffic is blocked; press Stop to go direct.')
-				: _('Stopped: Xray did not accept the configuration.');
-			alertClass = 'error';
-			// The headline already says Xray rejected it: keep only the core's reason.
-			detailText = api.coreError(String(status.last_error || status.config_error || '').replace(/(?:^|\n)Xray rejected the configuration \[E:config_rejected\]$/, ''));
-			nextStepContent = /\[E:/.test(detailText) && !CONFIG_ERROR.test(detailText) ? diagnosticsLink()
-				: fixHint();
-		}
-		// The backend calls the error state "failed".
-		else if (state === 'failed') {
-			label = status.policy_active
-				? _('Xray stopped because of an error. VPN traffic is blocked until it recovers; press Stop to go direct.')
-				: status.last_error ? _('Stopped because of an error.') : _('Stopped');
-			alertClass = 'error';
-			detailText = status.last_error || '';
-			nextStepContent = CONFIG_ERROR.test(detailText) ? fixHint() : diagnosticsLink();
-		}
-
+		const [ label, explanation, alertClass ] = describe(status, working);
+		// Announced by screen readers: only when it changes.
 		if (headline.textContent !== label)
 			headline.textContent = label;
-
-		if (detailText) {
-			details.textContent = state === 'degraded' ? detailText : _('Details: %s').format(api.errorText(detailText));
-			details.hidden = false;
-		}
-		else {
-			details.textContent = '';
-			details.hidden = true;
-		}
-
-		if (nextStepContent) {
-			nextStep.replaceChildren(...nextStepContent);
-			nextStep.hidden = false;
-		}
-		else {
-			nextStep.replaceChildren();
-			nextStep.hidden = true;
-		}
-
+		details.replaceChildren(
+			E('div', [].concat(explanation)),
+			...(alertClass === 'error' ? errorDetails(status) : []),
+			...(alertClass ? [ pageLink('help', _('Open Help')) ] : []));
 		statusBox.setAttribute('class', 'mw-status' + (alertClass ? ' alert-message ' + alertClass : ''));
-		modeSpan.textContent = _('Mode: %s').format(api.modeLabel(status.mode));
+		applyWarning.textContent = api.applyWarningText(status);
+		applyWarning.hidden = !status.apply_warning;
 		boot.textContent = status.enabled ? _('Starts on boot') : _('Does not start on boot');
-		toggle.textContent = canStop() ? _('Stop') : _('Start');
-		// Start becomes Stop: enable it. A running Stop keeps its busy state.
-		if (canStop()) {
-			if (toggle.hasAttribute('data-mw-job')) { toggle.removeAttribute('data-mw-job'); toggle.disabled = false; }
-		}
-		else toggle.setAttribute('data-mw-job', '');
-		const noSub = !status.subscription_configured && !status.running;
-		// After a failure Start does not mean direct traffic: the box above says what happens.
-		noSubNote.hidden = api.readOnly() || !noSub || alertClass === 'error';
-		restart.hidden = !canStop();
-		toggle.setAttribute('class', 'cbi-button' + (canStop() ? ' cbi-button-reset' : (!status.subscription_configured ? '' : ' cbi-button-action')));
+		stop.hidden = !canStop();
+		start.hidden = canStop() || !status.core_installed;
+		restart.hidden = working === 'stop' || !canStop() || !status.core_installed;
 	};
-	update(status);
-	return { block, update };
-}
-
-function liveStatus(status) {
-	const section = statusSection(status);
-	let pollFailed = false;
+	update();
 	// LuCI runs a new poll entry at once when it starts polling; status is that fresh already.
 	const shownAt = Date.now();
 	poll.add(async () => {
-		if (api.jobRunning || document.hidden || Date.now() - shownAt < 5000)
-			return;
-		try {
-			const fresh = await api.read('service-state-json');
-			pollFailed = false;
-			if (api.jobRunning)
-				return;
-			section.update(fresh);
-		}
-		catch (e) {
-			if (!pollFailed)
-				api.notify(api.errorText(e), 'error');
-			pollFailed = true;
-		}
+		if (!document.hidden && Date.now() - shownAt >= 5000)
+			await refresh();
 	}, 10);
-	return section.block;
+	return { update, block: E('div', { class: 'cbi-section' }, [
+		statusBox, applyWarning, boot,
+		api.readOnly() ? '' : E('div', { class: 'mw-row' }, [ start, restart, stop ])
+	]) };
 }
 
 const APP_OUTDATED = / \[E:app_outdated\|/;
+// Shown on Home in its own notice, or only on Help.
+const NOT_LISTED = / \[E:(?:app_outdated|dns_localhost)\|/;
 
 // The provider wants a newer app: a notice that leads to the update, not a configuration problem.
 function appOutdatedNotice(status) {
@@ -357,11 +294,11 @@ function appOutdatedNotice(status) {
 }
 
 function warningsSection(status) {
-	const warnings = (status.warnings || []).filter(w => !APP_OUTDATED.test(w));
+	const warnings = (status.warnings || []).filter(w => !NOT_LISTED.test(w));
 	if (!warnings.length)
 		return '';
 	return E('div', { class: 'alert-message warning' }, [
-		E('strong', text(_('Configuration warnings'))),
+		E('strong', text(_('Notes on the subscription settings'))),
 		E('ul', { class: 'mw-warnings' }, warnings.map(line => E('li', text(api.errorText(line)))))
 	]);
 }
@@ -374,7 +311,7 @@ function profileSection(status, profiles, sub) {
 		if (!status.has_balancers)
 			return E('p', { class: 'mw-pinned-server' }, text(_('Server: %s (from subscription)').format(selected)));
 		return E('div', { class: 'cbi-value' }, [
-			E('div', { class: 'cbi-value-title' }, text(_('Subscription profile'))),
+			E('div', { class: 'cbi-value-title' }, text(_('Connection option'))),
 			E('div', { class: 'cbi-value-field mw-pinned-server' }, text(selected))
 		]);
 	}
@@ -394,7 +331,7 @@ function profileSection(status, profiles, sub) {
 		const name = select.value;
 		if (name === current)
 			return;
-		const title = status.has_balancers ? _('Change subscription profile') : _('Change the server');
+		const title = status.has_balancers ? _('Change the connection option') : _('Change the server');
 		if (!await api.confirm(title, _('Switching to "%s" restarts Xray and interrupts the connection for a few seconds.').format(name), _('Change'))) {
 			select.value = current;
 			return;
@@ -407,7 +344,7 @@ function profileSection(status, profiles, sub) {
 		});
 	});
 	return E('div', { class: 'cbi-value' }, [
-		E('label', { class: 'cbi-value-title', for: 'mw-profile' }, text(status.has_balancers ? _('Subscription profile') : _('Server'))),
+		E('label', { class: 'cbi-value-title', for: 'mw-profile' }, text(status.has_balancers ? _('Connection option') : _('Server'))),
 		E('div', { class: 'cbi-value-field' }, [ E('div', { class: 'mw-row mw-picker' }, [ select ]) ])
 	]);
 }
@@ -436,7 +373,10 @@ function subscriptionWarnings(sub, error) {
 }
 
 function subscriptionSection(sub, error) {
-	const update = E('button', { 'data-mw-job': '', disabled: api.jobRunning || null, class: 'cbi-button cbi-button-action' }, text(_('Update subscription')));
+	const update = api.jobButton(_('Update subscription'), 'cbi-button-action', async () => {
+		const res = await api.job('update-subscription');
+		api.reloadResult(res, api.actionNotice(res.action));
+	});
 	const [ trafficText, expireText ] = api.subscriptionTexts(sub);
 	const refill = Number(sub.refill_date);
 	const refillText = Number(sub.total) > 0 && refill > Date.now() / 1000 ? _('Traffic resets on %s.').format(api.formatDate(refill)) : '';
@@ -450,11 +390,6 @@ function subscriptionSection(sub, error) {
 	];
 	const links = [ api.linkButton(sub.support_url, _('Support')), api.linkButton(sub.web_page_url, _('Website')) ].filter(Boolean);
 	const warnings = subscriptionWarnings(sub, error);
-
-	update.addEventListener('click', () => api.busy(update, async () => {
-		const res = await api.job('update-subscription');
-		api.reloadResult(res, api.actionNotice(res.action));
-	}));
 
 	return E('div', { class: 'cbi-section' }, [
 		E('h3', text(sub.profile_title || _('Subscription'))),
@@ -477,16 +412,14 @@ return view.extend(api.guardView({
 	]),
 
 	render: ([ status, sub, profiles ]) => {
-		const body = [ api.style(), E('h2', text(_('XrayWRT'))), api.jobNotice(status.subscription_error) ];
-
-		// Without the core nothing else can work yet: only the install card.
-		if (!status.core_installed) {
-			body.push(coreMissingCard());
-			return E('div', { class: 'mw-page' }, body);
-		}
-		if (!status.subscription_configured)
-			body.push(status.running ? subscriptionHint() : firstRunCard());
-		body.push(liveStatus(status));
+		const live = statusSection(status);
+		const body = [ api.jobNotice(status.subscription_error, () => live.update()) ];
+		// Without the core nothing else can work yet.
+		if (!status.core_installed)
+			return api.page(_('XrayWRT'), ...body, live.block, coreMissingCard());
+		if (!status.subscription_configured && !status.running && !api.readOnly())
+			body.push(firstRunCard());
+		body.push(live.block);
 		const result = status.updates?.last_result;
 		if (result?.changes && !result.updated)
 			body.push(E('div', { class: result.revoked ? 'alert-message warning' : 'alert-message notice' }, [
@@ -495,7 +428,7 @@ return view.extend(api.guardView({
 		body.push(appOutdatedNotice(status));
 		body.push(warningsSection(status));
 		if (status.overrides > 0)
-			body.push(E('p', {}, [ pageLink('advanced', _('Provider settings you changed: %d.').format(status.overrides)) ]));
+			body.push(E('p', {}, [ pageLink('advanced', _('You changed settings that come from the subscription: %d. View').format(status.overrides)) ]));
 		if (status.subscription_configured)
 			body.push(subscriptionSection(sub, status.subscription_error));
 		const profile = profileSection(status, profiles, sub);
@@ -503,10 +436,8 @@ return view.extend(api.guardView({
 			body.push(balancersSection(profile));
 		else if (profile)
 			body.push(E('div', { class: 'cbi-section' }, [ profile ]));
-		return E('div', { class: 'mw-page' }, body.filter(Boolean));
+		return api.page(_('XrayWRT'), ...body);
 	},
 
-	handleSave: null,
-	handleSaveApply: null,
-	handleReset: null
+	...api.NO_FOOTER
 }, _('XrayWRT')));

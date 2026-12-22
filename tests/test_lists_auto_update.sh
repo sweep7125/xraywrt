@@ -12,7 +12,7 @@ lists_ensure_files
 settings_load() { :; }
 subscription_due() { return 1; }
 # No core in the fixture: keep the hourly core repair out of the list ticks.
-package_update() { :; }
+packages_due() { :; }
 LISTS_INTERVAL=1
 
 # Even the refresh stub must not run on a URL-free cron tick.
@@ -31,7 +31,8 @@ eval "$(declare -f lists_urls | sed '1s/lists_urls/original_lists_urls/')"
 lists_urls() { echo call >>"$tmpdir/url-calls"; original_lists_urls; }
 http_fetch() { echo fetch >>"$tmpdir/fetches"; printf '9.9.9.9\n' >"$2"; }
 with_lock() { "$@"; }
-auto_update_policy() { echo apply >>"$tmpdir/applied"; }
+service_ready() { :; }
+lists_policy_apply() { echo apply >>"$tmpdir/applied"; }
 printf 'https://one.example/list core\nhttps://one.example/list direct\n' >"$RULES_FILE"
 printf 'https://two.example/list\n' >"$SRC_LIST_FILE"
 mkdir -p "$POLICY_CACHE_DIR"
@@ -138,7 +139,7 @@ pass 'rules read error preserves cache'
 (
  settings_require() { :; }
  cron_sync() { assert_eq 1 "$2" 'nightly checks keep hourly cron'; }
- SUBSCRIPTION_INTERVAL=0 LISTS_INTERVAL=0 CRON_MINUTE=17
+ LISTS_INTERVAL=0 CRON_MINUTE=17
  cron_update
 )
 pass 'nightly manifest check always scheduled'
@@ -157,8 +158,8 @@ pass 'nightly manifest check always scheduled'
  assert_eq apply "$(cat "$tmpdir/settled-applied")" 'changed lists applied'
  lists_update_remote() { echo changed; return 1; }
  : >"$tmpdir/settled-applied"
- result="$(subscription_settled applied)"
- assert_eq applied "$result" 'partial refresh retains subscription result'
+ result="$(subscription_settled '{"action":"updated"}')"
+ assert_eq updated:partial "$(jq -r '"\(.action):\(.apply_status)"' <<<"$result")" 'partial refresh keeps the action and is reported'
  assert_eq apply "$(cat "$tmpdir/settled-applied")" 'partially changed lists still applied'
  lists_urls() { :; }
  lists_update_remote() { echo called >"$tmpdir/unexpected-settled-refresh"; }

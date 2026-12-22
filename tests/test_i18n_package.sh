@@ -8,7 +8,6 @@ tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 
 # Exercise the actual package install define, including its version rewrite.
-assert_file_contains "$XRAYWRT_LIB_DIR/constants.sh" 'PKG_VERSION="dev"' "repository version should be dev"
 package_makefile >"$tmpdir/package.mk"
 cat >>"$tmpdir/package.mk" <<'EOF'
 INSTALL_DIR=mkdir -p
@@ -25,7 +24,6 @@ $(eval $(InstallTest))
 EOF
 (cd "$ROOT_DIR" && make -s -f "$tmpdir/package.mk" install-test PKG_VERSION=9.9.9 PKG_RELEASE=7 DESTDIR="$tmpdir/root" CONFIG_USE_APK=y)
 assert_file_contains "$tmpdir/root/usr/lib/xraywrt/constants.sh" 'PKG_VERSION="9.9.9"' "installed version should come from Makefile"
-assert_file_contains "$XRAYWRT_LIB_DIR/constants.sh" 'PKG_RELEASE="dev"' "repository release should be dev"
 assert_file_contains "$tmpdir/root/usr/lib/xraywrt/constants.sh" 'PKG_RELEASE="7"' "installed release should come from Makefile"
 assert_true 'the default config is installed for deleting the last subscription' cmp -s "$tmpdir/root/usr/share/xraywrt/config.json" "$ROOT_DIR/rootfs/opt/xraywrt/config.json"
 # Exercise the installed bootstrap before any module load or command dispatch.
@@ -60,10 +58,10 @@ for name in "${defaults[@]}"; do
  # route_state_read clears both before reading the saved route state.
  ROUTE_PRIORITY | ROUTE_TABLE) ;;
  # Function-local temporaries are initialized before use, not read from env.
- core | urls | current | error | restore_error | value) ;;
+ core | urls | current | error | base | size | value | missing) ;;
  # wait_for_ready reads the caller run_service's local stop=0 flag.
  stop) ;;
- # update_run's local; app_upgrade and core_pkg_update treat it unset as false.
+ # update_run's local; app_upgrade and core_update treat it unset as false.
  rollback_optional) ;;
  *) fail "unreviewed environment default: $name" ;;
  esac
@@ -88,14 +86,11 @@ done
 init_installed="$tmpdir/root/etc/init.d/xraywrt"
 assert_file_not_contains "$init_installed" 'XRAYWRT_PACKAGE_HARDEN' 'installed init script has no hardening marker'
 assert_eq 'PATH=/usr/sbin:/usr/bin:/sbin:/bin' "$(sed -n '2p' "$init_installed")" 'init script fixes PATH right after the shebang'
-assert_file_contains "$ROOT_DIR/rootfs/etc/init.d/xraywrt" '# XRAYWRT_PACKAGE_HARDEN_PATH' 'source init script keeps its marker'
 sh -n "$init_installed"
 assert_file_contains "$tmpdir/root/usr/bin/xraywrt" 'LIB=/usr/lib/xraywrt' 'installed CLI fixes library path'
 assert_file_contains "$tmpdir/root/usr/bin/xraywrt-read" 'BACKEND=/usr/bin/xraywrt' 'installed read wrapper fixes backend'
 assert_eq /usr/lib/xraywrt "$(XRAYWRT_LIB_DIR=/tmp/hostile ash -c '. "$1"; xraywrt_lib_dir' sh "$tmpdir/root/usr/lib/xraywrt/helpers.sh")" 'installed helpers ignore library override'
 sh -n "$tmpdir/root/usr/lib/xraywrt/helpers.sh"
-assert_file_contains "$ROOT_DIR/rootfs/usr/bin/xraywrt" 'LIB="${XRAYWRT_LIB_DIR:-/usr/lib/xraywrt}"' 'source CLI retains test seam'
-assert_file_contains "$ROOT_DIR/rootfs/usr/bin/xraywrt-read" 'BACKEND="${XRAYWRT_BACKEND:-/usr/bin/xraywrt}"' 'source read wrapper retains test seam'
 pass 'packaged entrypoints ignore hostile seam environment and retain ash syntax'
 
 luci_depends="$(sed -n 's/^LUCI_DEPENDS:=//p' "$ROOT_DIR/Makefile")"

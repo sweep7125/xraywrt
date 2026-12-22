@@ -137,6 +137,16 @@ subscription_refusal() {
 	[ "$hwid" != limit ] || announce="$(printf '%s\n' "$meta" | xraywrt-json get announce empty 2>/dev/null)"
 	reason="$(xraywrt-json refusal "$candidate" "$announce" 2>/dev/null)" || return 0
 	[ -n "$reason" ] || return 0
+	case "$reason" in
+	+*)
+		if [ -z "$hwid" ]; then
+			reason="${reason#+}"
+			err_code subscription_protocol "The servers use protocols XrayWRT does not support: %s (%s)" "${reason%%	*}" "${reason#*	}"
+			return 1
+		fi
+		reason=""
+		;;
+	esac
 	reason="${reason#-}"
 	if [ -n "$reason" ]; then
 		err_code subscription_refused "%s" "$reason"
@@ -162,13 +172,6 @@ subscription_stamp_file() {
 	fi
 }
 
-# The usage counters (upload, download) change at every fetch. They live in
-# tmpfs so that flash is rewritten only when other metadata changes; after a
-# reboot the last flash copy is the fallback.
-subscription_usage_file() {
-	printf '%s\n' "$PKG_STATE_DIR/subscription-usage.json"
-}
-
 # shortcut: relies on the key order of `xraywrt-json build metadata`; any other layout counts as changed.
 subscription_without_usage() {
 	sed 's/"upload":[^,]*,"download":[^,]*,//' "$1" 2>/dev/null
@@ -178,7 +181,7 @@ subscription_save_usage() {
 	local usage=""
 
 	usage="$(sed -n 's/.*\("upload":[^,]*,"download":[^,]*\),.*/{\1}/p' "$1")"
-	[ -z "$usage" ] || atomic_write "$(subscription_usage_file)" "$usage" 2>/dev/null
+	[ -z "$usage" ] || atomic_write "$SUBSCRIPTION_USAGE_FILE" "$usage" 2>/dev/null
 	return 0
 }
 
@@ -215,30 +218,7 @@ subscription_json() {
 	xraywrt-json build subscription "$@" --arg url "$url" --arg auto "$(uci_get subscription_interval provider)" \
 		--arg effective "$(settings_subscription_interval)" --arg updated "$(date -r "$stamp" +%s 2>/dev/null)" \
 		--argjson backup "$backup" --arg active "$active" --arg ids "$ids" --arg dir "$XRAY_SUBS_DIR" \
-		--arg meta "$SUBSCRIPTION_META_FILE" --arg usage "$(subscription_usage_file)"
-}
-
-# Only the auto-update flag changes here; the link is the active subscription's.
-subscription_set() {
-	local url="$1" auto="$2"
-
-	case "$auto" in
-	0) auto=never ;;
-	1) auto=provider ;;
-	*)
-		err "Auto-update must be 0 or 1"
-		return 1
-		;;
-	esac
-	[ "$url" = "$(subscription_option "$(uci_get subscription)" url)" ] || {
-		err "The link must be the active subscription's; use add-subscription and delete-subscription to change subscriptions"
-		return 1
-	}
-	# "Update now" saves the same values: no UCI commit or cron work.
-	[ "$auto" = "$(uci_get subscription_interval provider)" ] && return 0
-	uci_set subscription_interval "$auto" && uci_commit || return 1
-	settings_load && cron_update
-	return 0
+		--arg meta "$SUBSCRIPTION_META_FILE" --arg usage "$SUBSCRIPTION_USAGE_FILE"
 }
 
 # curl -D includes every response. Only the initial 301/308 run moves the link;
@@ -330,6 +310,8 @@ subscription_install() {
 		return
 	fi
 	# A first link is saved only after the install: the generator must still treat the config as a provider's.
+	# The new configuration must not go live if its link cannot be saved.
+	[ -z "$new_url" ] || [ "$new_url" = "$saved" ] || uci_space_check || return 1
 	result="$(SUBSCRIPTION_INSTALLING=1 config_install "$candidate")" || return 1
 	ensure_dir "${SUBSCRIPTION_META_FILE%/*}"
 	# Written only on change (not counting the usage counters) to spare flash.
@@ -352,11 +334,13 @@ subscription_install() {
 		[ -n "$id" ] || id="$(subscription_new_id)"
 		if ! { uci -q set "$PKG_CONFIG.$id=subscription" && subscription_option_set "$id" url "$new_url" && subscription_option_set "$id" updated "$(date +%s)" &&
 			uci_set subscription "$id" && uci_set subscription_interval provider && uci_commit; }; then
-			warn "Failed to save the subscription defaults"
-			moved=""
+			uci -q revert "$PKG_CONFIG"
+			err "The new configuration is installed, but its link is not saved"
+			return 1
 		fi
 	elif [ -n "$moved" ] && [ "$moved" != "$saved" ]; then
 		if ! { subscription_option_set "$id" url "$moved" && uci_commit; }; then
+			uci -q revert "$PKG_CONFIG.$id.url"
 			warn 'Could not save permanent subscription redirect'
 			moved=""
 		fi
@@ -366,21 +350,32 @@ subscription_install() {
 	printf '%s\n' "$result"
 }
 
+# The warnings already in <result>, one per line.
+subscription_warnings() {
+	printf '%s\n' "$1" | xraywrt-json warnings
+}
+
 # A new config is live: reload settings (the period header and provider lists
 # may be new), fetch the lists that are due and refresh the cron entry.
 subscription_settled() {
-	local result="$1" urls=""
+	local result="$1" urls="" remote="" warning=""
 
 	rm -f "$SUBSCRIPTION_ERROR_FILE"
 	settings_load || return 1
-	if urls="$(lists_urls)" && [ -n "$urls" ] && [ "$(lists_update_remote 0 "$urls")" = changed ]; then
-		if ! with_lock lists_policy_apply; then
-			apply_result "$result" "$(apply_partial_message)"
-			return
+	if urls="$(lists_urls)" && [ -n "$urls" ]; then
+		ensure_dir "$PKG_TMP_DIR" || return 1
+		lists_fetch subscription 0 "$urls" || :
+		if [ "$remote" = changed ] && ! with_lock lists_policy_apply; then
+			warning="$(apply_failed_message; printf '\n%s' "$warning")"
 		fi
 	fi
 	cron_update || warn "Failed to update cron schedule"
-	printf '%s\n' "$result"
+	if [ -n "$warning" ]; then
+		# apply_result replaces the warnings: keep those the result has already.
+		apply_result "$result" "$({ subscription_warnings "$result"; printf '%s\n' "$warning"; } | awk 'NF && !seen[$0]++')"
+	else
+		printf '%s\n' "$result"
+	fi
 }
 
 # Download the subscription, validate and install it, update metadata.
@@ -388,10 +383,23 @@ subscription_settled() {
 # typo never replaces the working link. With "park" the download is only
 # saved next to the active subscription (subscription_store).
 subscription_update() {
-	local new_url="${1:-}" park="${2:-}" candidate="$PKG_TMP_DIR/subscription.$$.json" headers_file="$PKG_TMP_DIR/subscription.$$.headers" meta="" result="" rc=0 saved_url="" active=""
+	local result="" rc=0
 
-	settings_load || return 1
-	saved_url="$SUBSCRIPTION_URL"
+	settings_load && ensure_dir "$PKG_TMP_DIR" || return 1
+	result="$(subscription_download "$@")" || rc=1
+	rm -f "$PKG_TMP_DIR/subscription.$$.json" "$PKG_TMP_DIR/subscription.$$.headers"
+	[ "$rc" = 0 ] || return 1
+	if [ -n "${2:-}" ]; then
+		printf '%s\n' "$result"
+	else
+		subscription_settled "$result"
+	fi
+}
+
+# subscription_update removes the two files on every exit.
+subscription_download() {
+	local new_url="${1:-}" candidate="$PKG_TMP_DIR/subscription.$$.json" headers_file="$PKG_TMP_DIR/subscription.$$.headers" meta="" saved_url="$SUBSCRIPTION_URL" active=""
+
 	active="$(uci_get subscription)"
 	if [ -n "$new_url" ]; then
 		is_https_url "$new_url" || {
@@ -404,13 +412,8 @@ subscription_update() {
 		err "Subscription URL is not set"
 		return 1
 	}
-	ensure_dir "$PKG_TMP_DIR" || return 1
-	(umask 077 && : >"$candidate" && : >"$headers_file") || {
-		rm -f "$candidate" "$headers_file"
-		return 1
-	}
-	http_fetch "$SUBSCRIPTION_URL" "$candidate" "$SUBSCRIPTION_MAX_BYTES" "$SUBSCRIPTION_TIMEOUT" 1 "$headers_file" || rc=$?
-	if [ "$rc" -ne 0 ]; then
+	(umask 077 && : >"$candidate" && : >"$headers_file") || return 1
+	http_fetch "$SUBSCRIPTION_URL" "$candidate" "$SUBSCRIPTION_MAX_BYTES" "$SUBSCRIPTION_TIMEOUT" 1 "$headers_file" || {
 		case "$FETCH_ERROR" in
 		http_404) err_code subscription_not_found "Subscription download failed: http_404" ;;
 		http_401 | http_403) err_code subscription_access "Subscription download failed: http_%s" "${FETCH_ERROR#http_}" ;;
@@ -419,26 +422,13 @@ subscription_update() {
 		invalid_url) err_code subscription_url "The link must start with https://." ;;
 		*) err_code subscription_network "Subscription download failed: %s" "$FETCH_ERROR" ;;
 		esac
-		rm -f "$candidate" "$headers_file"
-		return 1
-	fi
-	meta="$(subscription_metadata_from_headers)" || meta=""
-	subscription_refusal "$candidate" "$meta" || {
-		rm -f "$candidate" "$headers_file"
 		return 1
 	}
+	meta="$(subscription_metadata_from_headers)" || meta=""
+	subscription_refusal "$candidate" "$meta" || return 1
 	# Download without the lock; only installing needs it. The format
 	# (spec 5.1) is checked by the generator inside config_install.
-	result="$(with_lock subscription_install "$candidate" "$meta" "$new_url" "$active" "$headers_file" "$saved_url" "$park")" || {
-		rm -f "$candidate" "$headers_file"
-		return 1
-	}
-	rm -f "$candidate" "$headers_file"
-	if [ -n "$park" ]; then
-		printf '%s\n' "$result"
-		return 0
-	fi
-	subscription_settled "$result"
+	with_lock subscription_install "$candidate" "$meta" "$new_url" "$active" "$headers_file" "$saved_url" "${2:-}"
 }
 
 # Connect only after a successful install. Init owns its runtime lock in a
@@ -448,16 +438,16 @@ subscription_connect() {
 
 	result="$(subscription_update "$1")" || return 1
 	/etc/init.d/xraywrt enable 9>&- >/dev/null &&
-		/etc/init.d/xraywrt restart 9>&- >/dev/null || return 1
+		/etc/init.d/xraywrt restart 9>&- >/dev/null && service_wait_started || return 1
 	xraywrt-json build connected --argjson result "$result"
 }
 
 subscription_due() {
-	local stamp=""
+	local stamp="" interval=""
 
-	[ "$SUBSCRIPTION_INTERVAL" -gt 0 ] && [ -n "$SUBSCRIPTION_URL" ] || return 1
+	[ -n "$SUBSCRIPTION_URL" ] && interval="$(settings_subscription_interval)" && [ "$interval" -gt 0 ] || return 1
 	stamp="$(subscription_stamp_file)" || return 0
-	[ -n "$(find "$stamp" -mmin +$((SUBSCRIPTION_INTERVAL * 60 - 5)) 2>/dev/null)" ]
+	[ -n "$(find "$stamp" -mmin +$((interval * 60 - 5)) 2>/dev/null)" ]
 }
 
 # --- saved subscriptions -----------------------------------------------------
@@ -491,9 +481,8 @@ subscription_uci_items() {
 # id). With "defaults" an option the source lacks gets its default, so a new
 # subscription starts clean. Committed by the caller.
 subscription_copy_settings() {
-	local from="$1" to="$2" defaults="${3:-}" pair="" opt="" value="" item="" rc=0
+	local from="$1" to="$2" defaults="${3:-}" pair="" opt="" value="" item=""
 
-	ensure_dir "$PKG_TMP_DIR" || return 1
 	for pair in $SUBSCRIPTION_SETTINGS; do
 		opt="${pair%%:*}"
 		value="$(uci -q get "$PKG_CONFIG.$from.$opt" 2>/dev/null)"
@@ -505,17 +494,16 @@ subscription_copy_settings() {
 		fi
 	done
 	for opt in $SUBSCRIPTION_SETTING_LISTS; do
-		subscription_uci_items "$from" "$opt" >"$PKG_TMP_DIR/subscription.$$.items" || { rm -f "$PKG_TMP_DIR/subscription.$$.items"; return 1; }
+		value="$(subscription_uci_items "$from" "$opt")"
 		if uci -q get "$PKG_CONFIG.$to.$opt" >/dev/null 2>&1; then
-			uci -q delete "$PKG_CONFIG.$to.$opt" || { rm -f "$PKG_TMP_DIR/subscription.$$.items"; return 1; }
+			uci -q delete "$PKG_CONFIG.$to.$opt" || return 1
 		fi
 		while IFS= read -r item; do
-			uci -q add_list "$PKG_CONFIG.$to.$opt=$item" || { rc=1; break; }
-		done <"$PKG_TMP_DIR/subscription.$$.items"
-		[ "$rc" = 0 ] || { rm -f "$PKG_TMP_DIR/subscription.$$.items"; return 1; }
+			[ -z "$item" ] || uci -q add_list "$PKG_CONFIG.$to.$opt=$item" || return 1
+		done <<EOF
+$value
+EOF
 	done
-	rm -f "$PKG_TMP_DIR/subscription.$$.items"
-	return 0
 }
 
 # Own lists of the active subscription into <id>'s directory, and back (an
@@ -605,7 +593,7 @@ subscription_park() {
 	atomic_copy "$XRAY_CONFIG" "$dir/config.json" && chmod 600 "$dir/config.json" || return 1
 	if [ -f "$SUBSCRIPTION_META_FILE" ]; then
 		local counter='(null|-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?)'
-		counters="$(sed -En '1!d; $!d; s/^[{]"upload":'"$counter"',"download":'"$counter"'[}]$/--argjson upload \1 --argjson download \5/p' "$(subscription_usage_file)" 2>/dev/null)"
+		counters="$(sed -En '1!d; $!d; s/^[{]"upload":'"$counter"',"download":'"$counter"'[}]$/--argjson upload \1 --argjson download \5/p' "$SUBSCRIPTION_USAGE_FILE" 2>/dev/null)"
 		# shellcheck disable=SC2086 # fixed words
 		xraywrt-json merge object $counters "$SUBSCRIPTION_META_FILE" >"$dir/subscription.json" 2>/dev/null ||
 			cp "$SUBSCRIPTION_META_FILE" "$dir/subscription.json" || return 1
@@ -654,8 +642,10 @@ subscription_switch_finish() {
 	else
 		rm -f "$SUBSCRIPTION_META_FILE"
 	fi
+	# The new state must be on flash before the backup, the journal and the parked copy go.
+	sync
 	# The previous config belonged to the other subscription; so did its counters.
-	rm -f "$XRAY_CONFIG_BACKUP" "$(subscription_usage_file)"
+	rm -f "$XRAY_CONFIG_BACKUP" "$SUBSCRIPTION_USAGE_FILE"
 	updated="$(subscription_option "$1" updated)"
 	is_uint "$updated" || updated=0
 	ensure_dir "$PKG_STATE_DIR" && subscription_touch "$PKG_STATE_DIR/subscription.stamp" "$updated"
@@ -726,7 +716,7 @@ subscription_switch() {
 		subscription_repair_error
 		return 1
 	}
-	geodata_recover || return 1
+	geodata_recover
 	from="$(uci_get subscription)"
 	[ "$id" != "$from" ] || {
 		printf '{"action":"unchanged"}\n'
@@ -746,7 +736,7 @@ subscription_switch() {
 	fi
 	subscription_switch_finish "$id" || warn "Cannot finish the subscription switch; the next start repairs it"
 	# The config may be the same bytes or give the same runtime while the settings and lists are not: apply them.
-	service_reload || result="$(apply_result "$result" "$(apply_partial_message)")"
+	service_reload || result="$(apply_result "$result" "$(apply_failed_message)")"
 	printf '%s\n' "$result" | xraywrt-json merge object --arg action switched --arg id "$id"
 }
 
@@ -755,10 +745,6 @@ subscription_switch() {
 subscription_use() {
 	local id="$1" result="" updated="" action="" errfile="$PKG_TMP_DIR/subscription.$$.err"
 
-	subscription_id_valid "$id" || {
-		err "Invalid subscription id: $id"
-		return 1
-	}
 	result="$(with_lock subscription_switch "$id")" || return 1
 	action="$(printf '%s\n' "$result" | xraywrt-json get action)"
 	[ "$action" != unchanged ] || {
@@ -773,6 +759,7 @@ subscription_use() {
 			result="$(printf '%s\n' "$updated" | xraywrt-json merge object --arg action switched --arg id "$id")"
 		else
 			result="$(printf '%s\n' "$result" | xraywrt-json merge object --arg apply_status partial --argjson warnings "$({
+				subscription_warnings "$result"
 				code_message subscription_stale 'The subscription was switched, but its update failed. The saved configuration is in use.'
 				printf '\n'
 				error_text "$errfile"
@@ -786,20 +773,18 @@ subscription_use() {
 # Save a downloaded subscription next to the active one. Only the format is
 # checked here; the core tests it when the subscription is switched to.
 subscription_store() {
-	local candidate="$1" meta="$2" url="$3" moved="$4" probe="$PKG_TMP_DIR/subscription.$$.probe" id="" dir=""
+	local candidate="$1" meta="$2" url="$3" moved="$4" probe="$PKG_TMP_DIR/subscription.$$.probe" id="" dir="" rc=0
 
-	xray_config_generate "$candidate" "$probe" >/dev/null || {
-		rm -f "$probe" "$probe.profile"
-		return 1
-	}
+	xray_config_generate "$candidate" "$probe" >/dev/null || rc=1
 	rm -f "$probe" "$probe.profile"
+	[ "$rc" = 0 ] || return 1
 	id="$(subscription_new_id)" && dir="$XRAY_SUBS_DIR/$id" || return 1
-	if ! { ensure_dir "$dir/share" && atomic_copy "$candidate" "$dir/config.json" && chmod 600 "$dir/config.json" &&
+	if ! { { ensure_dir "$dir/share" && atomic_copy "$candidate" "$dir/config.json" && chmod 600 "$dir/config.json" &&
 		{ [ -z "$meta" ] || (umask 077 && printf '%s\n' "$meta" >"$dir/subscription.json"); } &&
 		uci -q set "$PKG_CONFIG.$id=subscription" && subscription_option_set "$id" url "$url" &&
-		subscription_option_set "$id" updated "$(date +%s)" && uci_commit; }; then
+		subscription_option_set "$id" updated "$(date +%s)" || { err "Cannot save the subscription"; false; }; } && uci_commit; }; then
+		uci -q revert "$PKG_CONFIG.$id"
 		rm -rf "$dir"
-		err "Cannot save the subscription"
 		return 1
 	fi
 	[ -z "$moved" ] || subscription_log_move "$moved"
@@ -811,10 +796,6 @@ subscription_store() {
 subscription_add() {
 	local url="$1" id=""
 
-	is_https_url "$url" || {
-		err_code subscription_url "The link must start with https://."
-		return 1
-	}
 	if id="$(subscription_id_of_url "$url")"; then
 		xraywrt-json build object --arg action exists --arg id "$id"
 	elif [ -z "$(uci_get subscription)" ]; then
@@ -829,10 +810,6 @@ subscription_add() {
 subscription_delete() {
 	local id="$1" last=0 result=""
 
-	subscription_id_valid "$id" || {
-		err "Invalid subscription id: $id"
-		return 1
-	}
 	# Delete frees space: it goes on if the repair of an old switch fails.
 	subscription_recover || warn "Cannot repair an interrupted subscription switch; the next start tries again"
 	if [ -z "$(subscription_option "$id" url)" ]; then
@@ -854,20 +831,20 @@ subscription_delete() {
 		last=1
 		uci -q delete "$PKG_CONFIG.settings.subscription"
 	fi
-	uci -q delete "$PKG_CONFIG.$id" || return 1
+	uci -q delete "$PKG_CONFIG.$id" || { uci -q revert "$PKG_CONFIG"; return 1; }
 	if [ "$last" = 1 ]; then
 		# Its settings and config go too, back to a fresh install's: staged until the default is installed.
-		if ! { subscription_copy_settings "$id" settings defaults && settings_load &&
+		# The default sends traffic directly: it must not go live if the deletion cannot be saved.
+		if ! { uci_space_check && subscription_copy_settings "$id" settings defaults && settings_load &&
 			result="$(config_install "$XRAY_DEFAULT_CONFIG")"; }; then
 			uci -q revert "$PKG_CONFIG"
 			settings_load
 			return 1
 		fi
-		# The backup would bring the deleted config back.
-		rm -f "$XRAY_CONFIG_BACKUP"
 	fi
-	uci_commit || return 1
-	[ "$last" = 0 ] || rm -f "$SUBSCRIPTION_META_FILE" "$PKG_STATE_DIR/subscription.stamp" "$(subscription_usage_file)" "$SUBSCRIPTION_ERROR_FILE"
+	uci_commit || { uci -q revert "$PKG_CONFIG"; settings_load; return 1; }
+	# The backup would bring the deleted config back.
+	[ "$last" = 0 ] || rm -f "$XRAY_CONFIG_BACKUP" "$SUBSCRIPTION_META_FILE" "$PKG_STATE_DIR/subscription.stamp" "$SUBSCRIPTION_USAGE_FILE" "$SUBSCRIPTION_ERROR_FILE"
 	rm -rf "${XRAY_SUBS_DIR:?}/$id"
 	[ "$last" = 0 ] || geodata_prune "$PROFILE_FILE"
 	settings_load && cron_update

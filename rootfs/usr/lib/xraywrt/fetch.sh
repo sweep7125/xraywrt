@@ -82,13 +82,12 @@ fetch_curl_encoding() {
 }
 
 # http_fetch <url> <out> <max_bytes> <timeout_seconds|core|geodata> <device_headers 0|1> [headers_file]
-# Sets FETCH_ERROR (network|too_large|http_<code>|invalid_url), FETCH_HTTP_STATUS
+# Sets FETCH_ERROR (network|too_large|http_<code>|invalid_url)
 # and FETCH_HDR (the explicit headers_file, otherwise empty).
 http_fetch() {
 	local url="$1" out="$2" max="$3" timeout="$4" device="${5:-0}" headers="${6:-}" size="" rc=0 fsize="" direct="" agent="xraywrt/$PKG_VERSION" core=""
 
 	FETCH_ERROR=""
-	FETCH_HTTP_STATUS=""
 	# Per process: downloads run without the lock and may overlap.
 	FETCH_HDR="$headers"
 	[ -n "$headers" ] || headers="$PKG_TMP_DIR/fetch.headers.$$"
@@ -105,11 +104,9 @@ http_fetch() {
 		--max-filesize "$max" --connect-timeout 15 \
 		-A "$agent"
 	case "$timeout" in
-	# A trickling server must not hold the core lock for ever.
-	core) set -- "$@" --speed-limit 2048 --speed-time 60 --retry 2 --max-time 1800 ;;
-	# Geodata runs under the runtime lock: a slow server must not hold it for ever.
-	# No --retry: the cap is per attempt and the caller already tries every route.
-	geodata) set -- "$@" --speed-limit 2048 --speed-time 60 --max-time 1800 ;;
+	# A trickling server must not hold the core lock, or the runtime lock (Save and Start download
+	# geodata under it), for ever. No --retry: the cap is per attempt and the callers try every route.
+	core | geodata) set -- "$@" --speed-limit 2048 --speed-time 60 --max-time 1800 ;;
 	*) set -- "$@" --max-time "$timeout" ;;
 	esac
 	# ulimit -f counts 512-byte blocks in ash; +2 leaves slack, the size check below is exact.
@@ -126,14 +123,13 @@ http_fetch() {
 		rc=0
 		# Ignored SIGXFSZ: curl stops with a write error, leaving a file over max for the size check.
 		( [ -z "$fsize" ] || { ulimit -f "$fsize"; trap '' XFSZ; }; curl "$@" -D "$headers" -o "$out" "$url" ) 2>/dev/null || rc=$?
-		FETCH_HTTP_STATUS="$(awk '/^HTTP\// { s = $2 } END { print s }' "$headers" 2>/dev/null)"
 		size=""
 		[ -f "$out" ] && size="$(wc -c <"$out" | tr -d ' ')"
 		FETCH_ERROR=""
 		if [ "$rc" -eq 63 ] || { is_uint "$size" && [ "$size" -gt "$max" ]; }; then
 			FETCH_ERROR=too_large
 		elif [ "$rc" -eq 22 ]; then
-			FETCH_ERROR="http_$FETCH_HTTP_STATUS"
+			FETCH_ERROR="http_$(awk '/^HTTP\// { s = $2 } END { print s }' "$headers" 2>/dev/null)"
 		# The URL is https (checked above), so curl's unsupported protocol is a redirect to another scheme.
 		elif [ "$rc" -eq 1 ]; then
 			FETCH_ERROR=invalid_url

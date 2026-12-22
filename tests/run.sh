@@ -17,6 +17,7 @@ ash_shell_files=(
 bash_shell_files=(
 	"$ROOT_DIR/tests/router/run-network.sh"
 	"$ROOT_DIR"/tests/*.sh
+	"$ROOT_DIR"/tools/*.sh
 )
 
 js_syntax_files=(
@@ -47,9 +48,9 @@ NODE
 }
 
 run_timed_test() {
-	local SECONDS=0 rc=0
+	local start=$SECONDS rc=0
 	bash "$1" || rc=$?
-	printf 'time %s %ss\n' "${1##*/}" "$SECONDS"
+	printf 'time %s %ss\n' "${1##*/}" "$((SECONDS - start))"
 	return "$rc"
 }
 
@@ -89,10 +90,10 @@ run_shell_tests() {
 		[[ ! -e "$log_dir/$name.fail" ]] || { printf 'FAILED: %s\n' "$name"; failed=1; }
 	done
 	rm -rf "$log_dir"
-	((failed == 0)) || return 1
 	for test_script in "${serial[@]}"; do
-		run_timed_test "$test_script"
+		run_timed_test "$test_script" || { printf 'FAILED: %s\n' "${test_script##*/}"; failed=1; }
 	done
+	return "$failed"
 }
 
 run_all_tests() {

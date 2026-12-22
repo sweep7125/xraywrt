@@ -17,5 +17,6 @@ if [ -f "$RUNNING_MARKER" ] || pgrep -f "$SUPERVISOR_PATTERN" >/dev/null 2>&1; t
 elif [ "$ACTION" = ifup ] && [ ! -f "$USER_STOP_FILE" ] &&
 	{ [ ! -f "$CONFIG_INVALID_FILE" ] || [ "$XRAY_CONFIG" -nt "$CONFIG_INVALID_FILE" ] ||
 		[ /etc/config/xraywrt -nt "$CONFIG_INVALID_FILE" ]; } && /etc/init.d/xraywrt enabled 6>&- 9>&-; then
-	/etc/init.d/xraywrt start 6>&- 9>&- >/dev/null 2>&1 &
+	# Not the user's Start: it must respect a Stop pressed since the check above.
+	XRAYWRT_UPDATE_CONTROL=1 /etc/init.d/xraywrt start 6>&- 9>&- >/dev/null 2>&1 &
 fi

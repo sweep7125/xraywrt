@@ -20,11 +20,11 @@ job-status)
 	;;
 logs-json) [ $# -le 2 ] || exit 1 ;;
 profile-json) [ $# -eq 1 ] || { [ $# -eq 2 ] && [ "$2" = --compact ]; } || exit 1 ;;
-runtime-config | profiles | balancers | lists-json | status-json | service-state-json | subscription-json | core-version-json | diagnostics-json)
+runtime-config | profiles | balancers | lists-json | status-json | service-state-json | subscription-json | diagnostics-json)
 	[ $# -eq 1 ] || exit 1
 	;;
 *)
-	echo "Usage: $0 {runtime-config|profiles|balancers|lists-json|status-json|service-state-json|subscription-json|core-version-json|profile-json|diagnostics-json|logs-json [lines]|job-status [id]}" >&2
+	echo "Usage: $0 {runtime-config|profiles|balancers|lists-json|status-json|service-state-json|subscription-json|profile-json|diagnostics-json|logs-json [lines]|job-status [id]}" >&2
 	exit 1
 	;;
 esac

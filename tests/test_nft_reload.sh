@@ -5,6 +5,7 @@ tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
 export RELOAD_TEST_DIR="$tmpdir"
+module_function nft_render nft_render_real >"$tmpdir/real.sh"
 
 failed=0
 for scenario in same list setting profile remote table_missing ipv6 prefix failure cleanup; do
@@ -54,7 +55,7 @@ nft() {
  [ ! -e "$test_root/failure" ]
 }
 # Keep the real renderer, recording whether the expensive pass ran.
-eval "$(sed 's/^nft_render()/nft_render_real()/' "$XRAYWRT_LIB_DIR/nft.sh" | sed -n '/^nft_render_real()/,/^}/p')"
+. "$RELOAD_TEST_DIR/real.sh"
 nft_render() { echo render >>"$test_root/renders"; nft_render_real "$@"; }
 lists_apply - - - >/dev/null
 [ "$(wc -l <"$test_root/renders")" -eq 1 ]
@@ -75,7 +76,7 @@ table_missing) touch "$test_root/missing" ;;
 ipv6) route_ipv6_enabled() { return 1; } ;;
 prefix) ip() { [ "$*" != '-4 route show table main' ] || echo '203.0.113.0/24 dev br-test'; } ;;
 failure) touch "$test_root/failure"; printf '8.8.8.8 core\n' >"$RULES_FILE" ;;
-cleanup) nft_cleanup; [ ! -e "$NFT_APPLIED_FILE.inputs" ] ;;
+cleanup) nft_cleanup; [ ! -e "$NFT_APPLIED_FILE" ] ;;
 esac
 rc=0
 service_reload || rc=$?
@@ -101,14 +102,19 @@ ASH
  then pass "nft reload input fingerprint: $scenario"; else failed=1; fi
 done
 
-# Every variable the renderer reads must be hashed, or a change would be skipped.
-nft_sh="$ROOT_DIR/rootfs/usr/lib/xraywrt/nft.sh"
-hashed="$(sed -n '/^nft_input_hash() {/,/^}/p' "$nft_sh" | grep -oE '[A-Z][A-Z0-9_]+' | sort -u)"
-# Derived or bookkeeping names: NFT_MARK_SET comes from NFT_INTERCEPT_MARK; the rest are paths/state.
-not_inputs='NFT_MARK_SET NFT_FILE NET_FP_FILE NFT_APPLIED_FILE FW4_INPUT_INCLUDE PKG_TMP_DIR NFT_PREFIXES_CAPTURED NFT_PREFIXES_4 NFT_PREFIXES_6'
+# Every setting the renderer reads must be hashed, or a change would be skipped.
+# Constants change only with the package version, which is hashed.
+hashed="$(module_function nft_input_hash | grep -oE '[A-Z][A-Z0-9_]+' | sort -u)"
+not_inputs="NFT_MARK_SET ROUTE_PROC_ROOT $(sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/\1/p' "$XRAYWRT_LIB_DIR/constants.sh" | tr '\n' ' ')"
 missing=""
-for var in $(sed '/^nft_input_hash() {/,/^}/d; /^nft_apply() {/,/^}/d; /^nft_cleanup() {/,/^}/d' "$nft_sh" |
-	grep -oE '\$\{?[A-Z][A-Z0-9_]+' | tr -d '${' | sort -u); do
+# Everything in nft.sh, and nft_* wherever it moved.
+names="$({ grep -oE '^[a-z_][a-z0-9_]*\(\)' "$XRAYWRT_LIB_DIR/nft.sh"; grep -ohE '^nft_[a-z0-9_]+\(\)' "$XRAYWRT_LIB_DIR"/*.sh; } |
+	tr -d '()' | sort -u | grep -vxE 'nft_(input_hash|apply|cleanup)')"
+renderer="$(for name in $names; do module_function "$name" || exit 1; done)" || fail 'nft hash guard: a renderer function was not found'
+vars="$(printf '%s\n' "$renderer" |
+	grep -oE '\$\{?[A-Z][A-Z0-9_]+' | tr -d '${' | sort -u)" || :
+[ -n "$vars" ] || missing=" (no renderer variables found)"
+for var in $vars; do
 	case " $not_inputs " in *" $var "*) continue ;; esac
 	case "
 $hashed

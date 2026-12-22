@@ -43,7 +43,7 @@ startup_settings|watchdog_settings)
 	# Change settings after the initial load, before startup policy is installed.
 	wait_for_ready() { [ "$name" != startup_settings ] || echo core >"$tmpdir/mode"; }
 	policy_apply() {
-		assert_true "$name: policy applies under flock" test "${LOCK_DEPTH:-0}" -gt 0
+		assert_true "$name: policy applies under flock" test "${LOCK_HELD:-0}" -gt 0
 		assert_false "$name: own lock is not busy" lock_busy
 		echo "apply:$POLICY_MODE" >>"$events"
 	}
@@ -78,7 +78,7 @@ auto_update_ready|lists_refresh_ready)
 	service_running() { return 0; }
 	settings_load() { LISTS_INTERVAL=1; }
 	subscription_due() { return 1; }
-	package_update() { :; }
+	packages_due() { :; }
 	lists_update_remote() { echo changed; }
 	lists_urls() { echo https://lists.example/list; }
 	with_lock() { "$@"; }

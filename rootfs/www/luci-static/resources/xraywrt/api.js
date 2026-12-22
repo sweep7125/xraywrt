@@ -101,6 +101,7 @@ const JOB_LABELS = {
 	'update-lists': _('Remote list update'),
 	'apply-lists': _('Applying lists and settings'),
 	'save-config': _('Checking and applying the configuration'),
+	'config-check': _('Checking the configuration'),
 	'restore-config': _('Restoring the previous configuration'),
 	'service': _('Starting, stopping or restarting XrayWRT')
 };
@@ -134,10 +135,11 @@ const LIST_TITLES = () => ({
 	direct_src: _('Devices always direct')
 });
 
-const ERRORS = {
-	recovery_inputs: _('The latest changes could not be applied. XrayWRT is using the previous working configuration. Review the settings or update the subscription.'),
-	apply_lists: _('Lists were saved, but some remote lists could not be fetched. Press Update now under URL lists on the Updates page.'),
+// Several codes may share one text.
+const ERRORS = Object.fromEntries(Object.entries({
+	apply_lists: _('Lists were saved, but some remote lists could not be fetched.'),
 	apply_partial: _('Settings were accepted, but routing could not be applied. Restart XrayWRT to retry; review the system log if it fails again.'),
+	apply_rejected: _('The changes are saved but not in use yet. First fix the cause, then press Restart on the Home page. If you restart earlier, VPN traffic will be blocked. Cause:'),
 	apply_backup: _('The new configuration was accepted, but its backup could not be saved. Check free storage before making more changes.'),
 	config_hidden: _('The provider has hidden the configuration.'),
 	config_empty: _('The configuration is empty: nothing was changed.'),
@@ -150,20 +152,19 @@ const ERRORS = {
 	config_missing: _('Configuration file not found: %s'),
 	config_no_previous: _('There is no previous configuration.'),
 	config_outbounds: _('The configuration has no outbounds.'),
+	config_start: _('The new configuration did not start, so the previous one was put back. The log on the Help page has the reason.'),
 	config_rejected: _('Xray rejected the configuration.'),
-	config_share: _('This link returns vless://, vmess://… links. Ask the service for an Xray JSON subscription link.'),
+	'config_share config_yaml': _('This is not an Xray configuration. Ask the service for an Xray JSON subscription link.'),
 	config_test_oom: _('Not enough memory to check the configuration. Try again in a minute.'),
-	config_yaml: _('This is Clash/Mihomo (YAML). Ask the service for an Xray JSON subscription link.'),
+	config_web_page: _('This is an ordinary web page, not a configuration. Nothing was changed. Check the link: copy the subscription link from your service account again, or ask the service for an Xray JSON subscription link.'),
 	update_schema: _('Unsupported manifest schema. Update manually.'),
 	update_manifest: _('Could not retrieve and verify the update list. Try again later.'),
-	app_start_no_rollback: _('The new app failed to start and no rollback package was available.'),
 	app_failed_no_rollback: _('The app update failed and no rollback package was available.'),
 	app_restore_failed: _('The app update failed and the previous app could not be restored.'),
-	app_restore_unhealthy: _('The previous app was restored but the service is not ready.'),
+	app_waits: _('XrayWRT was not updated, because your saved settings are not in use yet. Once they work, you can install the update.'),
 	app_restored: _('The app update failed. The previous app was restored.'),
-	update_manual: _('Update manually: no verified app rollback point.'),
-	app_no_rollback: _('No verified rollback package was available.'),
-	core_binary: _('The core file does not run on this router. The current core is kept.'),
+	'update_manual app_no_rollback': _('Update by hand: the router has no copy of the current version to go back to.'),
+	core_binary: _('The downloaded core file does not run on this router. Nothing was changed.'),
 	core_busy: _('The core is already being updated.'),
 	core_check_space: _('Not enough free memory and flash to check the Xray core: %s MiB of memory or %s MiB of flash needed.'),
 	core_check_ram: _('Not enough free memory to check the Xray core: %s MiB needed.'),
@@ -173,63 +174,64 @@ const ERRORS = {
 	core_damaged: _('The downloaded core file is damaged. Try again.'),
 	core_download: _('Could not download the Xray core. Check the router\'s internet connection, or install the core by hand: apk add --allow-untrusted xraywrt-core_*.apk. Details: %s'),
 	core_flash: _('Not enough free flash for the Xray core: %s MiB needed, %s MiB free.'),
+	core_start: _('The new core did not start.'),
+	core_kept: _('The core was not updated; the current core is kept. Details: %s'),
+	pkg_busy: _('Another installation is running on the router. Try again in a few minutes.'),
+	core_waits: _('The core was not updated, because XrayWRT cannot safely restart with your saved settings now. Fix the settings or update the rule databases on the Updates page, then try again. Details: %s'),
+	storage_full: _('The router\'s storage is full. Free some space and try again.'),
 	core_missing: _('The Xray core is not installed. Install it on the Home page.'),
 	core_no_backup: _('The core was updated without a backup copy of the previous one.'),
-	core_no_rollback: _('The new core did not start, and there was no backup copy of the previous one. Install a core again on the Home page. Details: %s'),
-	core_arch: _('The core is not available for this router (%s); the current core is kept.'),
-	core_restart_failed: _('Core update failed: %s. Could not restart the current core.'),
+	core_arch: _('The core is not available for this router (%s).'),
 	core_ram: _('Not enough free memory to download the Xray core: %s MiB needed, %s MiB available.'),
-	core_removed: _('Core update failed: %s. The old core was removed without a backup. Install a core again on the Home page.'),
-	core_restore_failed: _('Core update failed: %s. The previous core could not be restored. Install a core again on the Home page.'),
-	core_restore_unready: _('Core update failed: %s. The previous core is restored, but did not start either.'),
-	core_restored: _('The previous core is restored. Details: %s'),
+	core_restore_failed: _('The core update failed, and the previous core is gone. Install a core again on the Home page. Details: %s'),
 	direct_missing: _('The configuration has no xwrt-direct outbound: direct rules are not applied, direct devices use the VPN for sites from the lists.'),
 	direct_no_sniffing: _('Direct site rules are ignored: the configuration has no site recognition.'),
 	dns_forwarders: _('dnsmasq forwards DNS to %s; some queries would bypass the VPN. Remove them: Network → DHCP and DNS → Forwards.'),
 	dns_port_busy: _('Port 53 is used by %s; disable it, XrayWRT routes the router DNS itself.'),
 	dns_localhost: _('Local DNS was replaced with %s.'),
 	metrics_listen: _('Metrics were removed: subscriptions can listen only on loopback.'),
-	inbound_listen: _('Inbound %s was removed: a subscription must not open ports on the network.'),
+	'inbound_listen inbound_socket inbound_tun': _('Inbound %s of the subscription was removed: it is not allowed on the router.'),
 	geodata_collision: _('Geodata file %s is already supplied by the subscription. Rename your file.'),
 	geodata_download: _('Could not download the geodata file %s (%s). Check the router\'s internet connection or upload the file on the Updates page.'),
+	geodata_changed: _('The settings changed during the download. No rule database was changed. Press “Update rule databases” again.'),
 	geodata_duplicate: _('Geodata file %s is listed more than once; the duplicate was skipped.'),
 	geodata_entry: _('A geodata link was skipped: use NAME.dat and an HTTPS URL without spaces.'),
 	geodata_path: _('The geodata file name or path is unsafe. No files were replaced.'),
 	geodata_ram: _('Not enough router memory to check the geodata files. No files were replaced.'),
 	geodata_size: _('The geodata file is empty or too large. No files were replaced.'),
 	geodata_space: _('Not enough router storage for the geodata update and backup. No files were replaced.'),
-	geodata_rollback: _('The previous geodata could not be restored. Backup files were kept. Do not delete them; free router storage and restart XrayWRT.'),
 	geodata_unverified: _('These files are not used by the current settings, so they cannot be checked now. They will be checked when settings start using them.'),
 	geodata_incomplete: _('%s saved. %s is still missing; upload it to finish.'),
-	geodata_finalize: _('The geodata update could not be finalized. Restart XrayWRT to finish recovery; this may restore the previous files. Do not delete backup files.'),
 	geodata_check: _('The router core rejected the geodata files with your settings. No files were replaced.'),
 	geodata_write: _('The geodata update could not be saved. The previous files were kept.'),
-	geodata_restart_rollback: _('The previous geodata was restored, but XrayWRT could not restart. VPN traffic may be unavailable. Restart XrayWRT and check the system log.'),
 	geodata_restart: _('The new geodata could not be applied. The previous files were restored.'),
-	geodata_missing: _('The configuration needs %s, but the subscription does not supply it. Upload the file on the Updates page.'),
-	inbound_socket: _('Inbound %s was removed: a subscription must not listen on a file.'),
-	inbound_tun: _('Inbound %s (tun) was removed: the router uses TPROXY.'),
+	geodata_missing: _('The configuration needs %s, but the subscription does not supply it. Upload the file on the Updates page. If one of your lines in “Sites and IP addresses” uses this file, you can remove the line instead.'),
 	list_invalid: _('"%s" has invalid lines: %s'),
 	list_large: _('The "%s" list is larger than 1 MiB.'),
-	lists_large: _('The remote lists are larger than 8 MiB in total. Remove some list links or use smaller lists.'),
-	lists_update: _('Could not update %s of %s remote lists: %s'),
-	master_key_log: _('The subscription asked Xray to write TLS keys to a file; this was removed.'),
-	log_outputs: _('The subscription chose where Xray writes logs; this was removed.'),
+	lists_core_missing: _('Could not update %s of %s remote lists. The list from %s contains rules that only the Xray core can check, and the core is not installed. An earlier copy, if there is one, stays in use. Install the core on the Home page, then press Update now under URL lists on the Updates page.'),
+	lists_download: _('Could not update %s of %s remote lists. The list from %s could not be downloaded. An earlier copy, if there is one, stays in use. Check the link and the router\'s internet connection, then press Update now under URL lists on the Updates page. (%s)'),
+	lists_large: _('Could not update %s of %s remote lists: together they are larger than 8 MiB. Earlier copies, if there are any, stay in use. Remove some list links or use smaller lists.'),
+	lists_regexp: _('Could not update %s of %s remote lists. The Xray core does not accept a rule in the list from %s, so the new file is not used. An earlier copy, if there is one, stays in use. Use another list or tell its author about the error.'),
+	lists_storage: _('Could not update %s of %s remote lists. The list from %s could not be saved on the router. An earlier copy, if there is one, stays in use. Free some storage on the router, then press Update now under URL lists on the Updates page.'),
+	lists_unread: _('Could not update %s of %s remote lists. The router could not process the list from %s; it may be short of memory. An earlier copy, if there is one, stays in use. Wait a minute, then press Update now under URL lists on the Updates page. If this repeats, restart the router.'),
+	lists_refused: _('Could not update %s of %s remote lists. The file from %s has no valid entries (it may be an error page), so it is not used. An earlier copy, if there is one, stays in use. Check the link.'),
+	'master_key_log log_outputs': _('The subscription wanted Xray to write logs or keys to its own files; this was removed.'),
 	nft_policy: _('Failed to apply nftables policy: see %s. Restart XrayWRT; if it happens again, see the log on Help.'),
 	not_running: _('Xray is not running'),
 	operation_busy: _('Another operation is running: "%s". Wait until it finishes.'),
 	operation_interrupted: _('The operation was interrupted (for example, by a router reboot). You can run it again.'),
 	outbound_reverse: _('Outbound %s asked for a reverse tunnel into the router; it was removed.'),
-	outbound_mark: _('The outbound "%s" had the mark %s; XrayWRT replaced it with %s.'),
+	outbound_mark: _('Outbounds with their own mark: %s (the first is "%s"). XrayWRT replaced the mark with %s.'),
 	rule_ignored: _('Line %s in “Sites and IP addresses” ("%s") is not valid and was ignored.'),
 	rules_bad_entry: _('Line %s in “Sites and IP addresses” (%s) is not a site, an IP address, a subnet or a list link optionally followed by one target. Write a site as its bare name, for example example.com.'),
+	rules_geodata: _('Line %s in “Sites and IP addresses” (%s) needs the rule database %s, which is not on the router. Upload this file on the Updates page and save again, or remove the line.'),
 	rules_https: _('Line %s in “Sites and IP addresses” (%s): the link must start with https://.'),
-	rules_direct_tags: _('Sites and IP addresses: direct lines for sites are skipped: the configuration has no %s.'),
-	rules_proxy_tags: _('Sites and IP addresses: lines that send sites to a server or group are skipped: the configuration has no %s.'),
+	rules_direct_tags: _('Rules like “example.com direct” do not work now: the configuration does not support them. If the configuration came from your subscription, contact your VPN provider.'),
+	rules_proxy_tags: _('Rules that send a site to a chosen server or group do not work now: the configuration does not support them. If the configuration came from your subscription, contact your VPN provider.'),
 	rules_qualified_domain_core: _('Line %s in “Sites and IP addresses” (%s): for a site with ports or a protocol, add direct or a named target.'),
 	rules_list_sites_core: _('Line %s in “Sites and IP addresses”: the sites of this list are skipped. For sites with ports or a protocol, add direct or a named target.'),
 	rules_list_include: _('The list on line %s (%s) refers to other lists (include:). They are not read, so the list is incomplete.'),
-	rules_limit: _('“Sites and IP addresses” contains more than %s sites; the rest is ignored.'),
+	rules_limit: _('“Sites and IP addresses” has too many sites: the first %s work, the rest is ignored.'),
 	rules_target_missing: _('These targets in “Sites and IP addresses” cannot be used, so their lines are skipped: %s. Use a server or group from the subscription, or direct.'),
 	rules_sniff_override: _('Address rules with a named target and ports or a protocol were skipped because they conflict with site recognition. Specify a safe protocol or use direct or core.'),
 	rules_too_large: _('The rule for "%s" in “Sites and IP addresses” contains more than %s addresses and was skipped. Use fewer or smaller lists.'),
@@ -240,7 +242,7 @@ const ERRORS = {
 	router_profile_missing: _('The subscription selects server "%s", but it is missing from the configuration.'),
 	routing_apply: _('Xray started, but the routing rules could not be applied: %s'),
 	runtime_busy: _('The router is busy with another task (process %s). Try again in a minute.'),
-	core_hung: _('Xray is not responding. XrayWRT is restarting it automatically.'),
+	'core_not_ready core_exited core_hung': _('Xray does not work now. XrayWRT keeps starting it again by itself; the VPN does not work until then. If this keeps happening, update the subscription or see the log on the Help page.'),
 	service_start: _('XrayWRT could not start. See the log on the Help page.'),
 	rules_locked: _('This subscription allows only direct rules and direct devices.'),
 	geodata_locked: _('This subscription does not allow personal rule databases.'),
@@ -251,33 +253,47 @@ const ERRORS = {
 	subscription_changed: _('The active subscription changed during the download. Nothing was changed; try again.'),
 	subscription_exists: _('This link is already saved as another subscription.'),
 	subscription_active: _('Switch to another subscription before deleting the active one.'),
-	subscription_empty: _('The provider returned an empty response.'),
-	subscription_no_servers: _('The provider returned no servers.'),
+	'subscription_no_servers subscription_empty': _('The provider returned no servers.'),
 	subscription_device_limit: _('The device limit has been reached.'),
 	subscription_hwid: _('The provider did not accept the device ID.'),
 	// The provider's own words (stub server names): shown as they are.
 	subscription_refused: _('%s'),
+	subscription_protocol: _('This subscription has no server that XrayWRT can use: it does not support their protocol (%s). Servers: %s. Nothing was changed. Ask the service for a subscription for Xray with another protocol, for example VLESS.'),
 	subscription_http: _('The provider server answered with an error (HTTP %s). Try again later.'),
 	subscription_large: _('The subscription is too large.'),
 	subscription_missing: _('This subscription is not saved on the router.'),
 	subscription_network: _('The router cannot reach the subscription server. Check the internet connection and the link. (%s)'),
 	subscription_not_found: _('Subscription not found (HTTP 404). Check the link in your service account.'),
+	subscription_lists: _('The subscription is saved, but some remote lists could not be loaded. Until they load, some sites and addresses may take the wrong route.'),
 	subscription_stale: _('The subscription was switched, but its update failed. The saved configuration is in use.'),
 	subscription_url: _('The link must start with https://.'),
-};
+}).flatMap(([ codes, message ]) => codes.split(' ').map(code => [ code, message ])));
+
+// FETCH_ERROR of fetch.sh in words.
+function fetchError(code) {
+	const status = /^http_(\d+)$/.exec(code);
+	return status ? _('the server answered with error %s').format(status[1])
+		: { network: _('no connection'), too_large: _('the file is too large'), invalid_url: _('the link does not lead to an https:// address') }[code] || code;
+}
 
 function codedErrorText(message) {
 	const raw = String(message ?? '');
+	// The stored warning follows, one message per line.
+	const waits = /^.* \[E:app_waits\]\n[^]*/m.exec(raw);
+	if (waits) return waits[0].split('\n').map(codedErrorText).join('\n');
 	const match = / \[E:([a-z0-9_]+)((?:\|[^|\]]*)*)\]$/.exec(raw);
-	if (!match) return raw;
+	if (!match) return raw.includes('No space left on device') ? ERRORS.storage_full : raw;
 	const plain = raw.slice(0, match.index);
 	if (!Object.prototype.hasOwnProperty.call(ERRORS, match[1])) return plain;
-	const args = match[2] ? match[2].slice(1).split('|') : [];
+	// A reason with a code of its own: code_message turned its last ] into /.
+	const args = match[2] ? match[2].slice(1).split('|').map(arg => / \[E:[a-z_]+\/$/.test(arg) ? codedErrorText(arg.slice(0, -1) + ']') : arg) : [];
 	if (args.length !== (ERRORS[match[1]].match(/%s/g) || []).length) return plain;
 	if (match[1] === 'operation_busy') args[0] = jobLabel(args[0]);
 	if (['list_large', 'list_invalid'].includes(match[1])) args[0] = LIST_TITLES()[args[0]] || args[0];
 	if (match[1] === 'list_invalid')
 		args[1] = args[1].replace(/\((\d+) total\)$/, (suffix, n) => _('(%d in total)').format(n));
+	if (['lists_download', 'subscription_network', 'geodata_download'].includes(match[1]))
+		args.push(fetchError(args.pop()));
 	const translated = ERRORS[match[1]].format(...args).trim();
 	if (match[1] === 'config_rejected') {
 		const details = coreError(plain.replace(/(?:^|\n)Xray rejected the configuration$/, ''));
@@ -298,17 +314,27 @@ function errorText(res) {
 	const message = String(output || res?.message || (typeof res === 'string' ? res : '')).replace(/^Error: /gm, '').trim();
 	// Backend output is not a LuCI transport error, even if it mentions one.
 	if (output || res?.name === 'CommandError' || res?.name === 'JobError')
-		return codedErrorText(message) || _('Unknown error');
+		return codedErrorText(message) || _('The operation failed. Try again. If it fails again, see the log on the Help page.');
 	if (res?.name === 'TimeoutError' || (res?.name === 'Error' && message === 'XHR request timed out'))
 		return _('The router did not answer in time. The operation may still be running; check again in a minute.');
+	if (res?.name === 'Error' && message === 'XHR request aborted by browser')
+		return _('No connection to the router. If it is restarting, wait a minute and reload the page.');
 	// An expired session reaches us as SessionError, or as rpc error -32002.
 	if (res?.name === 'PermissionError' || res?.name === 'SessionError' || (res?.name === 'Error' && message === 'Access denied')
 		|| (res?.name === 'RPCError' && /failed with (?:ubus code 6:|HTTP error 403:|error -32002:)/.test(message)))
 		return ACCESS_DENIED;
-	return codedErrorText(message) || _('Unknown error');
+	return codedErrorText(message) || _('The operation failed. Try again. If it fails again, see the log on the Help page.');
 }
 
-async function exec(bin, args) {
+// On a full flash LuCI's commit leaves an empty settings file. Any other failure of the check must not block saving.
+const uciSave = uci.save;
+uci.save = async function(...args) {
+	const res = await fs.exec(WRITE, [ 'space-check' ]).catch(() => null);
+	if (/\[E:storage_full\]/.test(res?.stderr)) throw new Error(ERRORS.storage_full);
+	return uciSave.apply(this, args);
+};
+
+async function run(bin, args) {
 	let res;
 	try {
 		res = await fs.exec(bin, args);
@@ -316,11 +342,6 @@ async function exec(bin, args) {
 	catch (e) {
 		throw new Error(errorText(e));
 	}
-	return res;
-}
-
-async function run(bin, args) {
-	const res = await exec(bin, args);
 	if (res.code !== 0)
 		throw Object.assign(new Error(errorText(res)), { name: 'CommandError' });
 	return res.stdout || '';
@@ -352,17 +373,6 @@ async function readLarge(cmd, ...args) {
 	return reply;
 }
 
-async function checkJson(args) {
-	const res = await exec(WRITE, args);
-	try {
-		const reply = JSON.parse(res.stdout || '');
-		if (reply && typeof reply === 'object')
-			return reply;
-	}
-	catch (e) {}
-	throw Object.assign(new Error(errorText(res)), { name: 'CommandError' });
-}
-
 function randomSuffix() {
 	return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -371,23 +381,16 @@ let waitingJobs = 0;
 let jobButtonLocks = 0;
 const jobButtons = new Map();
 
-function runningAlert(label) {
-	return E('div', { class: 'alert-message notice' }, [
+function runningAlert(label, hint) {
+	return E('div', { class: 'alert-message notice', style: 'white-space: pre-line' }, [
 		_('"%s" is running…').format(label), ' ',
-		E('span', { class: 'mw-muted' }, text(_('You can close the page — the operation continues on the router.')))
+		E('span', { class: 'mw-muted' }, text(hint || _('You can close the page — the operation continues on the router.')))
 	]);
 }
 
 function setJobSlots(makeAlert) {
-	for (const el of document.querySelectorAll?.('.mw-job') || []) {
-		const alert = makeAlert?.();
-		if (el.replaceChildren)
-			el.replaceChildren(...(alert ? [ alert ] : []));
-		else if (alert)
-			el.appendChild?.(alert);
-		else
-			el.innerHTML = '';
-	}
+	for (const el of document.querySelectorAll?.('.mw-job') || [])
+		el.replaceChildren(...(makeAlert ? [ makeAlert() ] : []));
 }
 
 // Shared by job(), busy() preparation, and jobs discovered at page load.
@@ -431,6 +434,11 @@ async function waitJob(api, id, op) {
 	}
 }
 
+// One coded message per line; two may read the same.
+function applyWarningText(st) {
+	return [ ...new Set((st.apply_warning || '').split('\n').filter(Boolean).map(errorText)) ].join('\n');
+}
+
 function networkChecks(st, diagnostics, redact = false) {
 	const state = st.state || (st.running ? 'running' : 'stopped');
 	const up = state === 'running' || state === 'degraded';
@@ -442,21 +450,25 @@ function networkChecks(st, diagnostics, redact = false) {
 		list.push([ false, _('The subscription link uses plain http, so the subscription is not updated.'), '' ]);
 	if (state === 'degraded')
 		list.push(st.degraded_reason === 'observatory'
-			? [ false, _('The VPN server is not responding (provider check)'),
-				_('VPN traffic may be unavailable until the VPN recovers. Stop XrayWRT to go direct.') ]
+			? [ false, _('The VPN server is not responding'),
+				_('Some sites may not open. Update the subscription or choose another server. If that does not help, press Stop: the internet will work without the VPN.') ]
 			: [ false, _('Xray DNS does not answer. VPN traffic may be unavailable.'),
 				_('Xray cannot resolve names: check that the VPN servers and DNS servers in the config are reachable.') ]);
 	if (up) {
+		// The reason can name private links and servers.
+		if (st.apply_warning)
+			list.push([ false, _('There is a problem with your settings or lists'), redact ? '' : applyWarningText(st) ]);
 		if (state !== 'degraded') {
 			const dnsOk = st.dns_ok == null ? null : st.dns_ok === true;
 			list.push([ dnsOk, dnsOk === false ? _('Xray does not answer DNS queries') : _('Xray answers DNS queries'),
 				_('Xray cannot resolve names: check that the VPN servers and DNS servers in the config are reachable.') ]);
 		}
 		const policyOk = !!st.policy_active;
-		list.push([ policyOk, policyOk ? _('Traffic rules are active') : _('Traffic rules are not active'), _('Restart the service; if it persists, see the log.') ]);
+		list.push([ policyOk, policyOk ? _('Traffic rules are active') : _('Traffic rules are not active: the VPN may not work'),
+			_('Press Restart on Home. If that does not help, download the detailed report and contact support.') ]);
 	}
 	if ((st.custom_dns_servers || []).length)
-		list.push([ false, redact ? _('dnsmasq has its own upstream servers') : _('dnsmasq has its own upstream servers: %s').format(st.custom_dns_servers.join(', ')),
+		list.push([ false, redact ? _('The router has its own DNS servers set') : _('The router has its own DNS servers set: %s').format(st.custom_dns_servers.join(', ')),
 			_('These servers answer next to Xray, so some sites may bypass the VPN. Remove them from Network → DHCP and DNS.') ]);
 	const conflicts = diagnostics?.conflicts || [];
 	if (conflicts.length)
@@ -480,11 +492,13 @@ function formatDuration(seconds) {
 }
 
 // The text of the last update check result, for the Updates page and the Help row.
-function updateResultText(result) {
+function updateResultText(result, coreInstalled) {
 	const component = name => name === 'app' ? _('App') : _('Xray core');
 	const changes = (result?.changes || '').split(' ').filter(Boolean).map(name =>
 		component(name) + ' ' + result['installed_' + name] + ' → ' + result[name]).join(', ');
-	return !result ? _('Not checked yet.') : result.error ? errorText(result.error)
+	return !result ? _('Not checked yet.')
+		// The stored result can be older than the loss of the core.
+		: result.error ? !coreInstalled && /\[E:(core_kept|pkg_busy)\b/.test(result.error) ? ERRORS.core_missing : errorText(result.error)
 		: [ result.revoked && !result.updated && _('Installed version revoked.'),
 			result.skipped && _('Previously failed: %s').format(result.skipped.replace(/^(app|core)/, component)),
 			result.no_rollback && !result.updated && _('The app will update without rollback.'),
@@ -550,7 +564,7 @@ function reportFacts({ status: st = {}, profile, diagnostics: d = {}, subscripti
 		[ _('App and core updates'), { daily: _('Daily'), '3days': _('Every 3 days'), weekly: _('Weekly') }[updates.interval] || _('Never') ],
 		[ _('Update channel'), updates.channel === 'beta' ? _('beta', 'Update channel') : '' ],
 		[ _('Last check for updates'), updates.last_check ? date(updates.last_check) : _('Not checked yet.') ],
-		[ _('Result of the last check'), result ? updateResultText(result) : '' ]);
+		[ _('Result of the last check'), result ? updateResultText(result, st.core_installed) : '' ]);
 	if (balancers?.balancers?.length) {
 		// A hidden config must not leak server names: counts only.
 		if (profile?.subscription?.hide_config)
@@ -597,7 +611,7 @@ function reportText(data) {
 	if (!st.core_installed)
 		add(_('Xray core is not installed'), _('Open the Home page and install the core.'));
 	else if (configValid(st.config_valid, st.config_error) === false)
-		add(_('Config has errors'), _('Update the subscription or fix the config in Advanced.'));
+		add(_('The configuration has errors'), _('If you use a subscription, update it. If you changed the rules, correct them on the Rules page. If you edited the configuration by hand, fix it on the Advanced page.'));
 	else if ((state === 'stopped' || state === 'failed') && !settingsInvalid && !dnsPortBusy)
 		add(_('XrayWRT is not running'), state === 'failed' ? _('Press Restart on Home.') : _('Press Start on Home.'));
 	for (const [ ok, label, hint ] of networkChecks(st, d, true))
@@ -642,9 +656,7 @@ function modeLabel(mode) {
 function linkButton(url, label) {
 	if (!/^https?:\/\//i.test(String(url || '')))
 		return null;
-	const button = E('button', { class: 'cbi-button', type: 'button' }, text(label));
-	button.addEventListener('click', () => window.open(String(url), '_blank', 'noopener,noreferrer'));
-	return button;
+	return button(label, '', () => window.open(String(url), '_blank', 'noopener,noreferrer'));
 }
 
 function infoGrid(rows) {
@@ -657,7 +669,44 @@ function actionNotice(action) {
 		: action === 'hot_reloaded' ? _('Subscription updated without restarting Xray.') : _('Subscription updated.');
 }
 
+// Why the generator left out a line of “Sites and IP addresses” (skipped-rules in xray-config.uc).
+function skipReason(code) {
+	const direct = _('the current configuration does not support this kind of direct rule');
+	return {
+		direct_missing: direct,
+		direct_no_sniffing: direct,
+		rules_direct_tags: direct,
+		rules_proxy_tags: _('the current configuration does not support sending sites to a chosen server or group'),
+		rules_target_missing: _('the current configuration has no such server or group'),
+		rules_list_sites_core: _('for sites of this list with ports or a protocol, add direct or a server name'),
+		rule_ignored: _('this is not a valid rule'),
+		rules_limit: _('there are too many sites in the rules: the first 10,000 sites work, the rest is ignored'),
+		rules_too_large: _('this rule has too many addresses'),
+		rules_sniff_override: _('the current configuration does not support a server together with ports or a protocol')
+	}[code];
+}
+
+// The saved lines that are not in effect; the result holds only the first of them.
+function skippedNotice(skipped) {
+	const rows = skipped.rows || [], more = skipped.count - rows.length;
+	return [
+		_('Some lines in “Sites and IP addresses” do not work or work only in part (%d in total):').format(skipped.count),
+		...rows.map(row => {
+			const line = _('Line %s (%s)').format(row.line, row.text), reason = skipReason(row.code);
+			return reason ? line + ': ' + reason + '.' : line;
+		}),
+		more > 0 ? _('More lines: %d.').format(more) : null,
+		_('Correct these lines, or ask your subscription service about its configuration.')
+	].filter(Boolean).join('\n');
+}
+
+function resultLevel(result) {
+	return result?.apply_status === 'partial' || result?.warnings?.length || result?.skipped ? 'warning' : 'info';
+}
+
 function resultNotice(result, fallback) {
+	if (result?.skipped)
+		return [resultNotice({ ...result, skipped: null }, fallback), skippedNotice(result.skipped)].filter(Boolean).join('\n');
 	if (result?.warnings?.length)
 		return [result.apply_status === 'partial' ? null : fallback, ...result.warnings.map(errorText)].filter(Boolean).join(' ');
 	if (result?.apply_status === 'partial')
@@ -774,6 +823,12 @@ function toggle(showLabel, hideLabel, content, onOpen, startOpen = false) {
 	return E('div', { class: 'mw-toggle' }, [ E('div', { class: 'mw-row' }, [ button ]), content ]);
 }
 
+function button(label, cls, onclick) {
+	const node = E('button', { class: ('cbi-button ' + (cls || '')).trim(), type: 'button' }, text(label));
+	node.addEventListener('click', onclick);
+	return node;
+}
+
 function confirm(title, body, okLabel, { danger = false } = {}) {
 	return new Promise(resolve => {
 		let settled = false;
@@ -784,13 +839,12 @@ function confirm(title, body, okLabel, { danger = false } = {}) {
 			ui.hideModal();
 			resolve(value);
 		};
-		const cancel = E('button', { class: 'cbi-button', type: 'button' }, text(_('Cancel')));
-		const ok = E('button', { class: 'cbi-button ' + (danger ? 'cbi-button-negative' : 'cbi-button-action'), type: 'button' }, text(okLabel));
-		cancel.addEventListener('click', () => finish(false));
-		ok.addEventListener('click', () => finish(true));
 		ui.showModal(title, [
 			E('p', text(body)),
-			E('div', { class: 'mw-row right', style: 'justify-content: flex-end;' }, [ cancel, ' ', ok ])
+			E('div', { class: 'mw-row right', style: 'justify-content: flex-end;' }, [
+				button(_('Cancel'), '', () => finish(false)), ' ',
+				button(okLabel, danger ? 'cbi-button-negative' : 'cbi-button-action', () => finish(true))
+			])
 		]);
 	});
 }
@@ -798,8 +852,13 @@ function confirm(title, body, okLabel, { danger = false } = {}) {
 // Disable a button while an async action runs; report failures.
 async function busy(button, action) {
 	const startsJob = button?.hasAttribute('data-mw-job');
-	if (button?.disabled || (startsJob && this.jobRunning))
+	if (button?.disabled)
 		return null;
+	// A button added to the page after the job started is not locked.
+	if (startsJob && this.jobRunning) {
+		notify(_('Another operation is running. Wait until it finishes.'));
+		return null;
+	}
 	if (startsJob)
 		lockJobButtons();
 	if (button) {
@@ -826,7 +885,7 @@ async function busy(button, action) {
 
 // The LuCI banner has no role: announce it to screen readers.
 function notify(message, level) {
-	const node = ui.addNotification(null, E('p', text(message)), level || 'info');
+	const node = ui.addNotification(null, E('p', { style: 'white-space: pre-line' }, text(message)), level || 'info');
 	node?.setAttribute?.('role', level === 'error' ? 'alert' : 'status');
 }
 
@@ -837,47 +896,30 @@ const APP_RELOAD_KEY = 'xraywrt-app-reload';
 const SEEN_JOB_KEY = 'xraywrt-seen-job';
 const JOB_ERROR_WINDOW = 600;
 
-function markJobSeen(id) {
-	try {
-		sessionStorage.setItem(SEEN_JOB_KEY, String(id));
-	}
-	catch (e) {
-		// No session storage: a later page may show the error once more.
-	}
-}
+// Some browsers block session storage: a notice is then shown at once or not at all.
+const session = {
+	get: key => { try { return sessionStorage.getItem(key); } catch (e) { return undefined; } },
+	set: (key, value) => { try { sessionStorage.setItem(key, value); return true; } catch (e) { return false; } }
+};
+
+const markJobSeen = id => session.set(SEEN_JOB_KEY, String(id));
 
 function jobSeen(id) {
-	try {
-		return sessionStorage.getItem(SEEN_JOB_KEY) === String(id);
-	}
-	catch (e) {
-		// Without session storage the notice cannot be shown exactly once.
-		return true;
-	}
+	const seen = session.get(SEEN_JOB_KEY);
+	return seen === undefined || seen === String(id);
 }
 
-function keepNotice(message, level) {
-	try {
-		sessionStorage.setItem(NOTICE_KEY, JSON.stringify({ text: String(message ?? ''), type: level || 'info' }));
-	}
-	catch (e) {
+function keepNotice(message, level = 'info') {
+	if (!session.set(NOTICE_KEY, JSON.stringify({ text: String(message ?? ''), type: level })))
 		notify(message, level);
-	}
 }
 
 function showPendingNotice() {
-	try {
-		const raw = sessionStorage.getItem(NOTICE_KEY);
-		sessionStorage.removeItem(NOTICE_KEY);
-		const pending = raw ? JSON.parse(raw) : null;
-		if (pending?.text)
-			notify(pending.text, pending.type);
-		return !!pending?.text;
-	}
-	catch (e) {
-		// No session storage or a damaged value: there is no notice to show.
-		return false;
-	}
+	const pending = JSON.parse(session.get(NOTICE_KEY) || '{}');
+	session.set(NOTICE_KEY, '');
+	if (pending.text)
+		notify(pending.text, pending.type);
+	return !!pending.text;
 }
 
 // A page of another app version (a tab open across an upgrade, a SPA theme's cached
@@ -885,15 +927,9 @@ function showPendingNotice() {
 function reloadForApp(app) {
 	if (APP_VERSION === 'dev' || !app || app === APP_VERSION)
 		return false;
-	try {
-		if (sessionStorage.getItem(APP_RELOAD_KEY) === app)
-			return false;
-		sessionStorage.setItem(APP_RELOAD_KEY, app);
-	}
-	catch (e) {
-		// Without session storage a reload loop cannot be ruled out.
+	// Without session storage a reload loop cannot be ruled out.
+	if (session.get(APP_RELOAD_KEY) === app || !session.set(APP_RELOAD_KEY, app))
 		return false;
-	}
 	ui.menu.flushCache();
 	location.reload();
 	return true;
@@ -909,12 +945,14 @@ function style() {
 	return E('style', text(CSS));
 }
 
+function page(title, ...children) {
+	return E('div', { class: 'mw-page' }, [ style(), E('h2', text(title)), ...children.filter(Boolean) ]);
+}
+
 // Error block with a "Try again" button.
 function loadError(e, retry, message) {
-	const again = E('button', { class: 'cbi-button', type: 'button' }, text(_('Try again')));
-	again.addEventListener('click', retry);
 	return E('div', { class: 'alert-message error', role: 'alert' }, [
-		E('p', text(message.format(errorText(e)))), again ]);
+		E('p', text(message.format(errorText(e)))), button(_('Try again'), '', retry) ]);
 }
 
 // A rejected load() leaves LuCI on "Loading view…" under a red banner: keep the
@@ -930,11 +968,7 @@ function guardView(definition, title) {
 		render: function(data) {
 			if (!data?.[LOAD_FAILED])
 				return render.apply(this, arguments);
-			return E('div', { class: 'mw-page' }, [
-				style(),
-				E('h2', text(title)),
-				loadError(data[LOAD_FAILED], () => location.reload(), _('Cannot load the page: %s'))
-			]);
+			return page(title, loadError(data[LOAD_FAILED], () => location.reload(), _('Cannot load the page: %s')));
 		}
 	});
 }
@@ -946,8 +980,8 @@ return baseclass.extend({
 	profiles: function() { return this.read('profiles'); },
 	balancers: function() { return this.read('balancers'); },
 	balancerSet: function(tag, target) { return this.write('balancer-set', tag, target); },
-	// config-check prints its JSON also when it fails.
-	configCheck: (path) => checkJson([ 'config-check', ...(path ? [ path ] : []) ]),
+	// Missing rule databases are downloaded first, which can outlast the LuCI rpc timeout: a job.
+	configCheck: function(path) { return this.job('config-check', path); },
 	// The GitHub query can outlast the LuCI rpc timeout: a job.
 	setProviderOverride,
 	coreUpdate: function() { return this.job('core-update'); },
@@ -993,12 +1027,11 @@ return baseclass.extend({
 			const render = o.renderWidget;
 			const api = this;
 			o.renderWidget = function(sid) {
-				const reset = E('button', { type: 'button', class: 'cbi-button cbi-button-reset', disabled: api.jobRunning || null }, text(_('Use subscription setting')));
-				reset.addEventListener('click', () => api.busy(reset, async () => {
+				const reset = api.jobButton(_('Use subscription setting'), 'cbi-button-reset', async () => {
 					o.write(sid, 'provider');
 					await uci.save();
 					return ui.changes.apply(true);
-				}));
+				});
 				return E('div', {}, [ render.apply(this, arguments), reset ]);
 			};
 		}
@@ -1009,11 +1042,13 @@ return baseclass.extend({
 	// C16: the LuCI ACL gives this user read access only.
 	readOnly: () => L.hasViewPermission?.() === false,
 	job: async function(op, ...args) {
+		// A finished check is never announced later: keep the mark of the last real job.
+		const seen = id => { if (op !== 'config-check') markJobSeen(id); };
 		setJobSlots();
 		waitingJobs++;
 		this.jobRunning = true;
 		lockJobButtons();
-		setJobSlots(() => runningAlert(this.jobLabel(op)));
+		setJobSlots(() => runningAlert(this.jobLabel(op), op === 'config-check' ? _('Stay on this page to see the result.') : ''));
 		try {
 			const started = await this.write('job-start', op, ...args);
 			let result;
@@ -1022,10 +1057,10 @@ return baseclass.extend({
 			}
 			catch (e) {
 				if (e.name === 'JobError')
-					markJobSeen(started.id);
+					seen(started.id);
 				throw e;
 			}
-			markJobSeen(started.id);
+			seen(started.id);
 			return result;
 		}
 		finally {
@@ -1039,83 +1074,76 @@ return baseclass.extend({
 		keepNotice(message, level);
 		location.reload();
 	},
-	keepResult: result => keepNotice(resultNotice(result), result.apply_status === 'partial' ? 'warning' : 'info'),
+	keepNotice,
+	keepResult: result => keepNotice(resultNotice(result), resultLevel(result)),
 	resultNotice,
 	reloadResult: function(result, fallback) {
 		flushMenuAfterAppUpdate(result);
 		if (!result?.apply_status && !result?.warnings?.length) return this.reloadWithNotice(fallback);
-		this.reloadWithNotice(resultNotice(result, fallback), result.apply_status === 'partial' || result.warnings?.length ? 'warning' : 'info');
+		this.reloadWithNotice(resultNotice(result, fallback), resultLevel(result));
 	},
 	notifyResult: function(result, fallback) {
 		if (!result?.apply_status) return this.notify(fallback);
-		this.notify(resultNotice(result, fallback), result.apply_status === 'partial' ? 'warning' : 'info');
+		this.notify(resultNotice(result, fallback), resultLevel(result));
 	},
 	// subscriptionError: the stored reason of the last scheduled subscription update that the page shows itself.
-	jobNotice: function(subscriptionError) {
+	// onJob: called once a job started elsewhere is found running.
+	jobNotice: function(subscriptionError, onJob) {
 		const pending = showPendingNotice();
 		const notice = E('div', { class: 'mw-job', 'aria-live': 'polite' });
-		// A reload would lose what the user typed meanwhile.
-		let edited = false, alert;
+		let edited = false;
 		document.addEventListener?.('input', () => { edited = true; }, { once: true });
-		const keepEdits = message => {
-			alert.textContent = message;
-			this.jobRunning = waitingJobs > 0;
-			unlockJobButtons();
-		};
-		const failed = (status, error) => _('"%s" failed: %s').format(this.jobLabel(status.op), jobErrorText(status.op, error));
-		this.read('job-status').then(async status => {
-			// Not over a running job, unsaved edits or a notice; the reloaded page shows a finished job's notice.
-			if (status.state !== 'running' && !edited && !pending && reloadForApp(status.app))
+		const failed = (status, error) => _('"%s" failed: %s').format(this.jobLabel(status.op), jobErrorText(status.op, error || _('The operation failed.')));
+		// A job that finished while no page waited for it: show a failure or warning once.
+		const showFinished = status => {
+			if (!status.id || jobSeen(status.id) || Number(status.now ?? Date.now() / 1000) - Number(status.finished) > JOB_ERROR_WINDOW)
 				return;
-			// A job that finished while no page waited for it: show a failure or warning once.
-			const fresh = status.id && !jobSeen(status.id)
-				&& Number(status.now ?? Date.now() / 1000) - Number(status.finished) <= JOB_ERROR_WINDOW;
-			if (status.state === 'error' && fresh) {
-				markJobSeen(status.id);
-				// The page's lasting line already says it; a different failure (lists, packages) is still shown.
-				if (!(status.op === 'auto-update' && subscriptionError && status.error === subscriptionError))
-					notify(failed(status, status.error || _('The operation failed.')), 'error');
-				return;
-			}
-			if (status.state === 'ok' && (status.result?.apply_status === 'partial' || status.result?.warnings?.length) && fresh) {
-				markJobSeen(status.id);
+			markJobSeen(status.id);
+			// The page's lasting line already says it; a different failure (lists, packages) is still shown.
+			if (status.state === 'error' && !(status.op === 'auto-update' && subscriptionError && status.error === subscriptionError))
+				notify(failed(status, status.error), 'error');
+			else if (status.state === 'ok' && resultLevel(status.result) === 'warning')
 				notify(resultNotice(status.result), 'warning');
-			}
-			if (status.state !== 'running')
-				return;
+		};
+		const follow = async status => {
+			const check = status.op === 'config-check';
 			this.jobRunning = true;
 			lockJobButtons();
-			alert = runningAlert(this.jobLabel(status.op));
+			const alert = runningAlert(this.jobLabel(status.op), check ? _('Other actions will be available when it ends.') : '');
 			notice.appendChild(alert);
-			let result;
+			onJob?.();
+			let result, error;
 			try {
 				result = await waitJob(this, status.id, status.op);
 			}
 			catch (e) {
-				// A terminal job error still requires fresh page data. A lost
-				// connection does not: keep its recovery message visible.
-				if (e.name !== 'JobError') {
-					keepEdits(errorText(e));
-					return;
-				}
+				error = e;
+			}
+			const lost = error && error.name !== 'JobError';
+			if (!lost && !check)
 				markJobSeen(status.id);
-				const message = failed(status, e.message || _('The operation failed.'));
-				if (edited)
-					keepEdits(message);
-				else
-					this.reloadWithNotice(message, 'error');
-				return;
+			// The page that asked for a check is gone, and its verdict is about text that is gone too.
+			const message = lost ? errorText(error) : check ? _('The configuration check has ended.') : error ? failed(status, error.message) : '';
+			// A reload would lose what the user typed, or the message about the lost connection.
+			if (lost || check || edited) {
+				flushMenuAfterAppUpdate(result);
+				alert.textContent = message || resultNotice(result, _('"%s" finished. Reload the page to see the result; your unsaved edits are still here.').format(this.jobLabel(status.op)));
+				if (!check && resultLevel(result) === 'warning') alert.setAttribute('class', 'alert-message warning');
+				this.jobRunning = waitingJobs > 0;
+				unlockJobButtons();
 			}
-			markJobSeen(status.id);
-			flushMenuAfterAppUpdate(result);
-			if (edited) {
-				keepEdits(resultNotice(result, _('"%s" finished. Reload the page to see the result; your unsaved edits are still here.').format(this.jobLabel(status.op))));
-				if (result?.apply_status === 'partial') alert.setAttribute('class', 'alert-message warning');
-			}
-			else if (result?.apply_status || result?.warnings?.length)
-				this.reloadResult(result, _('Operation finished.'));
+			else if (error)
+				this.reloadWithNotice(message, 'error');
 			else
-				location.reload();
+				this.reloadResult(result, '');
+		};
+		this.read('job-status').then(status => {
+			if (status.state === 'running')
+				return follow(status);
+			// Not over unsaved edits or a notice; the reloaded page shows a finished job's notice.
+			if (!edited && !pending && reloadForApp(status.app))
+				return;
+			showFinished(status);
 		}).catch(e => {
 			notice.appendChild(E('div', { class: 'alert-message notice' }, text(errorText(e))));
 		});
@@ -1154,6 +1182,7 @@ return baseclass.extend({
 	lockedNote,
 	modeLabel,
 	networkChecks,
+	applyWarningText,
 	reportText,
 	updateResultText,
 	LIST_TITLES,
@@ -1184,6 +1213,37 @@ return baseclass.extend({
 		await new Promise(resolve => setTimeout(resolve, 1500));
 		this.reloadResult(res, _('Subscription connected. XrayWRT is starting.'));
 	},
+	button,
+	// A button that starts a job: locked while any job runs. ask: a question before the action; false cancels it.
+	jobButton: function(label, cls, action, ask) {
+		const node = button(label, cls, async () => {
+			if (ask && !node.disabled && !this.jobRunning && !await ask())
+				return;
+			return this.busy(node, () => action(node));
+		});
+		node.setAttribute('data-mw-job', '');
+		if (this.jobRunning)
+			node.setAttribute('disabled', true);
+		return node;
+	},
+	// A subscription link with its button. type=text: some themes (openwrt-2020) style only text inputs.
+	linkForm: function(id, label, cls, action) {
+		const url = E('input', { id, type: 'text', inputmode: 'url', autocomplete: 'off', spellcheck: 'false',
+			class: 'cbi-input-text', style: 'flex: 1 1 16em; min-width: 0; width: auto', placeholder: 'https://provider.example/sub/…' });
+		const submit = this.jobButton(label, cls, () => action(url.value.trim()));
+		// A form makes Enter (and "Go" on a phone keyboard) press the button.
+		const form = E('form', { action: '', class: 'mw-row' }, [ url, submit ]);
+		form.addEventListener('submit', e => {
+			e.preventDefault();
+			submit.click();
+		});
+		return form;
+	},
+	// LuCI shows no Save buttons for a page that saves by its own buttons.
+	NO_FOOTER: { handleSave: null, handleSaveApply: null, handleReset: null },
+	page,
+	// Read-only accounts get no UCI (it holds the subscription links), so no form either.
+	deniedPage: title => page(title, E('p', { class: 'alert-message warning' }, text(ACCESS_DENIED))),
 	busy,
 	notify,
 	style

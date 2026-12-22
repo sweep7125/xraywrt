@@ -101,6 +101,17 @@ gen_fails "$FX/src/bad-share.txt" "$share"
 gen_fails "$FX/src/bad-base64.txt" "$share"
 gen_fails "$FX/src/bad-yaml.txt" 'config: Clash/Mihomo YAML is not supported'
 gen_fails "$FX/src/bad-notjson.txt" 'config: not JSON'
+# A web page is recognised by its content; JSON that is broken or mentions HTML is not one.
+for body in '<!DOCTYPE html><html></html>' $'\xef\xbb\xbf\r\n <!-- login -->\n<HTML lang="en">\nhttps://example.com/\n' '<head><title>x</title>' $'<?xml version="1.0"?>\n<!doctype html>'; do
+	printf '%s' "$body" >"$tmpdir/src.json"
+	gen_fails "$tmpdir/src.json" 'config: a web page, not JSON'
+	[[ "$errtxt" == *'[E:config_web_page]' ]] || fail "web page code: $errtxt"
+done
+for body in '{"outbounds":[' '{"a":"<html>"' 'see <html>' '<config><a/></config>' '<'; do
+	printf '%s' "$body" >"$tmpdir/src.json"
+	gen_fails "$tmpdir/src.json" 'config: not JSON'
+	[[ "$errtxt" == *'[E:config_json]' ]] || fail "JSON code: $errtxt"
+done
 gen_fails "$FX/src/bad-nooutbounds.txt" 'config: no outbounds'
 gen_fails "$FX/src/bad-emptyoutbounds.txt" 'config: no outbounds'
 src_json '"text"'
@@ -143,6 +154,42 @@ src_json '[{"outbounds": [{"protocol": "freedom"}]}]'
 gen "$tmpdir/src.json"
 assert_eq 0 "$rc" "no remarks: $errtxt"
 ! grep -q '^profile ' <<<"$prof" || fail 'no remarks: no profile line'
+# Equal names: the first keeps its name, a repeat gets a number no other profile uses.
+names() { xraywrt-json profiles "$tmpdir/src.json" | jq -c .; }
+picks() { # <stored name> <outbound tag> <shown name>
+ gen "$tmpdir/src.json" ".profile = $(jq -n --arg n "$1" '$n')"
+ assert_eq "$2" "$(jq -r '.outbounds[0].tag' <<<"$out")" "stored name '$1' selects $2"
+ prof_has "profile $3"
+}
+jq -n '["Германия 🇩🇪","Германия 🇩🇪","Германия 🇩🇪 (2)","Польша","Германия 🇩🇪"] | to_entries | map({remarks:.value,outbounds:[{tag:"s\(.key)",protocol:"freedom"}]})' >"$tmpdir/src.json"
+assert_eq '["Германия 🇩🇪","Германия 🇩🇪 (3)","Германия 🇩🇪 (2)","Польша","Германия 🇩🇪 (4)"]' "$(names)" 'repeated names are numbered'
+picks 'Германия 🇩🇪' s0 'Германия 🇩🇪'
+picks 'Германия 🇩🇪 (3)' s1 'Германия 🇩🇪 (3)'
+picks 'Германия 🇩🇪 (2)' s2 'Германия 🇩🇪 (2)'
+picks 'Германия 🇩🇪 (4)' s4 'Германия 🇩🇪 (4)'
+jq '.[1].xraywrt = {"hide-config":true}' "$tmpdir/src.json" >"$tmpdir/hidden.json"
+assert_eq true "$(xraywrt-json config-hidden "$tmpdir/hidden.json" 'Германия 🇩🇪 (3)')" 'the hidden check reads the numbered server'
+assert_eq false "$(xraywrt-json config-hidden "$tmpdir/hidden.json" 'Германия 🇩🇪')" 'the hidden check reads the first server'
+# Entries equal in every field are still two servers with two names.
+jq -n '[range(3) | {remarks:"X",outbounds:[{tag:"same",protocol:"freedom"}]}]' >"$tmpdir/src.json"
+assert_eq '["X","X (2)","X (3)"]' "$(names)" 'identical entries are numbered'
+picks X same X
+picks 'X (2)' same 'X (2)'
+picks 'X (3)' same 'X (3)'
+# Names with control bytes are not offered, but a choice stored earlier still works.
+jq -n '["A\nxraywrt.settings.update_channel=beta","B\u0000","C\tx","D"] | to_entries | map({remarks:.value,outbounds:[{tag:"s\(.key)",protocol:"freedom"}]})' >"$tmpdir/src.json"
+assert_eq '["D"]' "$(names)" 'names with control bytes are not offered'
+picks $'C\tx' s2 'C x'
+pass 'equal and unsafe profile names'
+
+# The sniff record goes into one argument of status-json: no repeats, a limited length.
+jq '.inbounds[0].sniffing = {enabled:true,destOverride:([range(40000) | "tls"] + ["https","http"])}' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
+gen "$tmpdir/src.json"
+assert_eq 'sniff tls,http' "$(grep '^sniff ' <<<"$prof" | cut -c1-200)" 'sniff record has each protocol once'
+jq '.inbounds[0].sniffing = {enabled:true,destOverride:[range(40000) | "p\(.)"]}' "$FX/src/sniff-tproxy.json" >"$tmpdir/src.json"
+gen "$tmpdir/src.json"
+[ "$(grep '^sniff ' <<<"$prof" | wc -c)" -lt 500 ] || fail 'sniff record is limited'
+pass 'sniff record is limited'
 # Provider-pinned profile: xraywrt.router-profile names the remarks to use. The
 # provider repeats the key in every element, so the first non-empty string counts.
 pin='"xraywrt":{"router-profile":"b"}'
@@ -287,6 +334,10 @@ prof_has 'warn metrics removed: a subscription must listen on loopback'
 prof_has 'warn masterKeyLog removed: a subscription must not make Xray write files'
 prof_has 'warn inbound t (tun) removed: the router uses TPROXY'
 prof_lacks 'dns-passthrough'
+src_json '[{"remarks":"a","outbounds":[{"tag":"a","protocol":"freedom"}]},{"remarks":"b","Outbounds":[{"Tag":"b","Protocol":"freedom"}]}]'
+gen "$tmpdir/src.json" '.profile="b"'
+assert_eq 0 "$rc" "case variants in the second profile: $errtxt"
+assert_eq b "$(jq -r '.outbounds[0].tag' <<<"$out")" 'case variants in the second profile'
 # Data maps are not walked in any case of their name: their keys stay as written.
 src_json '{"outbounds":[{"tag":"p","protocol":"freedom","streamSettings":{"network":"ws","wsSettings":{"Headers":{"Tag":"x"}}}}]}'
 gen "$tmpdir/src.json"
@@ -325,7 +376,7 @@ assert_eq '"http,TLS"' "$(jq -c '.inbounds[0].sniffing.destOverride' <<<"$out")"
 jq '.dns.servers=["fakedns","1.1.1.1"] | .inbounds[0].sniffing.destOverride=["fakedns+others","SSL","https"]' "$FX/src/sniff-tproxy.json" >"$tmpdir/sniff.json"
 gen "$tmpdir/sniff.json" '.mode_override = true | .mode = "fake-ip"'
 assert_eq 0 "$rc" "destOverride aliases: $errtxt"
-prof_has 'sniff fakedns,tls,tls'
+prof_has 'sniff fakedns,tls'
 assert_eq '["fakedns+others","SSL","https"]' "$(jq -c '.inbounds[] | select(.tag == "xraywrt-tproxy4").sniffing.destOverride' <<<"$out")" 'fakedns+others already sniffs fake-IP; aliases stay as written'
 for fake in false true; do
 	filter='.'
@@ -471,8 +522,21 @@ jq -e '.outbounds[0].streamSettings | .network == "tcp" and .security == "realit
 	fail 'existing streamSettings kept'
 jq -e '.outbounds[3].streamSettings == {network: "ws", sockopt: {mark: 268435456, dialerProxy: "proxy"}}' <<<"$out" >/dev/null || fail 'chain sockopt kept'
 jq -e '.outbounds[4].streamSettings.sockopt.tcpFastOpen == true' <<<"$out" >/dev/null || fail 'sockopt keys kept'
-prof_has 'warn outbound "chain" mark 255 replaced with 268435456'
-assert_eq 1 "$(grep -c '^warn outbound' <<<"$prof")" 'one mark warning'
+prof_has 'warn 1 outbounds had their own mark (first: "chain"), replaced with 268435456'
+# A whole subscription with its own mark gives one line, not one per server.
+jq '.outbounds = [range(1200) | {tag:"s\(.)",protocol:"freedom",streamSettings:{sockopt:{mark:255}}}]' "$FX/src/single.json" >"$tmpdir/src.json"
+gen "$tmpdir/src.json"
+assert_eq 1 "$(grep -c 'E:outbound_mark|' <<<"$prof")" 'one mark warning'
+grep -qF '[E:outbound_mark|1200|s0|268435456]' <<<"$prof" || fail 'mark warning has the count and the first tag'
+# Display text is cut at a character; the tag itself and the name the Home page compares are not.
+jq '("🇩🇪" * 20000) as $tag | .remarks = ("Имя" * 100) | .outbounds[0].tag = $tag | .outbounds[0].streamSettings.sockopt.mark = 255 | .routing = {} | .xraywrt = {("я" * 3000): 1}' "$FX/src/single.json" >"$tmpdir/src.json"
+gen "$tmpdir/src.json"
+assert_eq 0 "$rc" "long tag: $errtxt"
+assert_eq 160000 "$(jq -j '.outbounds[0].tag' <<<"$out" | wc -c | tr -d ' ')" 'identifiers are not cut'
+[ "$(grep -E '^(warn|ignored) ' <<<"$prof" | LC_ALL=C awk '{ if (length($0) > n) n = length($0) } END { print n }')" -lt 1100 ] || fail 'warnings are short'
+assert_eq 2 "$(grep -cE '^(warn|ignored) .*…' <<<"$prof")" 'cut text ends with an ellipsis'
+iconv -f UTF-8 -t UTF-8 <<<"$prof" >/dev/null || fail 'the cut keeps UTF-8 characters whole'
+prof_has "profile $(jq -r .remarks "$tmpdir/src.json")"
 # Provider options remain on the provider outbound, not the fallback.
 he='{"tryDelayMs":250,"prioritizeIPv6":true}'
 jq --argjson he "$he" '.outbounds[1].streamSettings = {sockopt: {happyEyeballs: $he, domainStrategy: "UseIPv4"}}' "$FX/src/single.json" >"$tmpdir/src.json"
@@ -721,4 +785,10 @@ jq '.xraywrt += {"dns_hijack":false, locked:["dns-hijack"]}' "$FX/src/full.json"
 gen "$tmpdir/locked.json" '.from_subscription=true'
 prof_has 'set dns_hijack 0'
 prof_has 'locked dns_hijack'
+# Every subscription switch can be locked; hide-config is not a setting of the user, so it cannot.
+jq '.xraywrt += {"disable-quic":true, "block-client-ipv6":true, "discord-voice":true, "lists-interval":5, "hide-config":false,
+ locked:["disable-quic","block-client-ipv6","discord-voice","lists-interval","hide-config"]}' "$FX/src/full.json" >"$tmpdir/locked.json"
+gen "$tmpdir/locked.json" '.from_subscription=true'
+for key in disable_quic block_client_ipv6 discord_voice lists_interval; do prof_has "locked $key"; done
+prof_lacks 'locked hide_config'
 pass 'locks apply only to subscription rights and provided values'
