@@ -84,8 +84,9 @@ add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta n
 add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta l4proto tcp meta mark set meta mark ^ 0x08000000 reject with tcp reset
 add rule inet xraywrt proxy_redirect meta mark & 0x08000000 == 0x08000000 meta mark set meta mark ^ 0x08000000 reject
 add rule inet xraywrt mangle_output oifname @source_ifaces ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | 0x02000000
+add rule inet xraywrt mangle_output oifname "lo" ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | 0x02000000
 add rule inet xraywrt mangle_output meta mark & 0x10000000 == 0x10000000 return
-add rule inet xraywrt mangle_output ct direction reply return
+add rule inet xraywrt mangle_output ct direction reply ct mark & 0x02000000 == 0 return
 add rule inet xraywrt mangle_output meta l4proto { tcp, udp } th dport 7894 return
 add rule inet xraywrt mangle_output fib daddr type local return
 add rule inet xraywrt mangle_output ip daddr @localv4 return

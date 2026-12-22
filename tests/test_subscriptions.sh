@@ -578,7 +578,7 @@ pass 'a failing repair blocks neither the start nor add and delete'
 for marker in 1 0; do
 fresh_pair
 UCI_STAGING=0
-uci_set dns_hijack_migrated "$marker"
+uci_set update_default_migrated "$marker"
 uci_commit
 UCI_STAGING=1
 uci_commit

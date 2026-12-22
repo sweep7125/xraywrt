@@ -13,8 +13,6 @@ const LIST_KINDS = [ 'rules', 'src', 'direct_src' ];
 const callLeases = rpc.declare({ object: 'luci-rpc', method: 'getDHCPLeases', expect: { '': {} } });
 
 const LIST_HELP = _('One IP address or subnet per line, or a link to a list.');
-// Targets listed in the hint before the rest hides behind a button.
-const TARGETS_SHOWN = 6;
 
 // The arrow shows the state to the eye only, not in the button's name.
 const arrowLabel = (label, arrow) => [ label, E('span', { 'aria-hidden': 'true' }, text(' ' + arrow)) ];
@@ -112,7 +110,7 @@ return view.extend(api.guardView({
 		}
 		else if (!modeLocked) {
 			const meaning = mode => _('You usually do not need to change this. An unsuitable mode can break access to sites.') + ' ' + (
-				mode === 'core' ? _('Xray handles all traffic except the exclusions below.')
+				mode === 'core' ? _('Xray handles all traffic except the exclusions above.')
 				: mode === 'fake-ip' ? _('Xray handles fake IPs, selected addresses and devices. Requires FakeDNS and a regular DNS server.')
 				: _('The subscription does not specify a traffic mode.'));
 			const modeOption = api.providerScalar(this.profile, form.ListValue, 'mode', (Type) => {
@@ -166,7 +164,6 @@ return view.extend(api.guardView({
 			const where = [
 				...(hidden ? [] : this.profile.sniff_skipped_targets || []).map(target => E('p', { class: 'alert-message warning' }, text(_('Rules for %s stay saved but some are not applied because Xray may replace their destination IP with a site name.').format(target)))),
 				...siteTagNotes,
-				...(targets.length && targets.length <= TARGETS_SHOWN ? [ E('strong', text(_('Servers and groups'))), tags ] : []),
 				...(reserved.length ? [ E('p', text(_('The tags %s of the configuration cannot be used here: "direct" means straight to the internet and "core" means that the rules of the subscription decide.').format(reserved.join(', ')))) ] : []),
 				warning
 			];
@@ -197,7 +194,7 @@ return view.extend(api.guardView({
 					_('Without a second word, the subscription rules decide.')
 				].join(' '))),
 				E('div', { class: 'mw-row' }, [
-					...(targets.length > TARGETS_SHOWN ? [ api.toggle(arrowLabel(_('Servers and groups'), '▾'), arrowLabel(_('Servers and groups'), '▴'), tags) ] : []),
+					...(targets.length ? [ api.toggle(arrowLabel(_('Servers and groups'), '▾'), arrowLabel(_('Servers and groups'), '▴'), tags) ] : []),
 					api.toggle(arrowLabel(_('Rule examples and syntax'), '▾'), arrowLabel(_('Rule examples and syntax'), '▴'), format)
 				]),
 				...where

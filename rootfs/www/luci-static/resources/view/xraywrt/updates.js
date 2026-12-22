@@ -120,7 +120,7 @@ function packageSection(status) {
 		line, checked, ...(readOnly ? [] : [ actions ]),
 		...schedule('package_update_interval', state.interval || 'never'),
 		// The select shows the saved value until the applied change re-renders the page.
-		...((state.interval || 'never') === 'never' ? [] : [ E('p', { class: 'cbi-value-description' }, text(_('Installs in the 04:00 hour, router time.'))) ]),
+		...((state.interval || 'never') === 'never' ? [] : [ E('p', { class: 'cbi-value-description' }, text(_('Usually installs in the 04:00 hour, router time.'))) ]),
 		...(beta ? [ beta ] : [])
 	]);
 }
@@ -178,9 +178,18 @@ function geodataSection(status, locked) {
 	// The core reads only the files the settings use, and is not run while one of them is missing.
 	const canCheck = status.core_installed && !files.some((f) => f.referenced && !f.present);
 	const unchecked = (f) => f.present && !(f.referenced && canCheck);
+	// The subscription's file wins over a saved link of the same name, and the router warns then.
+	const source = (f) => {
+		if (!f.asset) return f.present ? _('uploaded') : '—';
+		if (!locked) {
+			if (readOnly) return _('linked file');
+			if (saved.some(e => e.startsWith(f.file + '=')) && !(status.warnings || []).some(w => w.includes('[E:geodata_collision|' + f.file + ']'))) return _('my link');
+		}
+		return status.subscription_configured ? _('from the subscription') : _('from the configuration');
+	};
 	const labels = [ _('File'), _('Source'), _('Status'), _('Size'), _('Date') ];
 	const table = files.length ? api.dataTable(labels, E('tbody', { class: 'tbody' }, files.map(f => E('tr', { class: 'tr' }, [
-		f.file, f.asset ? _('linked file') : f.present ? _('uploaded') : '—', unchecked(f) ? _('Available, not checked') : f.present ? _('Available') : _('Missing'),
+		f.file, source(f), unchecked(f) ? _('Available, not checked') : f.present ? _('Available') : _('Missing'),
 		f.present ? api.formatBytes(f.size) : '—', f.present ? api.formatDate(f.mtime) : '—'
 	].map((value, i) => E('td', { class: 'td', 'data-title': labels[i] }, text(value))))))) : E('p', { class: 'mw-muted' }, text(_('The configuration uses no rule database files.')));
 
@@ -210,7 +219,7 @@ function geodataSection(status, locked) {
 		...schedule('geodata_interval', status.updates?.geodata_interval || 'provider', cronLabel(status.updates?.geodata_cron), locked),
 		table,
 		...(files.some(unchecked) ? [ E('p', { class: 'cbi-value-description' }, text(_('Files marked “not checked” may contain errors: the Xray core checks a file only when the settings use it, the core is installed and no other needed file is missing.'))) ] : []),
-		...(readOnly || !files.length ? [] : [ refresh ]),
+		...(readOnly || !files.some(f => f.asset) ? [] : [ refresh ]),
 		...(readOnly || locked ? [] : [
 			// One block for both ways; open when links are already saved.
 			api.toggle(_('Add my own rule database'), _('Hide my own rule databases'), E('div', { class: 'mw-page' }, [

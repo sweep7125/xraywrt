@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- New versions of XrayWRT and its core are now installed automatically once a day, usually between 04:00 and 05:00 router time; the first time, or when the router was off at night, at another hour. The VPN is interrupted for a few seconds. A schedule you have set (Daily, Every 3 days, Weekly) stays. "Never" was the default until now and is changed to "Daily" once, also if you had chosen it yourself: to turn automatic installs off, choose "Never" again in Updates → Install automatically.
+- The names of servers and groups on the Rules page are always behind the button "Servers and groups".
+- An uploaded rule database is listed on the Updates page also when no setting uses it yet. Its Source column now says whether a rule database came from the subscription, from your own link or from a file you uploaded.
+- After a rule change, connections that were already open follow the new rule sooner.
+- UDP connections of programs on the router itself could go past the VPN after a pause; this is fixed. Devices in the network were not affected.
+- After a new installation with kept settings, the installer says to press Start instead of asking for the subscription again.
+
 ## 0.2.5
 
 - Upgrading from 0.1.10 or 0.2.0 no longer sends traffic of your devices past the VPN for several seconds. In our tests the interruption during such an upgrade also became shorter: about 3 to 4 seconds instead of 8 to 10.

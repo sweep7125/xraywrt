@@ -215,7 +215,7 @@ EOF_PROFILE
 		is_valid_iface_name "$iface" || settings_invalid source_network_interfaces "$iface" || return 1
 	done
 
-	settings_uci_read package_update_interval never; PACKAGE_UPDATE_INTERVAL="$setting"
+	settings_uci_read package_update_interval daily; PACKAGE_UPDATE_INTERVAL="$setting"
 	# Set by install.sh (XRAYWRT_CHANNEL) and the Advanced page, never by the provider; anything
 	# but beta is stable. The updater (update.sh) removes it at the next stable release.
 	settings_uci_read update_channel; UPDATE_CHANNEL=stable

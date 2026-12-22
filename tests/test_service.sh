@@ -626,7 +626,7 @@ pass 'DNS apply failure retains'
  policy_apply
  content=second
  policy_apply
- assert_eq $'load\nfw4\nclear\nroute\ndns\nfw4\nroute\ndns\nload\nfw4\nclear\nroute\ndns' "$(cat "$events")" 'cleared at Start and on a changed save only'
+ assert_eq $'load\nclear\nfw4\nroute\ndns\nfw4\nroute\ndns\nload\nclear\nfw4\nroute\ndns' "$(cat "$events")" 'cleared at Start and on a changed save only'
  rm -f "$NFT_APPLIED_FILE"
 )
 pass 'old flows are cleared with every loaded ruleset'

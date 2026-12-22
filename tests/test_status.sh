@@ -280,7 +280,7 @@ printf 'warn Sites [E:rules_proxy_tags]\nwarn other [E:rules_limit|10000]\n' >>"
 profile_json | jq -e '.site_tag_warnings == ["Sites [E:rules_proxy_tags]"]' >/dev/null || fail 'profile site tag warnings'
 printf 'warn No direct [E:direct_missing]\n' >>"$PROFILE_FILE"
 profile_json | jq -e '.site_tag_warnings == ["Sites [E:rules_proxy_tags]", "No direct [E:direct_missing]"]' >/dev/null || fail 'profile site tag warnings include direct_missing'
-printf 'set hide_config 1\nrules-sniff-skipped-target secret\nwarn outbound "secret" [E:outbound_mark|secret|1|2]\n' >>"$PROFILE_FILE"
+printf 'set hide_config 1\nrules-sniff-skipped-target secret\nwarn outbound "secret" [E:outbound_mark|secret|1|2]\nwarn outbound secret reverse removed [E:outbound_reverse|secret]\n' >>"$PROFILE_FILE"
 profile_json | jq -e '.subscription.hide_config and (has("targets") or has("reserved") or has("sniff_skipped_targets") | not) and .site_tag_warnings == ["Sites [E:rules_proxy_tags]", "No direct [E:direct_missing]"]' >/dev/null || fail 'hidden profile omits rule tags but keeps site tag warnings'
 status_json | jq -e 'tostring | contains("secret") | not' >/dev/null || fail 'hidden status omits outbound tags'
 pass "status check state, core not called and profile-json"
@@ -523,6 +523,10 @@ assert_eq '["profile \"Fast\" not found, using \"Main\"","ignored invalid or unk
 assert_eq 0 "$(jq .fake_domains <<<"$json")" 'fake-IP domains'
 assert_eq '[{"file":"ext.dat","asset":false,"referenced":true,"present":false,"size":null,"mtime":null},{"file":"geoip.dat","asset":true,"referenced":false,"present":false,"size":null,"mtime":null},{"file":"geosite.dat","asset":true,"referenced":true,"present":true,"size":3,"mtime":1700000000}]' \
 	"$(jq -c .geodata <<<"$json")" 'geodata'
+printf 'x' >"$XRAY_SHARE_DIR/own.dat"
+printf '%s\n' own.dat ext.dat >"$XRAY_SHARE_DIR/.manual"
+assert_eq '["ext.dat:true","geoip.dat:false","geosite.dat:true","own.dat:false"]' "$(status_json | jq -c '[.geodata[] | "\(.file):\(.referenced)"]')" 'an uploaded file is listed although no setting uses it'
+rm "$XRAY_SHARE_DIR/own.dat" "$XRAY_SHARE_DIR/.manual"
 fake_uci_set xraywrt.settings.lists_interval invalid
 status_json | jq -e '(.errors | length) > 0 and .profile.selected == "Main" and (.geodata | length) == 3' >/dev/null ||
  fail 'invalid lists interval must not hide valid profile records'

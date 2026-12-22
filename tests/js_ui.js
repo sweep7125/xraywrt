@@ -443,7 +443,7 @@ seq(async () => {
  const initial = descriptions();
  const hint = E('div');
  const changeMode = value => opts.mode.onchange({ target: { closest: () => ({ querySelector: () => hint }) } }, 'settings', value);
- changeMode('core'); h.assertEq(hint.textContent, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions below.', 'live explicit mode');
+ changeMode('core'); h.assertEq(hint.textContent, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions above.', 'live explicit mode');
  h.assertEq(opts.mode.description, hint.textContent, 'mode option tracks change');
  h.assertEq(descriptions(), initial, 'device descriptions untouched');
  h.assert(texts(liveRules).some(t => t.startsWith('Rules like “example.com direct” do not work now')) && !texts(liveRules).some(t => t.startsWith('Site rules with ports')), 'live core guidance');
@@ -466,7 +466,7 @@ seq(async () => {
  h.assertEq(opts._rules.cfgvalue(), 'example.com direct\n', 'Sites and IP addresses loaded from lists-json');
  const rulesWidget = opts._rules.renderWidget();
  h.assert(texts(rulesWidget).includes('direct') && texts(rulesWidget).includes('core'), 'the hint names direct and core');
- h.assert(texts(rulesWidget).includes('proxy, pool') && !findButton(rulesWidget, 'Servers and groups'), 'a few targets are listed at once');
+ h.assert(toggleOf(rulesWidget, findButton(rulesWidget, 'Servers and groups')).children[1].hidden && texts(rulesWidget).includes('proxy, pool'), 'a few targets sit behind the toggle too');
  const rulesHelp = toggleOf(rulesWidget, findButton(rulesWidget, 'Rule examples and syntax')).children[1];
  for (const example of ['google.com direct', 'geosite:youtube', 'full:www.example.com my-server', '1.2.3.0/24 direct', 'https://example.com/list.txt direct'])
   h.assert(texts(rulesHelp).includes(example), 'format example ' + example);
@@ -481,7 +481,7 @@ seq(async () => {
  h.assert(!texts(hiddenWidget).some(t => /proxy, pool|secret|The tags direct|my-server/.test(t)), 'hidden hints omit all tag lists and named examples');
  const noTargets = await renderLists({ mode: 'fake-ip', provider: {}, targets: [] });
  h.assertEq(texts(noTargets._rules.renderWidget().children[1]).join(''), RULES_HINT + SUBSCRIPTION_HINT, 'no targets: no server sentence');
- // Many targets hide behind a button; reserved tags are explained once.
+ // Targets hide behind a button; reserved tags are explained once.
  const manyTargets = await renderLists({ mode: 'fake-ip', provider: {}, targets: ['a', 'b', 'c', 'd', 'e', 'f', 'g'], reserved: ['direct', 'core'] });
  const manyWidget = manyTargets._rules.renderWidget();
  const description = manyWidget.children[1];
@@ -500,7 +500,7 @@ seq(async () => {
  h.assertEq(JSON.stringify(providerProxy._direct_src.dependencies), '[]', 'devices always direct with provider mode');
  h.assertEq(JSON.stringify(providerProxy._src.dependencies), '[["mode","fake-ip"]]', 'devices via VPN do not follow a core configuration');
  const proxyFirstLists = await renderLists({ mode: 'core', provider: {}, lists: {} });
- h.assertEq(proxyFirstLists.mode.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions below.', 'core meaning is the description');
+ h.assertEq(proxyFirstLists.mode.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions above.', 'core meaning is the description');
  h.assertEq(proxyFirstLists.mode.vallist[0], 'From subscription: Core', 'configuration mode in the first choice');
  // Overridden: the configuration's own mode is shown only when the provider sets it.
  overrides = ['mode']; ownSettings.mode = 'fake-ip';
@@ -1823,7 +1823,7 @@ seq(async () => {
  });
  await check('mode help', async () => {
   const t = setup(); await t.render({ ...lists }, { mode: 'core' });
-  h.assertEq(t.tv.map.options.mode.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions below.', 'mode help is the description');
+  h.assertEq(t.tv.map.options.mode.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions above.', 'mode help is the description');
   h.assertEq(t.tv.map.options.mode.cfgvalue(), 'provider', 'mode follows the configuration');
   h.assert(!Object.keys(t.tv.map.options).some(k => k.endsWith('_inactive')), 'no inactive list rows: each mode shows its own device list');
  });
@@ -2523,7 +2523,7 @@ seq(async () => {
  const box = page => collect(page).find(n => n.attrs.id === 'mw-package_update_interval');
  const autoPage = realView.render([autoStatus]), auto = box(autoPage);
  h.assertEq(collect(autoPage).filter(n => n.tag === 'select').length, 3, 'lists, geodata and app schedules without a subscription; no channel on stable');
- const installHour = page => texts(page).some(t => t.includes('Installs in the 04:00 hour'));
+ const installHour = page => texts(page).some(t => t.includes('Usually installs in the 04:00 hour'));
  h.assert(!installHour(autoPage), 'no install hour when the schedule is Never');
  h.assert(installHour(realView.render([{ ...st, updates: { interval: 'daily' } }])), 'install hour under a daily schedule');
  // The beta switch is on Advanced: here one line says that it is on, with the way there.
@@ -2613,6 +2613,7 @@ seq(async () => {
  const rawCron = realView.render([{ ...st, updates: { geodata_cron: '0 */6 * * *' } }, {}, {}, {}]);
  h.assert(collect(rawCron).some(n => n.tag === 'option' && texts(n).includes('From subscription: 0 */6 * * *')), 'other provider cron shown as written');
  h.assert(!findButton(realView.render([{ ...st, geodata: [] }, {}, {}, {}]), 'Update rule databases'), 'no rule database update without files');
+ h.assert(!findButton(realView.render([{ ...st, geodata: [{ file: 'own.dat', asset: false, present: true }, { file: 'gone.dat', asset: false, referenced: true, present: false }] }, {}, {}, {}]), 'Update rule databases'), 'no rule database update without a link');
  h.assert(!findButton(locked, 'Upload') && findButton(locked,'Update rule databases') && findButton(locked,'Update now'), 'locks hide uploads but not update buttons');
  real.readOnly = () => true;
  const readPage = realView.render([autoStatus]);
@@ -2642,7 +2643,21 @@ seq(async () => {
  {
   const sources = cv.render([{ ...st, geodata: [...st.geodata, { file: 'own.dat', asset: false, present: true, size: 1, mtime: 1 }] }, {}]);
   const sourceOf = file => texts(collect(sources).find(n => n.tag === 'tr' && texts(n).includes(file)))[1];
-  h.assertEq(JSON.stringify(['geosite.dat', 'own.dat', 'ext.dat'].map(sourceOf)), '["linked file","uploaded","—"]', 'rule database source: linked, uploaded or none');
+  h.assertEq(JSON.stringify(['geosite.dat', 'own.dat', 'ext.dat'].map(sourceOf)), '["from the configuration","uploaded","—"]', 'rule database source: configuration, uploaded or none');
+  // The subscription's file wins over a saved link of the same name, and the router warns then.
+  const linked = ['sub.dat', 'mine.dat', 'clash.dat'].map(file => ({ file, asset: true, present: true, size: 1, mtime: 1 }));
+  const linkSources = (profile = {}) => { const page = cv.render([{ ...st, subscription_configured: true, geodata: linked,
+    warnings: ['geodata clash.dat: the subscription already has a file with this name, rename yours [E:geodata_collision|clash.dat]'] }, {}, profile]);
+   return linked.map(f => texts(collect(page).find(n => n.tag === 'tr' && texts(n).includes(f.file)))[1]).join(); };
+  const wasGet = uci.get, wasReadOnly = bridge.readOnly;
+  uci.get = () => ['mine.dat=https://example.com/mine.dat', 'clash.dat=https://example.com/clash.dat'];
+  h.assertEq(linkSources(), 'from the subscription,my link,from the subscription', 'subscription link, own link, name clash');
+  h.assertEq(linkSources({ locked: ['geodata'] }), 'from the subscription,from the subscription,from the subscription', 'locked: own links are not used');
+  bridge.readOnly = () => true;
+  h.assertEq(linkSources(), 'linked file,linked file,linked file', 'read-only cannot know the own links');
+  h.assertEq(linkSources({ locked: ['geodata'] }), 'from the subscription,from the subscription,from the subscription', 'read-only, locked');
+  bridge.readOnly = wasReadOnly;
+  uci.get = wasGet;
  }
  // User geodata editor (on Updates) validates before touching UCI, then uses LuCI apply.
  const rules = collect(p).find(n => n.attrs.class === 'cbi-section' && collect(n).some(c => c.tag === 'h3' && texts(c).includes('Rule databases')));
@@ -2950,7 +2965,7 @@ seq(async () => {
   await traffic.render([lists, { mode: 'core', mode_source: source, sniff: 'tls' }, {}]);
   const modeOption = traffic.map.options.mode;
   h.assertEq(modeOption.cfgvalue(), 'provider', 'mode follows the configuration: ' + source);
-  h.assertEq(modeOption.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions below.', 'one line explains the current mode');
+  h.assertEq(modeOption.description, 'You usually do not need to change this. An unsuitable mode can break access to sites. Xray handles all traffic except the exclusions above.', 'one line explains the current mode');
   modeOption.write('settings', 'fake-ip');
   h.assertEq(settings.mode, 'fake-ip', 'mode choice saved');
   h.assertEq(settings.provider_override.join(','), 'disable_quic,mode', 'mode override preserves other choices');

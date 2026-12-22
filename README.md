@@ -13,6 +13,10 @@ YAML subscriptions and share links such as `vless://` are not supported.
 - A supported 64-bit ARM core package matching `cat /etc/apk/arch`.
 - **256 MB RAM recommended** and approximately **32 MB free flash** for installation.
   Core updates and geodata may require more space; download files also use RAM.
+  128 MB can work with limits: install `zram-swap` and have at least 25 MB
+  available before the installation, about 45 MB is comfortable (check with
+  `free`). If a core update reports too little memory, press Stop, update, press
+  Start.
 - Hardware checked: Cudy WR3000S v1 with OpenWrt 25.12.6.
 - Remove conflicting proxy and DNS packages before installation; the installer
   reports conflicts. Run only one proxy stack at a time.
@@ -51,8 +55,10 @@ change the link.
 
 Use **Updates → Check for updates → Install update** or `xraywrt update-check` and
 `xraywrt update`. The signed stable manifest covers the app, installed Russian
-translation and packaged core. A nightly check always runs; automatic installs
-are off by default and only you can enable them.
+translation and packaged core. New versions are installed once a day by
+default, usually between 04:00 and 05:00 router time; the first time, or when the router was off at
+night, at another hour. You can choose another schedule or **Never** on **Updates → Install automatically**.
+A nightly check always runs.
 See the [user guide](docs/user-guide.md#start-stop-and-update) for the nightly
 schedule and rollback limits. A stopped service stays stopped.
 

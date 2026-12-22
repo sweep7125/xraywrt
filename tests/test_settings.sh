@@ -207,7 +207,10 @@ fake_uci_set xraywrt.settings.mode core
 settings_load
 assert_eq '0:0:fake-ip' "$DISABLE_QUIC:$DNS_HIJACK:$POLICY_MODE" "provider wins and the profile mode is effective"
 assert_eq 'fake-ip:1' "$DNS_MODE:$DIRECT_LISTENER" "fakedns domains enable fake-IP and the direct listener"
-assert_eq 'never:' "$PACKAGE_UPDATE_INTERVAL:$UPDATE_MIRRORS" 'no provider install permission or inactive mirror'
+assert_eq 'daily:' "$PACKAGE_UPDATE_INTERVAL:$UPDATE_MIRRORS" 'daily by default; the provider sets neither the schedule nor an inactive mirror'
+fake_uci_set xraywrt.settings.package_update_interval never
+settings_load
+assert_eq never "$PACKAGE_UPDATE_INTERVAL" 'a chosen Never stays'
 assert_eq stable "$UPDATE_CHANNEL" 'the provider cannot set the update channel'
 for channel in Beta 'beta ' stable; do
  fake_uci_set xraywrt.settings.update_channel "$channel"

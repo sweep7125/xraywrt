@@ -179,7 +179,9 @@ example() {
   for opt in "$@"; do fake_uci_set "xraywrt.$section.${opt%%=*}" "${opt#*=}"; done
  done
  case "$1" in
- mode=fake-ip) fake_uci_set xraywrt.settings.provider_defaults_migrated 1; fake_uci_set xraywrt.settings.dns_hijack_migrated 1 ;;
+ mode=fake-ip)
+  for opt in provider_defaults_migrated dns_hijack_migrated update_default_migrated; do fake_uci_set "xraywrt.settings.$opt" 1; done
+  ;;
  *)
   fake_uci_set xraywrt.settings.netbird_proxy 0
   fake_uci_set xraywrt.settings.geodata_cron '0 5 * * *'
@@ -197,9 +199,9 @@ expect() { # <version> <settings> <s2>
 example v0.1.0
 migrate
 expect v0.1.0 \
- 'core_log_level=warning disable_quic=1 dns_hijack=1 dns_hijack_migrated=1 lists_interval=24 mode=core provider_defaults_migrated=1 subscription_interval=provider ' \
+ 'core_log_level=warning disable_quic=1 dns_hijack=1 dns_hijack_migrated=1 lists_interval=24 mode=core provider_defaults_migrated=1 subscription_interval=provider update_default_migrated=1 ' \
  'core_log_level=warning disable_quic=1 dns_hijack=1 lists_interval=24 mode=core '
-v0110_settings='core_log_level=debug discord_voice=0 dns_hijack_migrated=1 lists_interval=0 mode=fake-ip provider_defaults_migrated=1 provider_override=core_log_level mode subscription_interval=provider '
+v0110_settings='core_log_level=debug discord_voice=0 dns_hijack_migrated=1 lists_interval=0 mode=fake-ip provider_defaults_migrated=1 provider_override=core_log_level mode subscription_interval=provider update_default_migrated=1 '
 v0110_s2='core_log_level=debug discord_voice=0 lists_interval=0 mode=fake-ip provider_override=core_log_level mode '
 example v0.1.10
 migrate
@@ -209,11 +211,22 @@ expect 'v0.1.10 twice' "$v0110_settings" "$v0110_s2"
 example v0.2
 before="$(sort "$FAKE_UCI_DB")"
 migrate
-assert_eq "$before" "$(sort "$FAKE_UCI_DB")" 'v0.2: nothing to convert'
+assert_eq "$before" "$(sort "$FAKE_UCI_DB")" 'v0.3: nothing to convert'
+# 0.2.x shipped "never": it becomes the new default once; every other schedule and a later Never stay.
+for schedule in never: daily:daily 3days:3days weekly:weekly; do
+ example v0.2
+ uci delete xraywrt.settings.update_default_migrated
+ fake_uci_set xraywrt.settings.package_update_interval "${schedule%%:*}"
+ migrate
+ assert_eq "${schedule#*:}" "$(uci_get package_update_interval)" "schedule ${schedule%%:*} of 0.2.x"
+done
+fake_uci_set xraywrt.settings.package_update_interval never
+migrate
+assert_eq never "$(uci_get package_update_interval)" 'Never chosen after the change stays'
 pass 'settings of the published versions'
 
 # A cut before one uci write; the staged values stay, as after a kill.
-for cut in 'del_list xraywrt.settings.provider_override=dns_hijack' 'set xraywrt.s2.mode=fake-ip' 'delete xraywrt.settings.subscription_auto_update' 'set xraywrt.settings.dns_hijack_migrated=1'; do
+for cut in 'del_list xraywrt.settings.provider_override=dns_hijack' 'set xraywrt.s2.mode=fake-ip' 'delete xraywrt.settings.subscription_auto_update' 'set xraywrt.settings.dns_hijack_migrated=1' 'set xraywrt.settings.update_default_migrated=1'; do
  example v0.1.10
  (
   uci() { case " $* " in *" $cut "*) : >"$tmpdir/cut"; exit 1 ;; esac; command uci "$@"; }
@@ -244,6 +257,17 @@ done
  service_prepare
 )
 pass 'an old settings backup starts'
+
+# A restored 0.2.x backup has the older marker only: the start converts its 'never' too.
+example v0.2
+uci delete xraywrt.settings.update_default_migrated
+fake_uci_set xraywrt.settings.dns_hijack_migrated 1
+fake_uci_set xraywrt.settings.package_update_interval never
+uci() { command uci "$@"; }
+service_prepare
+assert_eq '' "$(uci_get package_update_interval)" "a restored 'never' of 0.2.x goes"
+assert_eq 1 "$(uci_get update_default_migrated)" 'the new marker is set'
+pass 'a restored 0.2.x backup is converted at start'
 
 # `uci commit` on a full flash succeeds and empties the config: it must not run when the config does not fit.
 (

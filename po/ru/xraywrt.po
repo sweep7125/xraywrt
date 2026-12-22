@@ -808,6 +808,15 @@ msgstr "Каждые %s ч"
 msgid "linked file"
 msgstr "файл по ссылке"
 
+msgid "my link"
+msgstr "моя ссылка"
+
+msgid "from the subscription"
+msgstr "из подписки"
+
+msgid "from the configuration"
+msgstr "из конфигурации"
+
 msgid "File name"
 msgstr "Имя файла"
 
@@ -1544,8 +1553,8 @@ msgstr "Правила"
 msgid "Choose which sites and devices connect through your subscription’s server (VPN) and which connect directly. These rules apply to the current subscription."
 msgstr "Выберите, какие сайты и устройства подключаются через сервер подписки (VPN), а какие — напрямую. Правила действуют для текущей подписки."
 
-msgid "Xray handles all traffic except the exclusions below."
-msgstr "Весь трафик, кроме исключений ниже, обрабатывает Xray."
+msgid "Xray handles all traffic except the exclusions above."
+msgstr "Весь трафик, кроме исключений выше, обрабатывает Xray."
 
 msgid "Xray handles fake IPs, selected addresses and devices. Requires FakeDNS and a regular DNS server."
 msgstr "Xray обрабатывает подменные IP, выбранные адреса и устройства. Нужны FakeDNS и обычный DNS-сервер."
@@ -1664,8 +1673,8 @@ msgstr "Нажмите «Перезапустить» на странице «Г
 msgid "Example: %s"
 msgstr "Пример: %s"
 
-msgid "Installs in the 04:00 hour, router time."
-msgstr "Установка — между 04:00 и 05:00 по времени роутера."
+msgid "Usually installs in the 04:00 hour, router time."
+msgstr "Обычно устанавливается между 04:00 и 05:00 по времени роутера."
 
 msgid "Some settings are set by your provider and cannot be changed here."
 msgstr "Часть настроек задана сервисом, и изменить их здесь нельзя."

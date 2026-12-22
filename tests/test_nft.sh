@@ -347,11 +347,10 @@ test_fakeip_direct_overlap
   for chain in prerouting_policy mangle_output client_ipv6_egress; do
    [ "$chain:$POLICY_MODE" != client_ipv6_egress:core ] || continue
    guard='ct direction reply ct mark & 0x02000000 == 0 return'
-   [ "$chain" != mangle_output ] || guard='ct direction reply return'
    assert_file_contains "$out" "$chain $guard" "$POLICY_MODE/$chain reply guard"
    assert_true "$POLICY_MODE/$chain reply guard before action" awk -v chain="$chain" '
     $5 != chain { next }
-    /ct direction reply (ct mark & 0x02000000 == 0 )?return$/ { guarded = 1 }
+    /ct direction reply ct mark & 0x02000000 == 0 return$/ { guarded = 1 }
     /meta mark set| reject/ && !guarded { exit 1 }
    ' "$out"
   done
@@ -486,14 +485,15 @@ add rule inet xraywrt postrouting_guard ip6 daddr ::1 oifname != \"lo\" counter 
  pass 'marked and loopback packets leave only by lo in every variant'
 )
 
-# The core's packet to a client can open a conntrack entry in the reversed direction (LK-5):
-# the client's packets then count as replies and must still reach the policy.
+# The core's packet to a client or to a program on the router can open a conntrack entry in the
+# reversed direction (LK-5): their packets then count as replies and must still reach the policy.
 (
  printf '192.168.1.50\n' >"$DIRECT_SRC_LIST_FILE"
  route_ipv6_enabled() { [ "$ipv6_off" = 0 ]; }
  BLOCK_CLIENT_IPV6=1 DISABLE_QUIC=1
  echo 1 >"$tmpdir/proc/sys/net/netfilter/nf_conntrack_acct"
- swapped='add rule inet xraywrt mangle_output oifname @source_ifaces ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | 0x02000000'
+ swapped='add rule inet xraywrt mangle_output oifname @source_ifaces ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | 0x02000000
+add rule inet xraywrt mangle_output oifname "lo" ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | 0x02000000'
  for POLICY_MODE in fake-ip core; do
   for DNS_MODE in fake-ip redir-host; do
    for DIRECT_LISTENER in 0 1; do
@@ -502,10 +502,10 @@ add rule inet xraywrt postrouting_guard ip6 daddr ::1 oifname != \"lo\" counter 
       variant="$POLICY_MODE/$DNS_MODE/direct=$DIRECT_LISTENER/voice=$DISCORD_VOICE/ipv6_off=$ipv6_off"
       render
       # Before the return of the core's own packets.
-      assert_eq "$swapped" "$(grep '^add rule .* mangle_output ' "$out" | head -n 1)" "$variant marks a swapped entry first"
+      assert_eq "$swapped" "$(grep '^add rule .* mangle_output ' "$out" | head -n 2)" "$variant marks a swapped entry first"
       assert_eq 'add rule inet xraywrt prerouting_policy ct direction reply ct mark & 0x02000000 == 0 return' \
        "$(grep '^add rule .* prerouting_policy ' "$out" | head -n 1)" "$variant only other replies skip the policy"
-      assert_eq 1 "$(grep -c 'ct direction reply return$' "$out")" "$variant plain reply return stays on output only"
+      assert_eq 0 "$(grep -c 'ct direction reply return$' "$out")" "$variant has no plain reply return"
       assert_eq '' "$(grep 'ct mark set' "$out" | grep -v 'ct mark set ct mark | ')" "$variant keeps the other conntrack mark bits"
      done
     done

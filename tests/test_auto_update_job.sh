@@ -241,7 +241,8 @@ healthy
 echo cut >"$tmpdir/xray"
 tick core-update 'damaged core'
 # A running service proves the core file it was started from, whatever its version call says now.
-run_core() { rm -f "$tmpdir/xray"; cp "$(readlink -f "$(command -v bash)")" "$tmpdir/xray"; "$tmpdir/xray" -c 'sleep 60; :' >/dev/null 2>&1 & echo $! >"$tmpdir/run/xray.pid"; }
+# run_core returns after the exec: a subshell killed before it runs the EXIT trap, which removes tmpdir.
+run_core() { rm -f "$tmpdir/xray"; cp "$(readlink -f "$(command -v bash)")" "$tmpdir/xray"; "$tmpdir/xray" -c 'sleep 60; :' >/dev/null 2>&1 & echo $! >"$tmpdir/run/xray.pid"; wait_until 100 test "/proc/$!/exe" -ef "$tmpdir/xray" || fail 'core did not start'; }
 stop_core() { kill "$(cat "$tmpdir/run/xray.pid")"; wait "$(cat "$tmpdir/run/xray.pid")" 2>/dev/null || :; }
 run_core
 tick '' 'version fails while the service runs from this core'

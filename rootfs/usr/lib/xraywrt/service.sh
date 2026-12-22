@@ -230,7 +230,7 @@ service_prepare() {
 	# saved, the start goes on with the converted values that uci keeps in RAM.
 	# An interrupted switch is repaired first: the conversion commits everything that is
 	# staged, the user's own uncommitted `uci set` too.
-	[ "$(uci_get dns_hijack_migrated)" = 1 ] || { subscription_recover && migrate; } || warn "Failed to save the converted settings"
+	[ "$(uci_get update_default_migrated)" = 1 ] || { subscription_recover && migrate; } || warn "Failed to save the converted settings"
 	settings_ensure_generated || warn "Failed to save the generated settings"
 	runtime_dirs_init || return 1
 	runtime_config_build "$RUNTIME_CONFIG"

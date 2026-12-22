@@ -481,7 +481,9 @@ do_install() {
 	log ""
 	if [ "$fresh" = 1 ]; then
 		/etc/init.d/xraywrt enable
-		log "XrayWRT is installed. Open your router’s settings page in a browser, then Services → XrayWRT, and connect your subscription."
+		# Settings of an earlier installation are kept.
+		if [ -n "$(uci -q get xraywrt.settings.subscription 2>/dev/null)" ]; then reason="press Start"; else reason="connect your subscription"; fi
+		log "XrayWRT is installed. Open your router’s settings page in a browser, then Services → XrayWRT, and $reason."
 	else
 		after="$(pkg_version "$PKG")"
 		if [ "$APP_KEPT" = 1 ]; then

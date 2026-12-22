@@ -346,11 +346,12 @@ nft_render_rules() {
 	nft_rule proxy_redirect "meta mark & $NFT_INTERCEPT_MARK == $NFT_INTERCEPT_MARK meta mark set meta mark ^ $NFT_INTERCEPT_MARK reject"
 
 	# Router-originated traffic. Xray's own sockets carry the routing mark.
-	# After a pause the core's packet to a client can open the conntrack entry; the client's
-	# packets then count as replies and must not skip the policy.
+	# After a pause the core's packet to a client or (by lo) to a program on the router can open the
+	# conntrack entry; their packets then count as replies and must not skip the policy.
 	nft_rule mangle_output "oifname @source_ifaces ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | $NFT_SWAPPED_CT_MARK"
+	nft_rule mangle_output "oifname \"lo\" ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | $NFT_SWAPPED_CT_MARK"
 	nft_rule mangle_output "meta mark & $XRAY_ROUTING_MARK == $XRAY_ROUTING_MARK return"
-	nft_rule mangle_output "ct direction reply return"
+	nft_rule mangle_output "ct direction reply ct mark & $NFT_SWAPPED_CT_MARK == 0 return"
 	nft_rule mangle_output "meta l4proto { tcp, udp } th dport $XRAY_TPROXY_PORT return"
 	nft_render_guards mangle_output
 	nft_rule mangle_output "meta l4proto { tcp, udp } th dport 53 return"
@@ -469,8 +470,9 @@ nft_apply() {
 	atomic_write "$NFT_APPLIED_FILE.discord_voice" "$ready" || rm -f "$NFT_APPLIED_FILE.discord_voice"
 	atomic_write "$NFT_APPLIED_FILE" "$inputs" || rm -f "$NFT_APPLIED_FILE"
 	rm -rf "$dir"
-	nft_fw4_input_apply
+	# First: the firewall step below can take seconds, and old flows bypass the new rules until then.
 	nft_flows_clear
+	nft_fw4_input_apply
 }
 
 nft_apply_if_ready() {

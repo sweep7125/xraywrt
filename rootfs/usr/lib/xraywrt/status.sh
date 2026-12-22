@@ -136,7 +136,7 @@ status_warnings() {
 	# Cached warning records can belong to the previous subscription or a repaired selection.
 	if config_hidden; then
 		# These warnings include tags, including in their translated arguments.
-		sed -En '/\[E:(outbound_mark|inbound_listen|inbound_socket|inbound_tun|rules_target_missing|rules_too_large|rule_ignored)\|/d; s/^warn //p' "$PROFILE_FILE"
+		sed -En '/\[E:(outbound_mark|inbound_listen|inbound_socket|inbound_tun|rules_target_missing|rules_too_large|rule_ignored|outbound_reverse)\|/d; s/^warn //p' "$PROFILE_FILE"
 	else
 		sed -n 's/^warn //p' "$PROFILE_FILE"
 	fi
@@ -149,6 +149,8 @@ status_warnings() {
 
 # Pass only display records, not provider lists or asset URLs, to the JSON builder.
 status_profile_records() {
+	# Uploaded files, also those that no setting uses.
+	[ ! -f "$GEODATA_MANUAL_FILE" ] || sed 's/^/geodata-manual /' "$GEODATA_MANUAL_FILE"
 	[ -r "$PROFILE_FILE" ] || return 0
 	sed -En '/^(profile|profile-pinned|mode-source|fake-enabled|fake-domains|direct-domains|sniff|geodata-ref) /p; s/^(geodata [^ ]*) .*/\1/p' "$PROFILE_FILE"
 }

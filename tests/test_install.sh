@@ -585,6 +585,12 @@ pass "core error shown"
    : >"$tmpdir/init.calls"
    out="$(do_install)"
    if [ "$fresh_case" = 1 ]; then
+    uci set xraywrt.settings.subscription=s1
+    [[ "$(do_install)" == *"Services → XrayWRT, and press Start."* ]] || fail 'a kept subscription needs only Start'
+    uci delete xraywrt.settings.subscription
+    echo enable >"$tmpdir/init.calls"
+   fi
+   if [ "$fresh_case" = 1 ]; then
     assert_eq enable "$(cat "$tmpdir/init.calls")" "fresh install enables service"
     [[ "$out" == *"XrayWRT is installed. Open your router’s settings page in a browser, then Services → XrayWRT, and connect your subscription."* ]] || fail "fresh install message: $out"
    else

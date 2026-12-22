@@ -61,6 +61,11 @@ migrate_settings() {
 	# balancer_override has no defaults; preserve every saved list item (spec 16).
 	[ "$(uci_get provider_defaults_migrated)" = 1 ] || uci_set provider_defaults_migrated 1 || return 1
 	[ "$(uci_get dns_hijack_migrated)" = 1 ] || uci_set dns_hijack_migrated 1 || return 1
+	# 0.2.1 to 0.2.5 shipped 'never', so it does not say what the user wants: once, it becomes the new default.
+	if [ "$(uci_get update_default_migrated)" != 1 ]; then
+		[ "$(uci_get package_update_interval)" != never ] || uci -q delete "$PKG_CONFIG.settings.package_update_interval" || return 1
+		uci_set update_default_migrated 1 || return 1
+	fi
 	# Nothing converted: a full flash must not fail the upgrade.
 	[ -z "$(uci -q changes "$PKG_CONFIG")" ] || uci_commit
 }

@@ -1141,11 +1141,11 @@ check_forward_replies() {
 		nft delete rule inet xraywrt prerouting_policy handle "$reply"
 		if http w 198.20.22.1 18091; then fatal "DNAT reply passed without the reply rule ($mode)"; fi
 		nft insert rule inet xraywrt prerouting_policy ct direction reply ct mark \& 0x02000000 == 0 return
-		mark="$(chain_handle mangle_output 2)"; reply="$(chain_handle mangle_output 3)"
-		nft -a list chain inet xraywrt mangle_output | grep "ct direction reply return # handle $reply"
+		mark="$(chain_handle mangle_output 3)"; reply="$(chain_handle mangle_output 4)"
+		nft -a list chain inet xraywrt mangle_output | grep "ct direction reply ct mark & 0x02000000 == 0x00000000 return # handle $reply"
 		nft delete rule inet xraywrt mangle_output handle "$reply"
 		if http w 198.20.22.1 8088; then fatal "router reply passed without the reply rule ($mode)"; fi
-		nft add rule inet xraywrt mangle_output position "$mark" ct direction reply return
+		nft add rule inet xraywrt mangle_output position "$mark" ct direction reply ct mark \& 0x02000000 == 0 return
 		nft list chain inet xraywrt prerouting_policy | cmp - "$WORK/logs/a1-$mode.prerouting.before"
 		nft list chain inet xraywrt mangle_output | cmp - "$WORK/logs/a1-$mode.output.before"
 		nft list chain inet xraywrt proxy_redirect | grep 'comment "a1-reply"' | grep -Eq 'counter packets [1-9]'

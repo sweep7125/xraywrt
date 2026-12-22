@@ -256,9 +256,9 @@ function profile_records(a) {
 	let records = {}, files = {};
 	for (let row in lines(a.records)) {
 		let i = index(row, ' '), key = substr(row, 0, i), value = substr(row, i + 1);
-		if (key == 'geodata' || key == 'geodata-ref') {
+		if (key in ['geodata', 'geodata-ref', 'geodata-manual']) {
 			files[value] ??= {asset: false, referenced: false};
-			files[value][key == 'geodata' ? 'asset' : 'referenced'] = true;
+			if (key != 'geodata-manual') files[value][key == 'geodata' ? 'asset' : 'referenced'] = true;
 		} else records[key] ??= value;
 	}
 	a.profile_selected = records.profile ?? '';

@@ -220,13 +220,13 @@ flash and RAM. A stopped service stays stopped.
 **Updates** has a section for each kind of update, with its schedule (**Install automatically** for
 the app and core, **Update automatically** for the rest), the last update and an update button. XrayWRT's own updates (app with core; **Check for updates**, **Install update**) come
 first, then the subscription and URL lists (**Update now**) and the rule databases (geodata; **Update rule
-databases** once the settings use such files). The subscription has only the checkbox
+databases** once a rule database has a link). The subscription has only the checkbox
 **Update automatically**: on means the interval the subscription asks for (shown beside it); a
 subscription without an interval is not updated automatically. URL lists and rule databases
 default to **From subscription** (the provider's `lists-interval` and `geodata.cron`, router time; none means
 never; your own rule-database choice writes the cron at the router's cron minute). A changed router time zone reaches Xray after XrayWRT is restarted, because the core reads the zone when it starts. You can choose
 **Never**, **Daily**, **Every 3 days** or **Weekly** instead. App and core are set by
-you only (default **Never**; a provider cannot change it). An install runs in the 04:00 hour
+you only (default **Daily**; a provider cannot change it). An install runs in the 04:00 hour
 (router time, set the time zone) when the chosen interval has passed. A nightly check without
 installing always runs; **Home** then shows "XrayWRT update available". A router that is off
 at night catches up in any hour: an install once twice the interval has passed since the last
@@ -240,7 +240,7 @@ subscription after the official sources). A signed manifest from GitHub itself i
 since no copy can be newer; otherwise every source is checked and the newest signed
 manifest is used, so a stale mirror cannot hold back updates.
 Old checkboxes migrate: subscription on is **From subscription**, off is **Never**; app and core
-on is **Daily**. In the rule database table, **Available, not checked** marks a file that may
+get **Daily**, whatever the old checkbox was. In the rule database table, **Available, not checked** marks a file that may
 contain errors: the core checks a file only when the settings use it, the core is installed and no
 other needed file is missing.
 
@@ -285,6 +285,11 @@ configuration and lists are retained by the package backup settings.
 ## Install from local files
 
 Use OpenWrt 25.12 (apk), 256 MB RAM recommended and about 32 MB free flash.
+128 MB can work with limits: install `zram-swap` and have at least 25 MB
+available before the installation, about 45 MB is comfortable (check with
+`free`). If a core update reports too little memory, press Stop, update, press
+Start.
+
 On the router run `cat /etc/apk/arch` and choose the core APK with exactly that
 architecture. Obtain the app APK, optional Russian translation APK, and core
 APK from a trusted release or local build. App releases are in

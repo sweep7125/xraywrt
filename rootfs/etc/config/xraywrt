@@ -5,6 +5,5 @@ config settings 'settings'
 	option subscription_interval 'provider'
 	option lists_interval '0'
 	option geodata_interval 'provider'
-	option package_update_interval 'never'
 	option core_log_level 'warning'
 	# balancer_override: no list items means automatic selection (spec 16).
