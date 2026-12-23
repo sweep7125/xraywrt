@@ -707,14 +707,14 @@ check_reject() {
 		done
 	done
 	# Core mode's explicit exceptions are not banned by this flag. Compare
-	# applied transactions as well as fresh successful external IPv6 requests.
+	# loaded tables as well as fresh successful external IPv6 requests.
 	for pair in core:fake-ip core:redir-host; do
 		for hijack in 0 1; do
 			for flag in false true; do
 				profile core "${pair#*:}" "$flag" "$hijack"
 				set_lists dst
 				absent nft list chain inet xraywrt client_ipv6_egress
-				cp /tmp/xraywrt/nft.applied "$WORK/$flag.nft"
+				nft -s list table inet xraywrt >"$WORK/$flag.nft"
 				http c '[2001:db8:ffff::2]' | grep xraywrt-network-fixture
 				if [ "$hijack" = 1 ]; then
 					if [ "${pair#*:}" = fake-ip ]; then
@@ -1218,16 +1218,13 @@ check_rule_precedence() {
 	/etc/init.d/xraywrt stop 6>&- 7>&- 8>&- 9>&-
 	nft list table inet m22_precedence >/dev/null 2>&1 && fatal 'refuse existing precedence nft fixture'
 	for family in 4 6; do
-		if ip -"$family" rule show | grep -Eq '^(1000|2001):| lookup (20224|20225)( |$)'; then fatal 'refuse occupied precedence rule fixture'; fi
-		if ip -"$family" route show table all | grep -Eq ' table (20224|20225)( |$)'; then fatal 'refuse occupied precedence route fixture'; fi
+		if ip -"$family" rule show | grep -Eq '^2001:| lookup 20224( |$)'; then fatal 'refuse occupied precedence rule fixture'; fi
+		if ip -"$family" route show table all | grep -Eq ' table 20224( |$)'; then fatal 'refuse occupied precedence route fixture'; fi
 	done
 	: >"$WORK/precedence"
-	printf 'TABLE=20225\nPRIORITY=1000\n' >/var/run/xraywrt/route.state
 	for family in 4 6; do
 		ip -"$family" route add blackhole default table 20224
 		ip -"$family" rule add priority 2001 fwmark 0x3f00/0x3f00 lookup 20224
-		ip -"$family" route add local default dev lo table 20225
-		ip -"$family" rule add priority 1000 fwmark 0x08000000/0x08000000 lookup 20225
 		ip -"$family" rule show >"$WORK/logs/a3-before.rules$family"
 	done
 	/etc/init.d/xraywrt start 6>&- 7>&- 8>&- 9>&-; ready
@@ -1237,9 +1234,6 @@ check_rule_precedence() {
 	for family in 4 6; do
 		ip -"$family" rule show >"$WORK/logs/a3-after.rules$family"
 		grep "^$priority:.*0x8000000/0x8000000.*lookup $table" "$WORK/logs/a3-after.rules$family"
-		absent grep '^1000:' "$WORK/logs/a3-after.rules$family"
-		ip -"$family" route show table all >"$WORK/logs/a3-after.routes$family"
-		absent grep ' table 20225 ' "$WORK/logs/a3-after.routes$family"
 		grep -E '^2001:' "$WORK/logs/a3-before.rules$family" >"$WORK/rules.before"
 		grep -E '^2001:' "$WORK/logs/a3-after.rules$family" >"$WORK/rules.after"
 		cmp "$WORK/rules.before" "$WORK/rules.after"
@@ -1933,7 +1927,7 @@ row 'fake-IP direct devices' 'direct devices beat conflicting selectors in both 
 row lifecycle 'provider/override, no-op, failed transaction, stop/watchdog/restart fresh flows' check_lifecycle
 row 'port forward and WAN service replies' 'DNAT forward and router WAN service, TCP+UDP, core and fake-ip: replies unmarked, rule-less control breaks' check_forward_replies
 row 'IPv6 disabled' 'disabled stack starts with IPv4 TPROXY only, no IPv6 policy changes; re-enable restores IPv6 interception' check_ipv6_disabled
-row 'policy rule precedence' 'priority 50-99 precedes mwan3 2001, preserves marks and foreign rules, cleans stale 1000 state' check_rule_precedence
+row 'policy rule precedence' 'priority 50-99 precedes mwan3 2001, preserves marks and foreign rules' check_rule_precedence
 row 'loopback TPROXY' 'TCP and UDP over IPv4 and IPv6 reach the core on 127.0.0.1/::1 only and leave through the SOCKS node' check_loopback_tproxy
 row 'geodata download' 'missing geosite.dat fetched from the asset https url via WAN DNS bypass before the config is used' check_geodata_download
 row 'geosite fake-IP' 'fake-ip: geosite domain gets fake-IP and the proxy, others real IP past Xray; direct device fake-IP via provider direct' check_geosite_fakeip

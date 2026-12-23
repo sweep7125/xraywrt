@@ -292,6 +292,14 @@ test_ordered_personal_addresses() {
 }
 test_ordered_personal_addresses
 pass 'personal selectors run in file order in both modes and chains'
+# A list that alternates IPv4 and IPv6 must not become one rule per address.
+(
+ awk 'BEGIN { for (i = 0; i < 600; i++) printf "direct;ip;192.0.2.%d;443;tcp\ndirect;ip6;2001:db8::%x;443;tcp\n", i % 250, i }' >"$tmpdir/mixed"
+ POLICY_MODE=core nft_render_personal_addresses "$tmpdir/mixed" >"$tmpdir/mixed.nft"
+ assert_eq 6 "$(grep -c '^add rule' "$tmpdir/mixed.nft")" 'mixed families: 512 addresses per rule pair'
+ assert_eq 1200 "$(grep -oE '192\.0\.2\.[0-9]+|2001:db8::[0-9a-f]+' "$tmpdir/mixed.nft" | wc -l | tr -d ' ')" 'every address is kept'
+)
+pass 'mixed IPv4 and IPv6 personal addresses share rules'
 test_fakeip_direct_overlap() {
  local DNS_MODE=fake-ip DISABLE_QUIC=1 POLICY_MODE chain pool
  local RULES_FILE="$tmpdir/overlap-rules" PROFILE_FILE="$tmpdir/overlap-profile"

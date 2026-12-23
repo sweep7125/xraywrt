@@ -15,7 +15,6 @@ pkg_version() {
 		cat "$state"
 	fi
 }
-app_clear_cache() { :; }
 service_running() { [[ $active == 1 && ! -f $tmpdir/gone ]]; }
 supervisor_alive() { [[ ! -f $tmpdir/orphan ]]; }
 core_service_start() {

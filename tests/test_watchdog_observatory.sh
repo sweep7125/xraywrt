@@ -135,6 +135,27 @@ pass 'watchdog observes provider checks and DNS, degrades and restores in three 
 )
 pass 'watchdog reads a healthy observatory every 4th tick, a failing one every tick'
 
+# A long DNS outage: the log names the failures up to the switch-off, not every later tick.
+(
+ rm -f "$OBSERVATORY_FILE" "$DEGRADED_FILE" "$PROFILE_FILE"
+ printf '{}\n' >"$RUNTIME_CONFIG"
+ WATCHDOG_INTERVAL=0.01
+ WATCHDOG_FAILS=3
+ count=0
+ settings_load() { :; }
+ balancer_overrides_apply() { :; }
+ wait_for_ready() { :; }
+ policy_reapply_ready() { :; }
+ policy_cleanup() { :; }
+ nft_fw4_input_cleanup() { :; }
+ xray_api() { :; }
+ warn() { echo "$1" >>"$tmpdir/warnings"; }
+ dns_probe() { count=$((count + 1)); [ "$count" -lt 9 ] || stop=1; return 1; }
+ run_service || fail 'supervisor must stop normally'
+ assert_eq 3 "$(grep -c 'watchdog: Xray dns check failed' "$tmpdir/warnings")" 'no repeated line while degraded'
+)
+pass 'watchdog log stays short during a long outage'
+
 source "$ROOT_DIR/tests/xray_gen_lib.sh"
 for section in observatory burstObservatory; do
  src_json '{"outbounds":[{"tag":"direct","protocol":"freedom"}],"'"$section"'":{},"routing":{"balancers":[{"tag":"ping","strategy":{"type":"leastPing"}},{"tag":"load","strategy":{"type":"leastLoad"}},{"tag":"random","strategy":{"type":"random"}},{"tag":"round","strategy":{"type":"roundRobin"}}]}}'

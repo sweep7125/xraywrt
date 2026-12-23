@@ -369,7 +369,7 @@ pass "missing dependencies only"
  (WORK="$tmpdir/work.timing" manifest_fetch en) >/dev/null 2>&1 || true
  assert_eq ' 10 15' "$(last_opt --retry) $(last_opt --max-time) $(last_opt --connect-timeout)" "manifest fetch timing"
 )
-assert_file_contains "$ROOT_DIR/README.md" 'xraywrt@v0.1.0/install.sh' "mirror pinned to release tag"
+assert_file_contains "$ROOT_DIR/README.md" 'xraywrt@v' "mirror pinned to release tag"
 assert_file_contains "$ROOT_DIR/README.md" 'third-party' "mirror trust risk documented"
 # A signed URL reaches curl as signed, even when a local path matches it as a glob.
 fake_release

@@ -115,8 +115,8 @@ assert_true 'nightly check even when disabled' package_update_due
 assert_false disabled package_install_due
 PACKAGE_UPDATE_INTERVAL=daily
 assert_true nightly package_install_due
-( echo '{"last_install_check":913601}' >"$UPDATE_STATE"; assert_false 'wait full day' package_install_due )
-( echo '{"last_install_check":913600}' >"$UPDATE_STATE"; assert_true 'day elapsed' package_install_due )
+( echo '{"last_install_check":920801}' >"$UPDATE_STATE"; assert_false 'wait full day' package_install_due )
+( echo '{"last_install_check":920800}' >"$UPDATE_STATE"; assert_true 'day elapsed' package_install_due )
 PACKAGE_UPDATE_INTERVAL=weekly
 assert_false 'wait full week' package_install_due
 PACKAGE_UPDATE_INTERVAL=daily
@@ -133,7 +133,7 @@ mkdir -p "${XRAY_BIN%/*}" && make_core "$XRAY_BIN" present && chmod 755 "$XRAY_B
 	assert_eq '' "$(packages_due)" 'an attempt without a result is not repeated every hour'
 	assert_eq update-check "$(hour=04; packages_due)" 'the 04 hour tries again, no install before a check'
 	assert_eq update-check "$(catch_up '{"last_ch')" 'a damaged state is never checked'
-	assert_eq '' "$(catch_up '{"last_success":827201,"last_install_check":827201}')" 'just under two days is not overdue'
+	assert_eq '' "$(catch_up '{"last_success":834401,"last_install_check":834401}')" 'just under the two-day limit is not overdue'
 	assert_eq nightly "$(catch_up '{"last_success":913599,"last_install_check":827199}')" 'install overdue by twice the interval'
 	echo 913599 >"$PKG_STATE_DIR/tried-nightly"
 	assert_eq nightly "$(packages_due)" 'a failed catch-up is tried again after a day'

@@ -3,7 +3,7 @@
 tmpdir="$(make_temp_dir)"
 trap 'rm -rf "$tmpdir"' EXIT
 setup_fake_uci "$tmpdir"
-load_modules constants.sh helpers.sh validate.sh settings.sh fetch.sh pkg.sh core.sh
+load_modules constants.sh helpers.sh validate.sh settings.sh xray-config.sh fetch.sh pkg.sh core.sh
 # No xraywrt-core package unless a test installs one.
 pkg_installed_names() { :; }
 setup_runtime_paths "$tmpdir"

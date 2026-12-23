@@ -461,24 +461,6 @@ try {
 	}
 	case 'balancers': {
 		let op = shift(ARGV);
-		if (op == 'overrides') {
-			// UCI show: shell-quoted list items, never evaluated as shell code.
-			let text = trim(read()), value = '', quoted = false, escape = false;
-			text = substr(text, index(text, '=') + 1);
-			for (let c in split(text + ' ', '')) {
-				if (escape) { value += c; escape = false; }
-				else if (c == "'") quoted = !quoted;
-				else if (c == '\\' && !quoted) escape = true;
-				else if (c == ' ' && !quoted) {
-					if (value != '') {
-						if (has_control(value)) die('Invalid balancer override');
-						print(value, '\n'); value = '';
-					}
-				} else value += c;
-			}
-			if (quoted || escape) die('Invalid balancer override');
-			break;
-		}
 		if (op == 'override') {
 			// bi JSON on stdin: the live override target, '' = none.
 			let info = parse(read()).balancer;

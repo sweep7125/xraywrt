@@ -127,12 +127,6 @@ assert_eq 1 "$BLOCK_CLIENT_IPV6" 'absent option defaults on'
 rm -f "$XRAY_CONFIG" "$PROFILE_FILE"
 pass 'migrate rebuilds the profile for block-client-ipv6'
 
-# polish: removed migrations
-assert_true 'removed migrations' absent -rE 'migrate_(dns_uci|route_07|list_suffix|cron|list_headers)|OLD_DNS_BACKUP_FILE|OLD_SUBSCRIPTION_OPTIONS|dns.backup' "$ROOT_DIR/rootfs"
-pass 'removed migrations'
-
-assert_true 'no MihoWRT clean-up in the migration' absent -E 'mihomo_log_level|dashboard|runtime\.lock' "$ROOT_DIR/rootfs/usr/lib/xraywrt/migration.sh"
-
 for opt in dns_forward_other_types block_https_svcb dns_raw_lost dns_raw_upstream dns_raw_via; do
  fake_uci_set "xraywrt.settings.$opt" 1
  migrate

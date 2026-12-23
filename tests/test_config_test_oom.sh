@@ -30,6 +30,19 @@ mkdir "$CORE_OOM_FILE"
 assert_true 'unwritable OOM score is nonfatal' xray_config_test "$XRAY_CONFIG"
 pass 'config test works without service module and raises OOM score'
 
+# The check of a new core must also die before the working one.
+(
+ rmdir "$CORE_OOM_FILE" && rm -f "$CORE_OOM_LOG"
+ load_modules core.sh
+ service_running() { return 1; }
+ core_base_config_write() { echo '{}' >"$1"; }
+ CORE_TMP_DIR="$tmpdir" XRAY_CONFIG="$tmpdir/absent"
+ core_candidate_test "$XRAY_BIN" || fail "candidate: $CORE_ERROR"
+ assert_eq 1000 "$(cat "$CORE_OOM_LOG")" 'the check of a new core increases its OOM priority'
+ rm -f "$CORE_OOM_FILE" && mkdir "$CORE_OOM_FILE"
+)
+pass 'candidate check raises OOM score'
+
 # The generator parses an up to 8 MiB source, so it is the first OOM victim too.
 mkdir "$tmpdir/bin"
 printf '#!/bin/sh\ncat "$CORE_OOM_FILE" >"$CORE_OOM_LOG" 2>/dev/null || true\nexec "%s/rootfs/usr/bin/xraywrt-json" "$@"\n' "$ROOT_DIR" >"$tmpdir/bin/xraywrt-json"

@@ -256,6 +256,16 @@ for run in nightly update revoked; do
 	rm "$tmpdir/warn.log" "$UPDATE_STATE"
 done
 signed_pair "$new_version"
+# Installed by hand, older than the published core: no record names it. Nothing is downloaded at night.
+install_old_pkg
+jq '.version="0.0.1-r1"' "$tmpdir/old.json" >"$CORE_JSON_FILE"
+assert_false 'nightly without a record of the installed core' package_update nightly >/dev/null 2>"$tmpdir/error"
+assert_file_contains "$tmpdir/error" update_manual 'the page asks for an update by hand'
+assert_file_not_contains "$tmpdir/fetch.log" "$new_asset" 'the core is not downloaded'
+package_update update 2>/dev/null | jq -e '.updated' >/dev/null || fail 'update by hand without a record'
+assert_eq "$new_version" "$(jq -r .version "$CORE_JSON_FILE")" 'the update by hand records the core'
+rm "$UPDATE_STATE"
+signed_pair "$new_version"
 pass 'rollback download failure blocks only a nightly update of a non-revoked core'
 
 install_old_pkg
@@ -335,6 +345,11 @@ done
 	assert_eq "$(cat "$CORE_JSON_FILE")" "$(cat "$tmpdir/synced")" 'core.json synced before the rename'
 )
 pass 'damaged core.json counts as missing'
+# The record of another version (a package installed by hand) would refuse every later nightly core update.
+printf '{"source":"package","version":"0.0.1-r1"}\n' >"$CORE_JSON_FILE"
+package_update update-check >/dev/null || fail 'check with the record of another version'
+assert_eq "$new_version" "$(jq -r .version "$CORE_JSON_FILE")" 'the installed package is recorded again'
+pass 'a stale core.json is replaced'
 # Power lost between apk del and apk add: the next hourly tick puts a core in, although the last check was just now.
 (
 	for name in auto_update packages_due package_overdue package_install_due service_pid; do eval "$(module_function "$name")"; done

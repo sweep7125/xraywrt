@@ -28,7 +28,7 @@ pass 'auto-update skips remote lists entirely without URLs'
 
 # Count across command substitutions and pipelines, using the real refresh/GC.
 eval "$(declare -f lists_urls | sed '1s/lists_urls/original_lists_urls/')"
-lists_urls() { echo call >>"$tmpdir/url-calls"; original_lists_urls; }
+lists_urls() { echo call >>"$tmpdir/url-calls"; original_lists_urls "$@"; }
 http_fetch() { echo fetch >>"$tmpdir/fetches"; printf '9.9.9.9\n' >"$2"; }
 with_lock() { "$@"; }
 service_ready() { :; }
@@ -39,7 +39,7 @@ mkdir -p "$POLICY_CACHE_DIR"
 stale="$(lists_cache_file https://removed.example/list)"
 printf '1.1.1.1\n' >"$stale"
 auto_update
-assert_eq 1 "$(wc -l <"$tmpdir/url-calls" | tr -d ' ')" 'auto-update computes URL set once, including GC'
+assert_eq 2 "$(wc -l <"$tmpdir/url-calls" | tr -d ' ')" 'auto-update computes URL set for the due check and once for the refresh with GC'
 assert_eq 2 "$(wc -l <"$tmpdir/fetches" | tr -d ' ')" 'each distinct configured URL fetched once'
 assert_eq apply "$(cat "$tmpdir/applied")" 'changed cache applies policy'
 assert_false 'GC uses the same URL set' test -e "$stale"
@@ -90,14 +90,14 @@ printf "1.1.1.1\n" >"$stale_guard"
  assert_true 'cron keeps cache after failed discovery' test -f "$stale_guard"
 )
 (
+ LISTS_INTERVAL=1
+ lists_urls() { printf '%s\n' 'https://partial.example/list'; [ "${1:-}" = used ]; }
+ if lists_due_urls >/dev/null; then fail 'a failed second read of the links must fail'; fi
+)
+(
  lists_source() { printf '%s\n' 'partial'; return 1; }
  assert_false 'resolve reports source failure' lists_resolve dst "$tmpdir/out4" "$tmpdir/out6" >/dev/null 2>&1
  assert_false 'resolve removes partial source' test -e "$PKG_TMP_DIR/list.dst.$$"
-)
-(
- lists_rule_targets() { printf '%s\n' core; return 1; }
- assert_false 'rule target failure reaches URL discovery' original_lists_urls >/dev/null 2>&1
- assert_true 'rule target failure keeps cache' test -f "$stale_guard"
 )
 (
  lists_source() { :; }
@@ -121,11 +121,25 @@ printf "1.1.1.1\n" >"$stale_guard2"
  XRAY_CONFIG="$tmpdir/config-present"
  profile_ensure() { echo ensure >>"$tmpdir/ensure-calls"; }
  profile_get() { echo fake-ip; }
- lists_source() { echo "$POLICY_MODE" >>"$tmpdir/modes"; }
+ profile_entries() { [ "$1" != direct-ip ] || echo https://provider-direct.example/list; }
  lists_rules_urls() { :; }
+ # A switch to core downloads nothing: its list must already be here.
+ assert_eq https://provider-direct.example/list "$(original_lists_urls | tail -n 1)" 'fake-ip also finds the direct list of core, after the lists it uses'
+ # A dead link that fake-ip does not use is no error; in core it is.
+ http_fetch() { FETCH_ERROR=http_404; return 1; }
+ lists_urls() { original_lists_urls "$@"; }
+ : >"$SRC_LIST_FILE"
+ lists_update_remote 1 >/dev/null 2>&1 || fail 'a dead unused link fails the update in fake-ip'
+ LISTS_INTERVAL=24
+ assert_eq '' "$(lists_due_urls)" 'a missing unused list alone is not due in fake-ip'
+ profile_get() { echo core; }
+ assert_eq https://provider-direct.example/list "$(lists_due_urls)" 'it is due in core'
+ if lists_update_remote 1 >/dev/null 2>"$tmpdir/dead.err"; then fail 'a dead direct link passes in core'; fi
+ assert_file_contains "$tmpdir/dead.err" 'provider-direct.example (http_404)' 'core names the dead link'
+ : >"$tmpdir/ensure-calls"
+ http_fetch() { printf '9.9.9.9\n' >"$2"; }
  lists_update_remote 0 >/dev/null
  assert_eq 1 "$(wc -l <"$tmpdir/ensure-calls" | tr -d ' ')" 'profile ensured once before URL snapshot'
- assert_eq 'fake-ip' "$(sort -u "$tmpdir/modes")" 'URL sources use ensured profile mode'
 )
 pass 'profile is checked before URL discovery'
 printf "1.1.1.1\n" >"$stale_guard2"

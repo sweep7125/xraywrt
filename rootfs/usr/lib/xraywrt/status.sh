@@ -158,7 +158,7 @@ status_profile_records() {
 # Check the local catalog (recorded by the generator) without waiting for Xray's live API.
 status_has_balancers() {
 	service_running || return 1
-	[ "$(profile_get balancer-choice)" = 1 ] || [ -n "$(settings_balancer_overrides 2>/dev/null)" ]
+	[ "$(profile_get balancer-choice)" = 1 ] || [ -n "$(uci_get balancer_override)" ]
 }
 
 # Linux limits one argument to 128 KiB: the warnings get 64 KiB of whole lines.

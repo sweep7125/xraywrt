@@ -61,7 +61,7 @@ job_validate() {
 }
 
 job_dir_prepare() {
-	ensure_dir "$JOBS_DIR" && chmod 700 "$JOBS_DIR"
+	ensure_dir "$JOBS_DIR"
 }
 
 # Serialize only metadata changes, not operations or the runtime lock. In

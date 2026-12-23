@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+- Daily automatic installs run every night. Before, they usually skipped every second night.
+- Automatic core updates continue after the core package was installed by hand or the power was lost at the end of an update. Before, the core was downloaded every night and not installed. If the router has no copy of that core to go back to, the page asks you to update once by hand, and nothing is downloaded at night.
+- When the router runs out of memory during a core update, the check of the new core is stopped, not the working VPN.
+- A long list with a port or protocol that mixes IPv4 and IPv6 addresses loads much faster and uses less memory.
+- After a switch from Fake-IP to Core, the direct address lists of the subscription are already downloaded.
+- The Rules page keeps showing warnings and a running operation after you save.
+- While the DNS servers do not answer, the log is no longer filled with the same line.
+
 ## 0.3.0
 
 - New versions of XrayWRT and its core are now installed automatically once a day, usually between 04:00 and 05:00 router time; the first time, or when the router was off at night, at another hour. The VPN is interrupted for a few seconds. A schedule you have set (Daily, Every 3 days, Weekly) stays. "Never" was the default until now and is changed to "Daily" once, also if you had chosen it yourself: to turn automatic installs off, choose "Never" again in Updates → Install automatically.

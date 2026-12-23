@@ -285,8 +285,8 @@ configuration and lists are retained by the package backup settings.
 ## Install from local files
 
 Use OpenWrt 25.12 (apk), 256 MB RAM recommended and about 32 MB free flash.
-128 MB can work with limits: install `zram-swap` and have at least 25 MB
-available before the installation, about 45 MB is comfortable (check with
+128 MB can work with limits: install `zram-swap` and have at least 28 MB
+available before the installation, about 50 MB is comfortable (check with
 `free`). If a core update reports too little memory, press Stop, update, press
 Start.
 

@@ -120,7 +120,7 @@ Each command installs the public key in `rootfs/usr/share/xraywrt/keys/<fingerpr
 in the script’s checkout. Commit **only** the public keys before building.
 The secret is written to `<name>.sec` (a bare name uses the current directory).
 Keygen refuses secret paths inside a Git work tree. Never commit secrets; store
-them separately and securely and keep the backup offline. The installer upgrades 0.1.10 to 0.3.0:
+them separately and securely and keep the backup offline. The installer upgrades 0.1.10 to 0.3.1:
 the app first, then the new app installs core 0.30.0 or newer. Keep normal APKs and SHA256SUMS available.
 
 Publication verifies against keys committed in `HEAD`, not local edits.
@@ -137,7 +137,7 @@ together. For example:
 bw get notes xraywrt-sign | tools/publish.sh --channel beta app v0.2.1-rc1 core 0.30.0-r1 /path/to/production-apks
 # Next beta, then its promotion to stable under the next version number
 bw get notes xraywrt-sign | tools/publish.sh --channel beta app v0.2.4-rc1 --no-push
-bw get notes xraywrt-sign | tools/publish.sh --channel stable app v0.3.1 core 0.30.0-r1 /path/to/production-apks --no-push
+bw get notes xraywrt-sign | tools/publish.sh --channel stable app v0.3.1 core 0.30.0-r2 /path/to/production-apks --no-push
 ```
 
 A stable publication writes `stable-v1.json` and `beta-v1.json` (the same pair,
@@ -149,7 +149,9 @@ committing, uploading or pushing. Without it the tool uploads `xraywrt-core_<ver
 to `sweep7125/xraywrt-core` (tag `vX.Y.Z`) and pushes the signed branch. A core
 release created for a beta is a GitHub pre-release: app 0.1.10 installs the core
 repository's latest release and cannot read the version line of a newer core, so a
-0.1.10 router must keep seeing the core it can run. An existing release is reused as it is. Supply
+0.1.10 router must keep seeing the core it can run. An existing release is reused as it is.
+Keep `v0.30.0` a pre-release: the 0.1.10 installer updates the core first and stops when it cannot run it.
+A core release created for stable is a full one. The mirror link in both READMEs names the tag being released. Supply
 only production architectures. New releases include `SHA256SUMS-core` for manual
 installs. A packaging fix of the same core (`X.Y.Z-r2`, built with
 `tools/build-sdk.sh core <binary> X.Y.Z-r2 …`) adds its APKs and checksum lines to the

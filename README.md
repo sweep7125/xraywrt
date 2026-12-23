@@ -13,8 +13,8 @@ YAML subscriptions and share links such as `vless://` are not supported.
 - A supported 64-bit ARM core package matching `cat /etc/apk/arch`.
 - **256 MB RAM recommended** and approximately **32 MB free flash** for installation.
   Core updates and geodata may require more space; download files also use RAM.
-  128 MB can work with limits: install `zram-swap` and have at least 25 MB
-  available before the installation, about 45 MB is comfortable (check with
+  128 MB can work with limits: install `zram-swap` and have at least 28 MB
+  available before the installation, about 50 MB is comfortable (check with
   `free`). If a core update reports too little memory, press Stop, update, press
   Start.
 - Hardware checked: Cudy WR3000S v1 with OpenWrt 25.12.6.
@@ -66,12 +66,11 @@ schedule and rollback limits. A stopped service stays stopped.
 
 If `raw.githubusercontent.com` is blocked, the release-pinned installer mirror
 may help. This is a **third-party** trust point: its script runs as root. It
-mirrors neither packages nor the core. The pin remains at the published v0.1.0
-installer until v0.1.1 is released. The installed app determines the core
-release location; the v0.1.0 app uses the legacy location.
+mirrors neither packages nor the core. The link is pinned to the latest stable
+release, v0.3.1.
 
 ```sh
-wget -qO- https://cdn.jsdelivr.net/gh/sweep7125/xraywrt@v0.1.0/install.sh | sh
+wget -qO- https://cdn.jsdelivr.net/gh/sweep7125/xraywrt@v0.3.1/install.sh | sh
 ```
 
 Alternatively, transfer release APKs from a trusted computer. Check app packages
@@ -104,9 +103,7 @@ router returns to stable updates by itself, and the next beta comes only after y
 turn beta on again. To return earlier, turn **Get beta versions** off; this installs
 nothing. The installed version is kept until a newer stable one is released; there is no
 downgrade. The command with `XRAYWRT_CHANNEL=stable` also returns to stable updates, but
-installs a newer stable version at once if there is one. Before the first stable release the
-stable channel has no update list: the command fails and the router stays on beta, and with
-the switch turned off **Updates** shows that the check failed.
+installs a newer stable version at once if there is one.
 
 ## If internet is lost
 

@@ -462,6 +462,7 @@ for command in xraywrt xraywrt-read xraywrt-json; do
 	assert_true "$command installed" test -x "$install_root/usr/bin/$command"
 done
 assert_true 'sysupgrade keep list installed' cmp -s "$keep_file" "$install_root/lib/upgrade/keep.d/xraywrt"
+assert_true 'APK protected paths installed' cmp -s "$ROOT_DIR/rootfs/etc/apk/protected_paths.d/xraywrt.list" "$install_root/etc/apk/protected_paths.d/xraywrt.list"
 # The pages compare this with the backend's version-release (job-status .app) and reload once on a mismatch.
 app_version="$(sed -n 's/^PKG_VERSION:=//p' "$ROOT_DIR/Makefile")-r$(sed -n 's/^PKG_RELEASE:=//p' "$ROOT_DIR/Makefile")"
 assert_eq "const APP_VERSION = 'dev';" "$(grep '^const APP_VERSION = ' "$src/xraywrt/api.js")" 'source api.js keeps the version placeholder'

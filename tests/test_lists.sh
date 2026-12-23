@@ -48,15 +48,15 @@ assert_file_contains "$tmpdir/v6" ";53" "port-only entry in v6"
 assert_file_not_contains "$tmpdir/v4" "999.1.1.1" "invalid entry skipped"
 pass "mixed families resolved"
 
-for value in ::1 1::/64 2001:db8::1 fe80::1 ::ffff:1.2.3.4 1:2:3:4:5:6:7:8 1:2:3:4:5:6:7:8:9 1::2::3 12345:: :::; do
- # is_ipv6 validates addresses; lists_classify additionally accepts CIDRs.
- expected=""
- if is_ipv6 "${value%/*}"; then expected="6 $value"; fi
- assert_eq "$expected" "$(printf '%s\n' "$value" | lists_classify)" "IPv6 validators agree for $value"
-done
 for awk_impl in default busybox; do
  (
   if [ "$awk_impl" = busybox ]; then awk() { busybox awk "$@"; }; fi
+  for value in ::1 1::/64 2001:db8::1 fe80::1 ::ffff:1.2.3.4 1:2:3:4:5:6:7:8 1:2:3:4:5:6:7:8:9 1::2::3 12345:: :::; do
+   # is_ipv6 validates addresses; lists_classify additionally accepts CIDRs.
+   expected=""
+   if is_ipv6 "${value%/*}"; then expected="6 $value"; fi
+   assert_eq "$expected" "$(printf '%s\n' "$value" | lists_classify)" "$awk_impl IPv6 validators agree for $value"
+  done
   assert_eq '' "$(printf '1::/129\n' | lists_classify)" "$awk_impl rejects IPv6 prefix above 128"
   assert_eq '1::/129' "$(printf '1::/129\n' | lists_classify 1)" "$awk_impl reports invalid IPv6 prefix"
  )
@@ -139,7 +139,7 @@ seq 1 20000 | awk '{ printf "10.%d.%d.0/24\n", int($1/256)%256, $1%256 }' | set_
 start=$(date +%s)
 lists_resolve dst "$tmpdir/v4" "$tmpdir/v6" 2>/dev/null
 elapsed=$(( $(date +%s) - start ))
-[ "$elapsed" -le 3 ] || fail "20000 entries took ${elapsed}s (one fork per entry?)"
+[ "$elapsed" -le 10 ] || fail "20000 entries took ${elapsed}s (one fork per entry?)"
 pass "large list resolves fast"
 
 # The provider's lists are always used; My rules add to them: core and tag

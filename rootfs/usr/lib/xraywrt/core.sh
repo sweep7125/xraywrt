@@ -167,7 +167,7 @@ core_last_line() {
 
 # A package candidate must accept the current runtime before publication.
 core_candidate_test() {
-	local test_config="$CORE_TMP_DIR/test.json" out="" ref="" base="" rc=2
+	local test_config="$CORE_TMP_DIR/test.json" ref="" base="" rc=2
 
 	if [ -f "$XRAY_CONFIG" ]; then
 		! settings_require || { rc=0; xray_config_generate "$XRAY_CONFIG" "$test_config" 2>"$test_config.err" || rc=$?; }
@@ -193,10 +193,10 @@ EOF
 	if [ ! -f "$XRAY_CONFIG" ] || [ -n "$base" ]; then
 		core_base_config_write "$test_config" || { CORE_ERROR="cannot write test config"; return 1; }
 	fi
-	out="$(XRAY_LOCATION_ASSET="$XRAY_SHARE_DIR" "$1" run -test -c "$test_config" 2>&1)" || {
+	xray_config_test_run "$test_config" "$1" "$XRAY_SHARE_DIR" 2>/dev/null || {
 		# Killed (OOM), not rejected: the same message as for the installed core's own check.
 		[ $? != 137 ] || { CORE_ERROR="$(code_message config_test_oom "Not enough memory to check the configuration")"; return 1; }
-		CORE_ERROR="$(code_message core_config "new core rejects the current config: %s" "$(printf '%s\n' "$out" | awk 'NF { l = $0 } END { print l }')")"
+		CORE_ERROR="$(code_message core_config "new core rejects the current config: %s" "$(printf '%s\n' "$CONFIG_TEST_OUTPUT" | awk 'NF { l = $0 } END { print l }')")"
 		return 1
 	}
 }

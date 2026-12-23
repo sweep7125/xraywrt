@@ -130,15 +130,11 @@ return view.extend(api.guardView({
 
 		this.map = m;
 		return m.render().then((node) => {
-			// Right after the heading and description, like on the other pages.
+			// Outside the form, as on Advanced: LuCI empties the form's node after saving.
 			this.applyWarning = E('div', { role: 'status', class: 'alert-message warning', style: 'white-space: pre-line' });
 			this.showApplyWarning(state);
-			const notice = E('div', [ api.jobNotice(), this.applyWarning ]);
-			const heading = node.querySelector?.('.cbi-map-descr') || node.querySelector?.('h2');
-			if (heading?.after)
-				heading.after(notice);
 			return E('div', { class: 'mw-settings' }, [
-				api.style(), heading?.after ? null : notice,
+				api.style(), api.jobNotice(), this.applyWarning,
 				this.listsError ? E('div', { class: 'alert-message error' }, text(
 					_('Cannot load the lists: %s').format(this.listsError) + ' ' + _('Reload the page to try again.'))) : null,
 				node

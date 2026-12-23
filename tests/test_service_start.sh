@@ -213,6 +213,5 @@ pass 'start on a running core reloads'
  assert_true 'Start with an empty skip marker' start_service
  assert_true 'an empty skip marker does not skip Start' test -e "$tmpdir/skip.opened"
  assert_false 'skip marker consumed' test -e "$SKIP_START_FILE"
- assert_true 'no legacy skip-start name' absent -rq LEGACY_SKIP_START_FILE "$XRAYWRT_LIB_DIR" "$ROOT_DIR/rootfs/etc/init.d"
 )
 pass 'skip-start marker supported'

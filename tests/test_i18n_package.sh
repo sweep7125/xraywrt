@@ -108,25 +108,9 @@ done
 assert_file_contains "$XRAYWRT_LIB_DIR/constants.sh" 'SUPERVISOR_CMD="/usr/bin/xraywrt run-service"' "supervisor command has one definition"
 pass "constants sourced"
 
-# Check Makefile package definitions
-assert_file_contains "$ROOT_DIR/Makefile" "define Package/luci-i18n-xraywrt-ru" "Makefile should define Package/luci-i18n-xraywrt-ru"
-assert_file_contains "$ROOT_DIR/Makefile" '$(eval $(call BuildPackage,luci-i18n-xraywrt-ru))' "Makefile should call BuildPackage for luci-i18n-xraywrt-ru"
-assert_file_contains "$ROOT_DIR/Makefile" "po2lmo" "Makefile should invoke po2lmo for PO compilation"
+# No test runs the translation package's install: a wrong path or a missing
+# registration would ship a silently untranslated UI.
 assert_file_contains "$ROOT_DIR/Makefile" "/usr/lib/lua/luci/i18n" "Makefile should install to /usr/lib/lua/luci/i18n"
-assert_file_contains "$ROOT_DIR/Makefile" "xraywrt.ru.lmo" "Makefile should produce xraywrt.ru.lmo"
-
-# Check language registration in standard LuCI
 assert_file_contains "$ROOT_DIR/Makefile" "luci.languages.ru" "Makefile should register ru in standard luci.languages"
 
-# Check PO file existence and structure
-po_file="$ROOT_DIR/po/ru/xraywrt.po"
-[[ -f "$po_file" ]] || fail "po/ru/xraywrt.po file missing"
-
-assert_file_contains "$po_file" 'msgid "XrayWRT"' "PO file should contain XrayWRT msgid"
-assert_file_contains "$po_file" 'msgid "Home"' "PO file should contain Home msgid"
-assert_file_contains "$po_file" 'msgid "Subscription"' "PO file should contain Subscription msgid"
-assert_file_contains "$po_file" 'msgid "Advanced"' "PO file should contain Advanced msgid"
-assert_file_contains "$po_file" 'msgid "Help"' "PO file should contain Help msgid"
-assert_file_contains "$po_file" 'msgid "Core"' "PO file should contain policy mode translation"
-
-pass "i18n package Makefile and PO catalog"
+pass "i18n package install path and language registration"

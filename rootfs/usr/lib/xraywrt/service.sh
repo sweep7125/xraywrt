@@ -634,7 +634,7 @@ run_service() {
 			fi
 			oks=0
 			fails=$((fails + 1))
-			warn "watchdog: Xray $reason check failed ($fails/$WATCHDOG_FAILS)"
+			[ "$degraded" -eq 1 ] || warn "watchdog: Xray $reason check failed ($fails/$WATCHDOG_FAILS)"
 			# Broken upstream DNS can recover in place; a hung API needs a new core: check again soon.
 			if [ "$reason" = dns ] && ! xray_api statsquery "$XRAY_API_TIMEOUT" >/dev/null 2>&1; then
 				# Three silent answers in a row: failures with a living API do not count.

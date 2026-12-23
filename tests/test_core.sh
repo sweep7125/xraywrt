@@ -47,6 +47,7 @@ for bad in 'ferrum 0.29.0' 'ferrum 0.29 (Xray 26.11.10 compatible)' 'Ferrum 0.29
 done
 pass 'generic version marker'
 
+load_modules dns.sh lists.sh
 # Without config.json the candidate tests a router-only base config.
 export VERSION_LINE='xcore 0.25.1 (Xray 26.11.1-1424 compatible) (rust linux/aarch64)'
 ensure_dir "$CORE_TMP_DIR"
@@ -60,7 +61,6 @@ pass 'candidate base-config test'
 # Spec 4.3 step 4: with config.json the candidate tests the runtime config
 # generated from it (router inbounds, provider outbounds), not the base one.
 install_old
-load_modules xray-config.sh dns.sh lists.sh
 DNS_AUTO_RESOLVFILE="$tmpdir/resolv.auto"
 printf 'nameserver 192.0.2.53\n' >"$DNS_AUTO_RESOLVFILE"
 jq '.outbounds[0].tag = "provider-probe"' "$ROOT_DIR/tests/fixtures/xray/src/single.json" >"$XRAY_CONFIG"

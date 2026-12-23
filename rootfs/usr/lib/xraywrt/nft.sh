@@ -185,7 +185,8 @@ nft_render_guards() {
 	return 0
 }
 
-# Adjacent tuples with the same verdict and transport share one bounded rule.
+# Adjacent tuples with the same verdict and transport share one bounded rule per family:
+# an address of one family cannot match the other, so their order does not matter.
 # A direct accept exits this hook; a proxy return resumes the existing device,
 # fallback marking, and QUIC handling. In core the device may still bypass.
 nft_render_personal_addresses() {
@@ -196,18 +197,19 @@ nft_render_personal_addresses() {
 	nft_line "add chain inet $NFT_TABLE_NAME personal_addresses"
 	awk -F ';' -v rule="add rule inet $NFT_TABLE_NAME personal_addresses " -v proxy="$proxy" '
 		function flush() {
-			if (count) print rule (addresses == "" ? "" : fam " daddr { " addresses " } ") rest
-			count = 0; addresses = ""
+			if (list["ip"] != "") print rule "ip daddr { " list["ip"] " } " rest
+			if (list["ip6"] != "") print rule "ip6 daddr { " list["ip6"] " } " rest
+			count = 0; list["ip"] = list["ip6"] = ""
 		}
 		/^#/ { next }
 		{
-			key = $1 ";" $2 ";" $4 ";" $5 ";" ($3 == "")
+			key = $1 ";" $4 ";" $5
 			if (key != last || count == 512) flush()
-			last = key; count++; fam = $2
+			last = key; count++
 			rest = ($1 == "direct" ? "accept" : proxy)
 			if ($4 != "") rest = "th dport { " $4 " } " rest
 			if ($1 != "direct" || $4 $5 != "") rest = "meta l4proto " ($5 == "" ? "{ tcp, udp }" : $5) " " rest
-			if ($3 != "") addresses = addresses (addresses == "" ? "" : ", ") $3
+			list[$2] = list[$2] (list[$2] == "" ? "" : ", ") $3
 		}
 		END { flush() }
 	' "$file"
@@ -352,7 +354,6 @@ nft_render_rules() {
 	nft_rule mangle_output "oifname \"lo\" ct direction original meta l4proto { tcp, udp } fib saddr type != local ct mark set ct mark | $NFT_SWAPPED_CT_MARK"
 	nft_rule mangle_output "meta mark & $XRAY_ROUTING_MARK == $XRAY_ROUTING_MARK return"
 	nft_rule mangle_output "ct direction reply ct mark & $NFT_SWAPPED_CT_MARK == 0 return"
-	nft_rule mangle_output "meta l4proto { tcp, udp } th dport $XRAY_TPROXY_PORT return"
 	nft_render_guards mangle_output
 	nft_rule mangle_output "meta l4proto { tcp, udp } th dport 53 return"
 	nft_rule mangle_output "meta mark & $ZAPRET_DESYNC_MARK == $ZAPRET_DESYNC_MARK return"

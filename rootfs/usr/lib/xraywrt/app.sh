@@ -14,11 +14,6 @@ app_fetch() {
 	pkg_file_matches "$dir/$package.apk" "$package" "$version" || { err "Package does not match $package $version"; return 1; }
 }
 
-app_clear_cache() {
-	rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null || true
-	rm -rf /tmp/luci-modulecache 2>/dev/null || true
-}
-
 app_install() {
 	local dir="$1" output=""
 
@@ -30,7 +25,6 @@ app_install() {
 		else err "Cannot install app: $(core_apk_text "$output")"; fi
 		return 1
 	fi
-	app_clear_cache
 }
 
 app_versions_match() {

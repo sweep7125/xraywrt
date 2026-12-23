@@ -426,7 +426,8 @@ seq(async () => {
   E, api: apiU, view: { extend: v => v }, form, uci, rpc: { declare: () => () => Promise.resolve({}) }
  }).module;
  const renderLists = async p => {
-  await tv.render([{ rules: 'example.com direct\n', src: 'src', direct_src: 'devices' }, p, {}]);
+  const page = await tv.render([{ rules: 'example.com direct\n', src: 'src', direct_src: 'devices' }, p, {}]);
+  h.assert(page.children.includes(tv.applyWarning), 'the warning is outside the form: LuCI empties the form node after saving');
   for (const name of ['_rules', '_src', '_direct_src']) {
    if (tv.map.options[name]) h.assertEq(tv.map.options[name].monospace, true, name + ' native TextValue monospace');
   }

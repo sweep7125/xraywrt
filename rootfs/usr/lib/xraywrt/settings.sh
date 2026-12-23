@@ -266,19 +266,30 @@ settings_generator_load() {
 # Generate per-device values once: the cron minute that spreads
 # subscription requests across the hour.
 settings_ensure_generated() {
-	local changed=0 minute=""
+	local minute=""
 
 	minute="$(uci_get cron_minute)"
 	if ! is_uint "$minute" || [ "$minute" -gt 59 ]; then
-		minute=$(( 0x$(random_hex 1) % 60 ))
-		uci_set cron_minute "$minute" || return 1
-		changed=1
+		uci_set cron_minute "$((0x$(random_hex 1) % 60))" && uci_commit
 	fi
-
-	[ "$changed" -eq 0 ] || uci_commit
 }
 
-# Spec 16: an absent list is empty; UCI show preserves quoted list boundaries.
+# uci_list_items <section> <option>: one per line, nothing when absent (uci show quotes them).
+uci_list_items() {
+	uci -q show "$PKG_CONFIG.$1.$2" 2>/dev/null | awk '
+		{
+			raw = $0; sub(/^[^=]*=/, "", raw); value = ""; quoted = 0; q = sprintf("%c", 39)
+			for (i = 1; i <= length(raw); i++) {
+				c = substr(raw, i, 1)
+				if (c == q) quoted = !quoted
+				else if (!quoted && c == "\\") value = value substr(raw, ++i, 1)
+				else if (!quoted && c == " ") { if (value != "") print value; value = "" }
+				else value = value c
+			}
+			if (value != "") print value
+		}'
+}
+
 settings_balancer_overrides() {
-	uci -q show "$PKG_CONFIG.settings.balancer_override" 2>/dev/null | xraywrt-json balancers overrides
+	uci_list_items settings balancer_override
 }

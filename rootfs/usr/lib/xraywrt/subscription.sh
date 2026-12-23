@@ -461,22 +461,6 @@ subscription_due() {
 SUBSCRIPTION_SETTING_LISTS="provider_override balancer_override"
 SUBSCRIPTION_LISTS="rules src direct_src"
 
-# The items of a UCI list, one per line (uci show quotes them).
-subscription_uci_items() {
-	uci -q show "$PKG_CONFIG.$1.$2" 2>/dev/null | awk '
-		{
-			raw = $0; sub(/^[^=]*=/, "", raw); value = ""; quoted = 0; q = sprintf("%c", 39)
-			for (i = 1; i <= length(raw); i++) {
-				c = substr(raw, i, 1)
-				if (c == q) quoted = !quoted
-				else if (!quoted && c == "\\") value = value substr(raw, ++i, 1)
-				else if (!quoted && c == " ") { if (value != "") print value; value = "" }
-				else value = value c
-			}
-			if (value != "") print value
-		}'
-}
-
 # Copy the per-subscription settings between two UCI sections (settings or an
 # id). With "defaults" an option the source lacks gets its default, so a new
 # subscription starts clean. Committed by the caller.
@@ -494,7 +478,7 @@ subscription_copy_settings() {
 		fi
 	done
 	for opt in $SUBSCRIPTION_SETTING_LISTS; do
-		value="$(subscription_uci_items "$from" "$opt")"
+		value="$(uci_list_items "$from" "$opt")"
 		if uci -q get "$PKG_CONFIG.$to.$opt" >/dev/null 2>&1; then
 			uci -q delete "$PKG_CONFIG.$to.$opt" || return 1
 		fi

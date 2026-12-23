@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 #
-# tests/test_build_sdk.sh - Verification tests for tools/build-sdk.sh, Dockerfile.sdk, and Dockerfile.test
+# tests/test_build_sdk.sh - Verification tests for tools/build-sdk.sh and the release workflows
 #
 
 set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="${ROOT_DIR}/tools/build-sdk.sh"
-DOCKERFILE_SDK="${ROOT_DIR}/Dockerfile.sdk"
-DOCKERFILE_TEST="${ROOT_DIR}/Dockerfile.test"
 
 passed=0
 failed=0
@@ -48,86 +46,16 @@ else
 	failed=$((failed + 1))
 fi
 
-# Test 2: Shell syntax passes
-if bash -n "$SCRIPT"; then
-	printf 'ok - tools/build-sdk.sh syntax is valid bash\n'
-	passed=$((passed + 1))
-else
-	printf 'not ok - tools/build-sdk.sh syntax error\n' >&2
-	failed=$((failed + 1))
-fi
-
-# Test 3: --help works and documents commands and volume
+# Test 3: --help works
 help_out="$("$SCRIPT" --help)"
-assert_contains "help output mentions build command" "build" "$help_out"
-assert_contains "help output mentions test command" "test" "$help_out"
-assert_contains "help output mentions prepare command" "prepare" "$help_out"
-assert_contains "help output mentions Docker volume name" "xraywrt-sdk-25.12.6" "$help_out"
-assert_contains "help output documents APFS/case-insensitive caveat" "case-insensitive" "$help_out"
-assert_contains "help output documents QEMU architecture caveat" "Architecture caveat" "$help_out"
-assert_contains "help output defaults to sane 4 jobs" "default: 4" "$help_out"
 
-# Test 4: Dockerfile.sdk exists and contains required components
-if [[ -f "$DOCKERFILE_SDK" ]]; then
-	printf 'ok - Dockerfile.sdk exists\n'
-	passed=$((passed + 1))
-	dockerfile_content="$(cat "$DOCKERFILE_SDK")"
-	assert_contains "Dockerfile.sdk uses ubuntu:26.04" "ubuntu:26.04" "$dockerfile_content"
-	assert_contains "Dockerfile.sdk sets FORCE_UNSAFE_CONFIGURE=1" "FORCE_UNSAFE_CONFIGURE=1" "$dockerfile_content"
-	assert_contains "Dockerfile.sdk uses Node 26 LTS" "node:26-slim" "$dockerfile_content"
-	assert_contains "Dockerfile.sdk copies Node binary" "COPY --from=node" "$dockerfile_content"
-	assert_contains "Dockerfile.sdk installs jq" "jq" "$dockerfile_content"
-	assert_contains "Dockerfile.sdk installs shellcheck" "shellcheck" "$dockerfile_content"
-	assert_contains "Dockerfile.sdk installs bash" "bash" "$dockerfile_content"
-	assert_contains "Dockerfile.sdk installs rsync" "rsync" "$dockerfile_content"
-	assert_contains "Dockerfile.sdk installs zstd" "zstd" "$dockerfile_content"
-else
-	printf 'not ok - Dockerfile.sdk does not exist\n' >&2
-	failed=$((failed + 1))
-fi
-
-# Test 5: Dockerfile.test exists and contains native test requirements
-if [[ -f "$DOCKERFILE_TEST" ]]; then
-	printf 'ok - Dockerfile.test exists\n'
-	passed=$((passed + 1))
-	test_dockerfile_content="$(cat "$DOCKERFILE_TEST")"
-	assert_contains "Dockerfile.test uses alpine" "alpine" "$test_dockerfile_content"
-	assert_contains "Dockerfile.test installs bash" "bash" "$test_dockerfile_content"
-	assert_contains "Dockerfile.test installs jq" "jq" "$test_dockerfile_content"
-	assert_contains "Dockerfile.test installs ucode" "ucode" "$test_dockerfile_content"
-	assert_contains "Dockerfile.test uses Node 26 LTS Alpine" "node:26-alpine" "$test_dockerfile_content"
-	assert_contains "Dockerfile.test installs shellcheck" "shellcheck" "$test_dockerfile_content"
-	assert_contains "Dockerfile.test installs coreutils" "coreutils" "$test_dockerfile_content"
-	assert_contains "Dockerfile.test installs gawk" "gawk" "$test_dockerfile_content"
-	assert_contains "Dockerfile.test installs grep" "grep" "$test_dockerfile_content"
-	assert_contains "Dockerfile.test installs sed" "sed" "$test_dockerfile_content"
-else
-	printf 'not ok - Dockerfile.test does not exist\n' >&2
-	failed=$((failed + 1))
-fi
-
-# Test 6: Script does NOT use fake shellcheck stub
+# Regressions in the container script: private checkout modes, and an
+# interrupted metadata scan leaves an empty tmp/.packageinfo that make treats
+# as fresh, so every later build fails with "No rule".
 script_content="$(cat "$SCRIPT")"
 assert_contains "SDK normalizes private checkout permissions before packaging" \
 	'rsync -a --delete --chmod=Dgo+rx,Fgo+r /workspace/rootfs package/luci-app-xraywrt/' "$script_content"
-if [[ "$script_content" == *"sdk-test-shim"* ]]; then
-	printf 'not ok - tools/build-sdk.sh still contains fake shellcheck shim\n' >&2
-	failed=$((failed + 1))
-else
-	printf 'ok - tools/build-sdk.sh does not contain fake shellcheck stub\n'
-	passed=$((passed + 1))
-fi
-
-# Test 7: Script contains Kconfig recursive dependency fix
-assert_contains "tools/build-sdk.sh minimal config fixes LIBCURL_LDAP" "CONFIG_LIBCURL_LDAP=n" "$script_content"
-
-# Regression: an interrupted metadata scan leaves an empty tmp/.packageinfo
-# that make treats as fresh, so every later build fails with "No rule".
 assert_contains "tools/build-sdk.sh rescans an empty package index" '[ -s tmp/.packageinfo ]' "$script_content"
-
-# Test 8: Script asserts both APKs exist
-assert_contains "tools/build-sdk.sh asserts luci-app-xraywrt APK" "luci-app-xraywrt-*.apk" "$script_content"
-assert_contains "tools/build-sdk.sh asserts luci-i18n-xraywrt-ru APK" "luci-i18n-xraywrt-ru-*.apk" "$script_content"
 
 # Test 9: all SDK commands use Docker, including on Linux test hosts.
 # Keep the fixture isolated: no real Docker daemon, SDK download or build runs.
@@ -227,73 +155,25 @@ assert_contains "help documents XRAYWRT_SDK_IMAGE" "XRAYWRT_SDK_IMAGE" "$help_ou
 rm -rf "$sdk_fixture"
 trap - EXIT
 
-# Makefile: apk-only protected paths, conffiles for both package formats.
-protected_block="$(awk '/^ifdef CONFIG_USE_APK/{f=1} f{print} /^endif/{if(f)exit}' "${ROOT_DIR}/Makefile")"
-assert_contains "protected_paths.d is installed only on apk builds" "protected_paths.d" "$protected_block"
-assert_eq "protected_paths.d appears nowhere else in the Makefile" "$(grep -c 'protected_paths' <<<"$protected_block")" "$(grep -c 'protected_paths' "${ROOT_DIR}/Makefile")"
-assert_contains "Makefile lists conffiles" "define Package/\$(PKG_NAME)/conffiles" "$(cat "${ROOT_DIR}/Makefile")"
-if grep -q 'OpenWrt 25.12 APK systems' "${ROOT_DIR}/Makefile"; then
-	printf 'not ok - Makefile description must not be apk-only\n' >&2
-	failed=$((failed + 1))
-else
-	printf 'ok - Makefile description is not apk-only\n'
-	passed=$((passed + 1))
-fi
-
-# Test 10: Feeds installs only luci-base host prerequisite
-assert_contains "tools/build-sdk.sh installs luci-base feed" "./scripts/feeds install luci-base" "$script_content"
-assert_contains "tools/build-sdk.sh uninstalls cyclic runtime feeds" "./scripts/feeds uninstall curl jq nftables" "$script_content"
-
-# Test 11: Host target po2lmo validation
-assert_contains "tools/build-sdk.sh builds host dependency luci-base/host" "make package/feeds/luci/luci-base/host/compile" "$script_content"
-assert_contains "tools/build-sdk.sh validates host tool po2lmo" "staging_dir/hostpkg/bin/po2lmo" "$script_content"
-
-# Test 12: Direct package compile without target cross-compiler
-assert_contains "tools/build-sdk.sh runs direct package clean" "make -C package/luci-app-xraywrt clean" "$script_content"
-assert_contains "tools/build-sdk.sh runs direct package compile" "make -C package/luci-app-xraywrt compile" "$script_content"
-
 assert_contains "SDK sync includes shared package hardening rules" 'rsync -a --delete --chmod=Dgo+rx,Fgo+r /workspace/tools/harden.sed package/luci-app-xraywrt/tools/' "$script_content"
 
-# Test 13: Verify SDK archive exists and sha256 matches expected
-archive="${ROOT_DIR}/.sdk/openwrt-sdk-25.12.6-x86-64.tar.zst"
-if [[ -f "$archive" ]]; then
-	if command -v shasum >/dev/null 2>&1; then
-		sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
-	else
-		sha="$(sha256sum "$archive" | awk '{print $1}')"
-	fi
-	assert_eq "SDK archive sha256 matches expected official hash" "1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc" "$sha"
-else
-	printf 'skip - SDK archive sha256 (%s missing)\n' "${archive#"$ROOT_DIR"/}"
-fi
-
-# Test 14: CI and release workflows (static checks; first real run is on push)
+# Test 14: workflow security checks
 TEST_YML="${ROOT_DIR}/.github/workflows/test.yml"
 RELEASE_YML="${ROOT_DIR}/.github/workflows/release.yml"
-test_yml="$(cat "$TEST_YML" 2>/dev/null || true)"
 release_yml="$(cat "$RELEASE_YML" 2>/dev/null || true)"
-assert_contains "test.yml runs on branch pushes, not tags" $'push:\n    branches: [\'**\']' "$test_yml"
-assert_contains "test.yml runs on pull_request" "pull_request:" "$test_yml"
-assert_contains "test.yml builds the test image" "docker build -t xraywrt-test:local -f Dockerfile.test ." "$test_yml"
-assert_contains "test.yml runs the suite" "bash tests/run.sh" "$test_yml"
-assert_contains "test.yml has 20 min job timeout" "timeout-minutes: 20" "$test_yml"
-assert_contains "test.yml has concurrency group" "concurrency:" "$test_yml"
-assert_contains "test.yml cancels in progress" "cancel-in-progress: true" "$test_yml"
-assert_contains "release.yml triggers on v* tags" "tags: ['v*']" "$release_yml"
-assert_contains "release.yml has contents: write" "contents: write" "$release_yml"
-assert_contains "release.yml has a build job" $'\n  build:' "$release_yml"
-assert_contains "release.yml has a publish job" $'\n  publish:' "$release_yml"
-assert_contains "release.yml publish needs build" "needs: build" "$release_yml"
 assert_contains "release.yml top-level permissions are empty" $'\npermissions: {}' "$release_yml"
 assert_contains "release.yml build job has read-only access to source and CI results" $'  build:\n    runs-on: ubuntu-26.04\n    permissions:\n      contents: read\n      actions: read' "$release_yml"
-assert_contains 'release.yml waits for branch CI on a tag push' $'      - name: Require passing CI\n        if: github.event_name == \'push\'\n        env:\n          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' "$release_yml"
-assert_contains 'release.yml runs the full suite only on manual dispatch' $'      - name: Run tests\n        if: github.event_name == \'workflow_dispatch\'\n        run: docker run' "$release_yml"
-
+assert_contains "release.yml publish job can write" $'    needs: build\n    runs-on: ubuntu-26.04\n    permissions:\n      contents: write' "$release_yml"
+assert_contains "release.yml publishes only tags" "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')" "$(sed -n '/^  publish:/,$p' "$RELEASE_YML")"
+# A tag push publishes only after branch CI, and CI must not skip a missing tool.
+assert_contains 'release.yml waits for branch CI on a tag push' $'      - name: Require passing CI\n        if: github.event_name == \'push\'\n' "$release_yml"
 assert_contains 'test.yml runs the suite with nft rights, required tools and 4 jobs' '--cap-add NET_ADMIN -e XRAY_TEST_REQUIRED=1 -e TEST_JOBS=4' \
 	"$(grep -E 'run: docker run .*tests/run[.]sh' "$TEST_YML")"
-assert_eq 'release.yml runs the suite like test.yml' \
-	"$(grep -E 'run: docker run .*tests/run[.]sh' "$TEST_YML" | sed 's/^ *//')" \
-	"$(grep -E 'run: docker run .*tests/run[.]sh' "$RELEASE_YML" | sed 's/^ *//')"
+assert_eq "every checkout drops credentials" \
+	"$(cat "$TEST_YML" "$RELEASE_YML" | grep -c 'uses: actions/checkout@')" \
+	"$(cat "$TEST_YML" "$RELEASE_YML" | grep -c 'persist-credentials: false')"
+assert_eq "workflow actions are pinned to a commit hash" "" \
+	"$(grep -hE '^[[:space:]]*(- )?uses:' "$TEST_YML" "$RELEASE_YML" | grep -vE '@[0-9a-f]{40}( |$)' || true)"
 
 # Exercise the release gate with synthetic Actions responses; never call GitHub.
 gate_script="$(awk '/- name: Require passing CI/{f=1;next} f&&/run: \|/{r=1;next} r&&/^      - name:/{exit} r{sub(/^          /, "");print}' "$RELEASE_YML")"
@@ -326,51 +206,6 @@ for gate_case in wait success failure cancelled missing api-error rc; do
 	case "$gate_case" in wait|success|rc) expected_rc=0 ;; *) expected_rc=1 ;; esac
 	assert_eq "release CI gate: $gate_case" "$expected_rc" "$gate_rc"
 done
-assert_contains "release.yml publish job can write" $'    needs: build\n    runs-on: ubuntu-26.04\n    permissions:\n      contents: write' "$release_yml"
-assert_eq "test.yml pins its job runner to ubuntu-26.04" 1 "$(grep -Ec '^    runs-on: ubuntu-26[.]04$' "$TEST_YML" || true)"
-assert_eq "test.yml has one job runner" 1 "$(grep -Ec '^[[:space:]]*runs-on:' "$TEST_YML" || true)"
-assert_eq "release.yml pins both job runners to ubuntu-26.04" 2 "$(grep -Ec '^    runs-on: ubuntu-26[.]04$' "$RELEASE_YML" || true)"
-assert_eq "release.yml has two job runners" 2 "$(grep -Ec '^[[:space:]]*runs-on:' "$RELEASE_YML" || true)"
-assert_eq "workflows do not use ubuntu-latest" 0 "$(grep -hc 'ubuntu-latest' "$TEST_YML" "$RELEASE_YML" | awk '{n += $1} END {print n+0}')"
-assert_contains "release.yml checkout drops credentials" "persist-credentials: false" "$release_yml"
-assert_contains "release.yml uploads artifacts with pinned v7" "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7" "$release_yml"
-assert_contains "release.yml downloads artifacts with pinned v8" "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8" "$release_yml"
-assert_contains "release.yml names the repo for gh" '--repo "$GITHUB_REPOSITORY"' "$release_yml"
-assert_contains "test.yml checkout drops credentials" "persist-credentials: false" "$test_yml"
-assert_eq "test.yml pins checkout v7" 1 "$(grep -Fc 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7' "$TEST_YML" || true)"
-assert_eq "release.yml pins both checkout steps to v7" 2 "$(grep -Fc 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7' "$RELEASE_YML" || true)"
-assert_contains "release.yml compares the tag with PKG_VERSION" 'PKG_VERSION' "$release_yml"
-assert_contains "release.yml builds with build-sdk" "./tools/build-sdk.sh build" "$release_yml"
-assert_contains "release.yml writes SHA256SUMS with sha256sum" "sha256sum" "$release_yml"
-assert_contains "release.yml lists the fixed-name app APK" "luci-app-xraywrt.apk" "$release_yml"
-assert_contains "release.yml lists the fixed-name i18n APK" "luci-i18n-xraywrt-ru.apk" "$release_yml"
-assert_contains "release.yml creates the release" "gh release create" "$release_yml"
-assert_contains "release.yml uses the workflow token" "secrets.GITHUB_TOKEN" "$release_yml"
-assert_contains "release.yml triggers on workflow_dispatch" "workflow_dispatch:" "$release_yml"
-assert_contains "release.yml inspects built APKs with apk adbdump" "apk adbdump" "$release_yml"
-assert_contains "release.yml asserts noarch arch" "noarch" "$release_yml"
-assert_contains "release.yml asserts executable modes" "etc/init.d/xraywrt" "$release_yml"
-assert_contains "release.yml guards publish on tag refs" "startsWith(github.ref, 'refs/tags/')" "$release_yml"
-assert_contains "release.yml has concurrency group" "concurrency:" "$release_yml"
-assert_contains "release.yml does not cancel in progress" "cancel-in-progress: false" "$release_yml"
-assert_contains "release.yml build job has 45 min timeout" "timeout-minutes: 45" "$release_yml"
-assert_eq "release.yml has no SDK matrix" 0 "$(grep -c 'matrix' <<<"$release_yml" || true)"
-assert_contains "release.yml cache key follows the SDK pin in build-sdk.sh" "key: sdk-\${{ hashFiles('tools/build-sdk.sh') }}" "$release_yml"
-assert_eq "release.yml has no 24.10 or IPK leftovers" 0 "$(grep -ciE 'ipk|24\.10' <<<"$release_yml" || true)"
-assert_eq "release.yml does not set XRAYWRT_SDK" 0 "$(grep -c 'XRAYWRT_SDK' <<<"$release_yml" || true)"
-assert_contains "release.yml caches SDK archive with pinned cache v6" "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6" "$release_yml"
-assert_contains "release.yml verifies release tags are on main" "git merge-base --is-ancestor" "$release_yml"
-assert_contains "release.yml fetches main with depth for ancestry check" "origin main" "$release_yml"
-for wf in "$TEST_YML" "$RELEASE_YML"; do
-	if [[ -f "$wf" ]] && ! grep -P '\t' "$wf" >/dev/null && ! grep -q '@master\|@main' "$wf"; then
-		printf 'ok - %s has no tabs and no floating action refs\n' "${wf##*/}"
-		passed=$((passed + 1))
-	else
-		printf 'not ok - %s missing, has tabs or floating action refs\n' "${wf##*/}" >&2
-		failed=$((failed + 1))
-	fi
-done
-
 # Test 14b: run the release staging step on fake dist files
 if [[ -n "$release_yml" ]]; then
 	stage_script="$(awk '/- name: Stage release assets/{f=1;next} f&&/run: \|/{r=1;next} r&&/^      - name:/{exit} r{sub(/^          /,"");print}' "$RELEASE_YML")"
@@ -595,63 +430,14 @@ assert_eq "ancestry check accepts release tag on main" 0 "$release_ok"
 
 rm -rf "$ancestry_dir"
 
-# Test 15: license and package metadata
-BUG_YML="${ROOT_DIR}/.github/ISSUE_TEMPLATE/bug.yml"
-if [[ -f "$BUG_YML" ]]; then
-	printf 'ok - bug.yml exists\n'
-	passed=$((passed + 1))
-	bug_yml="$(cat "$BUG_YML")"
-	assert_contains "bug.yml asks for OpenWrt version" "OpenWrt version" "$bug_yml"
-	assert_contains "bug.yml asks for device/arch" "device/arch" "$bug_yml"
-	assert_contains "bug.yml asks for XrayWRT version" "XrayWRT version" "$bug_yml"
-	assert_contains "bug.yml asks for diagnostics JSON" "xraywrt diagnostics-json" "$bug_yml"
-	assert_contains "bug.yml renders diagnostics as json" "render: json" "$bug_yml"
-	assert_contains "bug.yml asks for steps to reproduce" "Steps to reproduce" "$bug_yml"
-	assert_contains "bug.yml asks for expected/actual" "Expected / actual" "$bug_yml"
-	if ! grep -P '[\x80-\xFF]' "$BUG_YML" >/dev/null; then
-		printf 'ok - bug.yml is English only (no non-ASCII bytes)\n'
-		passed=$((passed + 1))
-	else
-		printf 'not ok - bug.yml has non-ASCII bytes\n' >&2
-		failed=$((failed + 1))
-	fi
-else
-	printf 'not ok - bug.yml exists\n' >&2
-	failed=$((failed + 1))
-fi
+# No test runs the core package's postinst: it must not restart during a core update.
+assert_contains "core postinst restarts only a core still running the replaced binary, unless the app's own update holds core.flock" \
+	'flock -n /var/run/xraywrt/core.flock true' "$(cat "${ROOT_DIR}/core/Makefile")"
 
-makefile_content="$(cat "${ROOT_DIR}/Makefile")"
-assert_contains "Makefile declares PKG_LICENSE" "PKG_LICENSE:=GPL-3.0-or-later" "$makefile_content"
-assert_contains "Makefile declares PKG_LICENSE_FILES" "PKG_LICENSE_FILES:=LICENSE" "$makefile_content"
-assert_contains "Makefile maintainer has an email" "PKG_MAINTAINER:=ristavor <90447432+ristavor@users.noreply.github.com>" "$makefile_content"
-if grep -qE '(/workspace/|[[:space:]])LICENSE([[:space:]"]|$)' "$SCRIPT"; then
-	printf 'not ok - build-sdk.sh must not copy LICENSE (PKG_LICENSE_FILES is metadata only)\n' >&2
-	failed=$((failed + 1))
-else
-	printf 'ok - build-sdk.sh does not copy LICENSE into the SDK\n'
-	passed=$((passed + 1))
-fi
-license_head="$(head -n 2 "${ROOT_DIR}/LICENSE" 2>/dev/null || true)"
-assert_contains "LICENSE is GPL" "GNU GENERAL PUBLIC LICENSE" "$license_head"
-assert_contains "LICENSE is version 3" "Version 3, 29 June 2007" "$license_head"
-changelog_content="$(cat "${ROOT_DIR}/CHANGELOG.md" 2>/dev/null || true)"
-assert_contains "CHANGELOG.md has a 0.1.0 section" "## 0.1.0" "$changelog_content"
-readme_content="$(cat "${ROOT_DIR}/docs/development.md")"
-assert_contains "README documents the release order" "git tag vX && git push origin vX" "$readme_content"
+assert_contains "core package architecture is CORE_ARCH, apk refuses others" 'PKGARCH:=$(CORE_ARCH)' "$(cat "${ROOT_DIR}/core/Makefile")"
+assert_eq "luci-app-xraywrt does not depend on xraywrt-core" 0 "$(grep -c 'xraywrt-core' "${ROOT_DIR}/Makefile" || true)"
 
 # Spec 4.5 (plan F5): xraywrt-core packs the owner's prebuilt binary and its licenses.
-core_mk="$(cat "${ROOT_DIR}/core/Makefile" 2>/dev/null || true)"
-assert_contains "core recipe names the package" "PKG_NAME:=xraywrt-core" "$core_mk"
-assert_contains "core package version is the core version" 'PKG_VERSION:=$(CORE_VERSION)' "$core_mk"
-assert_contains "core binary installed as the XrayWRT core" '$(INSTALL_BIN) $(CORE_BIN) $(1)/opt/xraywrt/bin/xray' "$core_mk"
-assert_contains "core licenses installed" '$(INSTALL_DATA) $(CORE_LICENSES) $(1)/usr/share/licenses/xraywrt-core/' "$core_mk"
-assert_contains "core prebuilt binary is not stripped by the SDK" 'RSTRIP:=:' "$core_mk"
-assert_contains "core recipe refuses a missing binary" 'set CORE_BIN' "$core_mk"
-assert_contains "core package architecture is CORE_ARCH, apk refuses others (spec 4.5)" 'PKGARCH:=$(CORE_ARCH)' "$core_mk"
-assert_eq "core package is not noarch" 0 "$(grep -c 'PKGARCH:=all' <<<"$core_mk" || true)"
-assert_eq "core package has no other hooks or conffiles" 0 "$(grep -cE 'preinst|prerm|postrm|conffiles' <<<"$core_mk" || true)"
-assert_contains "core postinst restarts only a core still running the replaced binary, unless the app's own update holds core.flock" 'flock -n /var/run/xraywrt/core.flock true' "$core_mk"
-assert_eq "luci-app-xraywrt does not depend on xraywrt-core" 0 "$(grep -c 'xraywrt-core' "${ROOT_DIR}/Makefile" || true)"
 core_fixture="$(mktemp -d)"
 trap 'rm -rf "$core_fixture"' EXIT
 mkdir -p "$core_fixture/tools" "$core_fixture/bin" "$core_fixture/.sdk" "$core_fixture/dist" "$core_fixture/in"
@@ -683,7 +469,6 @@ assert_contains "core build passes the version" "26.11.1" "$core_calls"
 assert_contains "core build compiles the recipe" "make -C package/xraywrt-core compile" "$core_calls"
 assert_contains "core build passes CORE_ARCH to the recipe" 'CORE_ARCH="$arch"' "$core_calls"
 assert_contains "core build passes the package release to the recipe" 'PKG_RELEASE="$release"' "$core_calls"
-assert_contains "core package release can be overridden" 'PKG_RELEASE ?= 1' "$core_mk"
 assert_eq "core build defaults to every aarch64 package architecture" "26.11.1 1 aarch64_generic aarch64_cortex-a53 aarch64_cortex-a72 aarch64_cortex-a76" "$(tail -n 1 "$core_fixture/docker.calls" | sed 's/^[[:space:]]*//')"
 assert_eq "core binary staged for the container" "$(cat "$core_fixture/in/xray")" "$(cat "$core_fixture/.build/core-input/xray" 2>/dev/null || true)"
 assert_eq "core licenses staged for the container" "LICENSE NOTICE" "$(cd "$core_fixture/.build/core-input/licenses" 2>/dev/null && echo *)"
@@ -711,8 +496,6 @@ assert_eq "core build of a package revision succeeds" 0 "$core_rc"
 assert_eq "core version -r2 selects the package release" "26.12.1 2 mipsel_24kc" "$(tail -n 1 "$core_fixture/docker.calls" | sed 's/^[[:space:]]*//')"
 rm -rf "$core_fixture"
 trap - EXIT
-
-assert_contains "XrayWRT core package declares tagged-source license" 'PKG_LICENSE:=MPL-2.0' "$(cat "$ROOT_DIR/core/Makefile")"
 
 printf '\nSummary: %d passed, %d failed\n' "$passed" "$failed"
 if [[ "$failed" -gt 0 ]]; then

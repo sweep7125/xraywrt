@@ -148,6 +148,11 @@ update_run() {
 				fi
 				app_upgrade "$dir" "$app" "$installed_app" "$no_rollback" || return 1
 			else
+				# No record of the installed package, so no copy to go back to: refuse before the download.
+				if [ "$rollback_optional" = false ] && [ -n "$installed_core" ] && [ ! -f "$CORE_JSON_FILE" ]; then
+					err_code update_manual 'Update manually: no verified core rollback point.'
+					return 1
+				fi
 				core_update "$@" || return 1
 				# The replacement ignored them; an app download can be cancelled.
 				trap - HUP INT TERM
@@ -168,11 +173,12 @@ package_update_due() {
 }
 
 # package_overdue <time> <days>: that old, never recorded, or in the future (the clock was wrong then or is now).
+# Two hours of slack: the time is saved at the end of a run, and the night of a clock change has 23 hours.
 package_overdue() {
 	local age=""
 	is_uint "$1" || return 0
 	age="$(($(date +%s) - $(uint_norm "$1")))"
-	[ "$age" -ge "$(($2 * 86400))" ] || [ "$age" -lt 0 ]
+	[ "$age" -ge "$(($2 * 86400 - 7200))" ] || [ "$age" -lt 0 ]
 }
 
 # package_install_due [factor]: the interval, or that many times the interval, has passed since the last install.
@@ -211,6 +217,7 @@ packages_due() {
 # The job lock serializes LuCI/cron; core.flock also covers installer/CLI runs.
 package_update() (
 	local op="$1" dir="" name="" left="" result="" error="" rc=0 UPDATE_MANIFEST="" UPDATE_FAILED="" UPDATE_CORE=""
+	local core_now="" core_recorded=""
 	shift
 	core_lock || return 1
 	# A power loss can leave the flash stage; the core lock means no update is using it.
@@ -218,6 +225,9 @@ package_update() (
 	settings_load || return 1
 	# A core.json cut by a power loss counts as missing, so the installed package is recorded again.
 	[ ! -f "$CORE_JSON_FILE" ] || ! xraywrt-json damaged "$CORE_JSON_FILE" || rm -f "$CORE_JSON_FILE"
+	# So does the record of another version: a package installed by hand, or a power loss before the new record.
+	core_now="$(pkg_version "$CORE_PACKAGE")" core_recorded="$(xraywrt-json get version empty "$CORE_JSON_FILE" 2>/dev/null)" || core_recorded=""
+	[ -z "$core_now" ] || [ -z "$core_recorded" ] || [ "$core_now" = "$core_recorded" ] || rm -f "$CORE_JSON_FILE"
 	ensure_dir "${UPDATE_STATE%/*}" || return 1
 	dir="$(mktemp -d /tmp/xraywrt-update.XXXXXX)" || return 1
 	trap 'rm -rf "$dir"' EXIT

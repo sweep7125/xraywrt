@@ -395,21 +395,24 @@ lists_cache_file() {
 	printf '%s/%s.txt' "$POLICY_CACHE_DIR" "$key"
 }
 
+# lists_urls [used]: every list link. The provider's direct links work only in core mode, but a mode
+# switch does not download, so fake-ip keeps them too: last, where the link limit cuts first.
+# "used" leaves them out in fake-ip.
 lists_urls() (
-	local kind="" POLICY_MODE="${POLICY_MODE:-}"
+	local kind="" mode="" POLICY_MODE=core
 	set -o pipefail
 	if [ -e "$XRAY_CONFIG" ]; then
 		[ -r "$XRAY_CONFIG" ] || return 1
 		profile_ensure || return 1
-		POLICY_MODE="$(profile_get mode)" || return 1
-		case "$POLICY_MODE" in fake-ip | core) ;; *) POLICY_MODE=core ;; esac
+		mode="$(profile_get mode)" || return 1
 	fi
 
 	{
 		for kind in dst src direct direct_src; do
-			lists_source "$kind" || exit 1
+			[ "$kind:$mode" = direct:fake-ip ] || lists_source "$kind" provider || exit 1
 		done
 		lists_rules_urls || exit 1
+		[ "$mode" != fake-ip ] || [ "${1:-}" = used ] || lists_provider_entries direct || exit 1
 	} | awk '{ sub(/;.*/, "") } /^https?:\/\// && !seen[$0]++'
 )
 
@@ -526,27 +529,35 @@ lists_remote_due() {
 	[ -n "$(find "$checked" -mmin +$((LISTS_INTERVAL * 60 - 5)) 2>/dev/null)" ]
 }
 
-# All remote list URLs when the hourly tick has to fetch one of them, else nothing.
+# All remote list URLs when the hourly tick has to fetch one that the mode uses, else nothing.
 lists_due_urls() (
 	[ "$LISTS_INTERVAL" -gt 0 ] || return 0
-	urls="$(lists_urls)" || return 1
+	urls="$(lists_urls used)" || return 1
 	count=0
 	set -f
 	for url in $urls; do
 		[ "$count" -lt "$LISTS_REMOTE_MAX_URLS" ] || break
 		count=$((count + 1))
 		if ! cache="$(lists_cache_file "$url")" || lists_remote_due "$cache"; then
-			printf '%s\n' "$urls"
-			break
+			lists_urls
+			return # its status: a partial set would delete good caches.
 		fi
 	done
 )
 
-# lists_remote_fail <message> <code> <host>
-# Record a failure in the caller's first_error, first_code, first_host and failed (dynamic scope).
+# lists_remote_fail <message> <code> <url>
+# Record a failure of the caller's $host in its first_error, first_code, first_host and failed
+# (dynamic scope). A link that the current mode does not use is only logged; the caller keeps
+# the links in use in used_urls, read at the first failure ("end": read, even if there are none).
 lists_remote_fail() {
 	warn "$1"
-	[ -n "$first_error" ] || { first_error="$1"; first_code="$2"; first_host="$3"; }
+	[ -n "$used_urls" ] || used_urls="$(lists_urls used && echo end)" || used_urls=""
+	[ -z "$used_urls" ] || case "
+$used_urls
+" in *"
+$3
+"*) ;; *) return 0 ;; esac
+	[ -n "$first_error" ] || { first_error="$1"; first_code="$2"; first_host="$host"; }
 	failed=$((failed + 1))
 }
 
@@ -575,7 +586,7 @@ lists_regexps_check() {
 # Fetch due remote lists into the cache. Prints "changed" or "unchanged".
 lists_update_remote() {
 	local force="${1:-0}" urls="" url="" cache="" tmp="" reason="" count=0 changed=0 failed=0 first_error="" first_code="" first_host="" first_detail="" host=""
-	local total="" rule_urls="" old_sites=""
+	local total="" rule_urls="" old_sites="" used_urls=""
 
 	urls="${2-$(lists_urls)}" || return 1
 	rule_urls="$(lists_rules_urls)" || return 1
@@ -595,8 +606,9 @@ lists_update_remote() {
 		cache="$(lists_cache_file "$url")" || return 1
 		[ "$force" = "1" ] || lists_remote_due "$cache" || continue
 		if ! http_fetch "$url" "$tmp" "$LISTS_REMOTE_MAX_BYTES" "$LISTS_REMOTE_TIMEOUT" 0; then
-			[ -n "$first_error" ] || first_detail="$FETCH_ERROR"
-			lists_remote_fail "Remote list fetch failed: $host ($FETCH_ERROR)" lists_download "$host"
+			reason="$FETCH_ERROR"
+			lists_remote_fail "Remote list fetch failed: $host ($reason)" lists_download "$url"
+			[ "$failed" -ne 1 ] || [ -n "$first_detail" ] || first_detail="$reason"
 			continue
 		fi
 		lists_remote_rows "$tmp" >"$tmp.rows"
@@ -608,24 +620,24 @@ $rule_urls
 " in *"
 $url
 "*) lists_site_rows "$tmp.rows" >>"$tmp.clean" || {
-			lists_remote_fail "Remote list not used, its sites could not be read: $host" lists_unread "$host"
+			lists_remote_fail "Remote list not used, its sites could not be read: $host" lists_unread "$url"
 			continue
 		} ;; esac
 		# An error page is no list, and an empty body must not wipe a working one.
 		if ! grep -qv '^include:' "$tmp.clean" && { [ -s "$tmp.rows" ] || [ -s "$cache" ]; }; then
-			lists_remote_fail "Remote list has no valid entries, not used: $host" lists_refused "$host"
+			lists_remote_fail "Remote list has no valid entries, not used: $host" lists_refused "$url"
 			continue
 		fi
 		if cmp -s "$tmp.clean" "$cache"; then
 			: >"$(lists_stamp_file "$cache")" && touch "$PKG_STATE_DIR/lists-stamp"
 		elif ! reason="$(lists_regexps_check "$tmp.clean" "$cache")"; then
-			lists_remote_fail "Remote list not used, ${reason#* }: $host" "${reason%% *}" "$host"
+			lists_remote_fail "Remote list not used, ${reason#* }: $host" "${reason%% *}" "$url"
 		else
 			# All caches with the new one, less the one it replaces. Globbing is off for
 			# provider URLs; on again only in this subshell.
 			total="$(set +f; { cat "$tmp.clean" "$POLICY_CACHE_DIR"/*.txt 2>/dev/null || :; } | wc -c)"
 			if [ $((total - $({ cat "$cache" 2>/dev/null || :; } | wc -c))) -gt "$LISTS_CACHE_MAX_TOTAL" ]; then
-				lists_remote_fail "Remote lists exceed 8 MiB in total" lists_large "$host"
+				lists_remote_fail "Remote lists exceed 8 MiB in total" lists_large "$url"
 				continue
 			fi
 			old_sites="$(lists_site_lines "$cache" | sha256sum)"
@@ -635,7 +647,7 @@ $url
 				[ "$old_sites" = "$(lists_site_lines "$cache" | sha256sum)" ] || : >"$PKG_STATE_DIR/lists-sites-changed"
 				: >"$(lists_stamp_file "$cache")" && touch "$PKG_STATE_DIR/lists-stamp"
 			else
-				lists_remote_fail "Remote list cache write failed: $host" lists_storage "$host"
+				lists_remote_fail "Remote list cache write failed: $host" lists_storage "$url"
 			fi
 		fi
 	done
