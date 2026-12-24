@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "published": 1798056857,
+  "published": 1798071738,
   "channel": "stable",
   "app": {
     "version": "0.3.1-r1",
@@ -21,32 +21,32 @@
     }
   },
   "core": {
-    "version": "0.30.0-r2",
+    "version": "0.30.0-r3",
     "revoked": [],
     "assets": {
       "aarch64_cortex-a53": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r2_aarch64_cortex-a53.apk"
+          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r3_aarch64_cortex-a53.apk"
         ],
-        "sha256": "237e091ab8d3091ca5558e0c7e98cfbe9bebc74b3400ece97e1514ed422afb16"
+        "sha256": "c4d3a15a8f394b762660cb619742d6904943b8606e7e95a488e4c89e25e88bf3"
       },
       "aarch64_cortex-a72": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r2_aarch64_cortex-a72.apk"
+          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r3_aarch64_cortex-a72.apk"
         ],
-        "sha256": "87b61c7104d23a2e8e24498a08cf861f00c06f35add71ae95e13687ccb4cb783"
+        "sha256": "9e0c6d3f2b501c9ee1eee96a590df1746c769c60e21f948883ba76ae864c76a9"
       },
       "aarch64_cortex-a76": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r2_aarch64_cortex-a76.apk"
+          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r3_aarch64_cortex-a76.apk"
         ],
-        "sha256": "92b7d48e42c040022cef175f8d5f1eeb305ddee71d0425ba99fc09254c10365d"
+        "sha256": "d2304d493850e5b99c23215d397262866437d0957511ae7be4eb87dfee6ae94f"
       },
       "aarch64_generic": {
         "urls": [
-          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r2_aarch64_generic.apk"
+          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r3_aarch64_generic.apk"
         ],
-        "sha256": "ed291d14dcdd9058cac5130ddeba7d99db76a25bc4fbe845da9bc2603cd95613"
+        "sha256": "d1884c2f75ee3d4c769c6044b63ba95eba6605940820e99950e8abc8e028fd7f"
       }
     }
   }
