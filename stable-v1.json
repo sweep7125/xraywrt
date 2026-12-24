@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "published": 1798071738,
+  "published": 1798072342,
   "channel": "stable",
   "app": {
     "version": "0.3.1-r1",
@@ -47,6 +47,12 @@
           "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r3_aarch64_generic.apk"
         ],
         "sha256": "d1884c2f75ee3d4c769c6044b63ba95eba6605940820e99950e8abc8e028fd7f"
+      },
+      "x86_64": {
+        "urls": [
+          "https://github.com/sweep7125/xraywrt-core/releases/download/v0.30.0/xraywrt-core_0.30.0-r3_x86_64.apk"
+        ],
+        "sha256": "aa7ea58c5d92c813de0cc84887c8e30bd3becb1df31cdffc09b4290111719f12"
       }
     }
   }
